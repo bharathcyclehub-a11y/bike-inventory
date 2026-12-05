@@ -594,23 +594,6 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     },
   },
   {
-    key: "attendance_payroll",
-    label: "Attendance & Payroll",
-    description: "Live Petpooja biometric attendance, shift muster roll, OT and monthly salary sheet",
-    icon: "ClipboardCheck",
-    route: "/team/attendance",
-    group: "Accounts",
-    sortOrder: 320,
-    actions: ["view", "create", "edit", "approve", "fetch"],
-    inheritGrantsFrom: {
-      view: ["accounts.view", "team.view"],
-      create: ["team.create"],
-      edit: ["team.edit"],
-      approve: ["team.edit"],
-      fetch: ["team.view"],
-    },
-  },
-  {
     // Cost price is purchase-side financial data that used to be gated by a hardcoded
     // `role === "ADMIN"` check scattered across the product and second-hand routes. Modelling
     // it as its own module turns that implicit rule into something an admin can actually grant
@@ -823,6 +806,23 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     group: "Admin",
     sortOrder: 500,
     actions: CRUD,
+  },
+  {
+    key: "attendance_payroll",
+    label: "Attendance & Payroll",
+    description: "Live Petpooja biometric attendance, shift muster roll, OT and monthly salary sheet",
+    icon: "ClipboardCheck",
+    route: "/team/attendance",
+    group: "Admin",
+    sortOrder: 505,
+    actions: ["view", "create", "edit", "approve", "fetch"],
+    inheritGrantsFrom: {
+      view: ["accounts.view", "team.view"],
+      create: ["team.create"],
+      edit: ["team.edit"],
+      approve: ["team.edit"],
+      fetch: ["team.view"],
+    },
   },
   {
     key: "roles",

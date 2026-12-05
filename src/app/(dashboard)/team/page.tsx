@@ -179,12 +179,14 @@ export default function TeamPage() {
         subtitle="Manage staff accounts, site assignments, roles, and biometric attendance"
         actions={
           <>
-            <Link href="/team/attendance">
-              <Button size="sm" variant="outline" className="min-h-[44px] sm:min-h-[36px] text-xs">
-                <Clock className="h-3.5 w-3.5 mr-1.5" aria-hidden="true" />
-                Attendance &amp; Payroll
-              </Button>
-            </Link>
+            {canView("attendance_payroll") && (
+              <Link href="/team/attendance">
+                <Button size="sm" variant="outline" className="min-h-[44px] sm:min-h-[36px] text-xs">
+                  <Clock className="h-3.5 w-3.5 mr-1.5" aria-hidden="true" />
+                  Attendance &amp; Payroll
+                </Button>
+              </Link>
+            )}
             {canView("roles") && (
               <Link href="/team/permissions">
                 <Button size="sm" variant="outline" className="min-h-[44px] sm:min-h-[36px] text-xs">
