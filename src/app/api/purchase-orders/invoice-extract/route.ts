@@ -76,15 +76,62 @@ export async function POST(req: NextRequest) {
 
     // 2. Match line items to existing catalog products (rules + AI semantic matching)
     const productNames = extracted.lineItems.map((li) => li.name || "");
-    const matchResults = await matchLineItemsToProducts(productNames, matchedVendor?.id);
+    const [matchResults, activeBrands, activeCategories, vendorBrands] = await Promise.all([
+      matchLineItemsToProducts(productNames, matchedVendor?.id),
+      prisma.brand.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
+      prisma.category.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
+      matchedVendor?.id
+        ? prisma.brandVendor.findMany({
+            where: { vendorId: matchedVendor.id, brand: { isActive: true } },
+            select: { brandId: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const vendorText = `${matchedVendor?.name || ""} ${extracted.vendor.name || ""}`.toLowerCase();
+    const defaultBrandId =
+      vendorBrands.length === 1
+        ? vendorBrands[0].brandId
+        : activeBrands.find((b) => vendorText.includes(b.name.trim().toLowerCase()))?.id || null;
+
+    const inferCategoryId = (itemName: string): string | null => {
+      const sizeMatch = itemName.match(
+        /(?:^|[^0-9.])(10|12|14|16|18|20|22|24|26|27\.5|28|29|700c?)(?=[^0-9.]|$)/i
+      );
+      if (sizeMatch) {
+        const size = sizeMatch[1].toLowerCase();
+        const exactCat = activeCategories.find((c) => c.name.trim().toLowerCase() === size);
+        if (exactCat) return exactCat.id;
+        const prefixCat = activeCategories.find((c) =>
+          new RegExp(`^${size.replace(".", "\\.")}(\\s|t|"|'|-|$)`, "i").test(c.name.trim())
+        );
+        if (prefixCat) return prefixCat.id;
+      }
+      const lowerName = itemName.toLowerCase();
+      return (
+        activeCategories.find((c) => {
+          const cn = c.name.trim().toLowerCase();
+          return cn.length >= 3 && lowerName.includes(cn);
+        })?.id || null
+      );
+    };
 
     const enrichedLineItems = extracted.lineItems.map((li, idx) => {
       const match = matchResults[idx];
+      const isNew = !match?.matchedProductId;
+      const itemBrandId = isNew
+        ? defaultBrandId ||
+          activeBrands.find((b) => (li.name || "").toLowerCase().includes(b.name.trim().toLowerCase()))?.id ||
+          null
+        : null;
       return {
         ...li,
         matchedProductId: match?.matchedProductId || null,
         matchedProductName: match?.matchedProductName || null,
         matchedProductSku: match?.matchedProductSku || null,
+        matchStatus: match?.matchStatus ?? "new",
+        brandId: itemBrandId,
+        categoryId: isNew ? inferCategoryId(li.name || "") : null,
       };
     });
 

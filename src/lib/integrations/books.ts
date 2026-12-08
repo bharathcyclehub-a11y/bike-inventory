@@ -2,29 +2,131 @@
 // genuinely specific to Books — contacts, and the write endpoints.
 import { IntegrationClient, type ProviderKey } from "./base";
 
+export interface BooksItem {
+  item_id: string;
+  name: string;
+  sku?: string;
+  status?: string;
+  rate?: number;
+  purchase_rate?: number;
+  hsn_or_sac?: string;
+}
+
+/** Account and tax IDs must belong to the same Books organization as the bill. */
+export interface BooksCreateInventoryItem {
+  name: string;
+  sku: string;
+  unit: string;
+  sellingPrice: number;
+  costPrice: number;
+  salesAccountId: string;
+  purchaseAccountId: string;
+  inventoryAccountId: string;
+  hsnCode?: string | null;
+  brand?: string;
+  categoryId?: string;
+  vendorId?: string;
+  taxPreferences?: Array<{ taxId: string; specification: "intra" | "inter" }>;
+}
+
+export interface BooksAccount {
+  account_id: string;
+  account_name: string;
+  account_type: string;
+  is_active?: boolean;
+}
+
 export class BooksClient extends IntegrationClient {
   protected readonly provider: ProviderKey = "ZOHO_BOOKS";
   protected readonly apiBase = "https://www.zohoapis.in/books/v3";
 
-  // ─── Items ─────────────────────────────────────────────────────────────────
-  // Books wraps the payload in JSONString; Zoho Inventory does not. That is a real API
-  // difference between the two products, not an inconsistency in this codebase.
+  async listItemAccounts(): Promise<BooksAccount[]> {
+    const accounts: BooksAccount[] = [];
+    for (let page = 1; ; page++) {
+      const result = await this.apiCall<{
+        chartofaccounts: BooksAccount[];
+        page_context?: { has_more_page: boolean };
+      }>("GET", `/chartofaccounts?page=${page}&per_page=200`, undefined, "accounts.list");
+      if (!Array.isArray(result.chartofaccounts)) {
+        throw new Error("Zoho Books returned no account list");
+      }
+      accounts.push(...result.chartofaccounts.filter((account) => account.is_active !== false));
+      if (!result.page_context?.has_more_page) return accounts;
+    }
+  }
 
-  async createItem(product: {
-    sku: string; name: string; costPrice: number; sellingPrice: number;
-    hsnCode?: string | null; gstRate: number;
-  }) {
-    return this.apiCall("POST", "/items", {
-      JSONString: JSON.stringify({
-        name: product.name,
-        sku: product.sku,
-        rate: product.sellingPrice,
-        purchase_rate: product.costPrice,
-        hsn_or_sac: product.hsnCode || undefined,
-        item_type: "inventory",
-        product_type: "goods",
-      }),
+  // ─── Items ─────────────────────────────────────────────────────────────────
+  async createItem(product: BooksCreateInventoryItem) {
+    // Zoho Books POST /items accepts JSON. Inventory items require both the COGS and
+    // stock accounts; never invent account IDs or a selling price from an invoice line.
+    return this.apiCall<{ item: BooksItem }>("POST", "/items", {
+      name: product.name,
+      sku: product.sku,
+      unit: product.unit,
+      rate: product.sellingPrice,
+      purchase_rate: product.costPrice,
+      account_id: product.salesAccountId,
+      purchase_account_id: product.purchaseAccountId,
+      inventory_account_id: product.inventoryAccountId,
+      hsn_or_sac: product.hsnCode || undefined,
+      brand: product.brand,
+      category_id: product.categoryId,
+      vendor_id: product.vendorId,
+      item_tax_preferences: product.taxPreferences?.map((tax) => ({
+        tax_id: tax.taxId,
+        tax_specification: tax.specification,
+      })),
+      // Omit taxability when no Books tax IDs were supplied. Explicitly marking an
+      // item non-taxable would require a tax exemption ID in the India edition.
+      is_taxable: product.taxPreferences?.length ? true : undefined,
+      item_type: "inventory",
+      product_type: "goods",
     }, "items.create");
+  }
+
+  /**
+   * Find occupied SKUs in a single paginated scan, including inactive items. Books' /items
+   * list documents Status.All but no exact SKU query, so inspect every page and compare locally.
+   * A failed request must reject: an unavailable catalog is not an empty catalog.
+   */
+  async findItemsByExactSkus(skus: string[]): Promise<Map<string, BooksItem[]>> {
+    const targets = new Set(skus.map((s) => s.trim()).filter(Boolean));
+    const bySku = new Map<string, BooksItem[]>();
+    if (targets.size === 0) return bySku;
+
+    let page = 1;
+    for (;;) {
+      const result = await this.apiCall<{
+        items: BooksItem[];
+        page_context?: { has_more_page: boolean };
+      }>(
+        "GET",
+        `/items?filter_by=Status.All&page=${page}&per_page=200`,
+        undefined,
+        "items.search"
+      );
+      if (!Array.isArray(result.items)) {
+        throw new Error("Zoho Books item lookup returned no item list");
+      }
+      for (const item of result.items) {
+        const sku = item.sku?.trim();
+        if (sku && targets.has(sku)) {
+          const list = bySku.get(sku) ?? [];
+          list.push(item);
+          bySku.set(sku, list);
+        }
+      }
+      if (!result.page_context?.has_more_page) return bySku;
+      page++;
+    }
+  }
+
+  /** Find an occupied SKU, including inactive items. */
+  async findItemsByExactSku(sku: string): Promise<BooksItem[]> {
+    const target = sku.trim();
+    if (!target) throw new Error("SKU is required for Zoho Books lookup");
+    const bySku = await this.findItemsByExactSkus([target]);
+    return bySku.get(target) ?? [];
   }
 
   async getItem(itemId: string) {

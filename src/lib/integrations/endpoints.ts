@@ -97,6 +97,14 @@ export const ENDPOINTS = {
   },
 
   // ── Zoho Books only (books.ts) ────────────────────────────────────────────
+  "accounts.list": {
+    key: "accounts.list",
+    method: "GET",
+    path: "/chartofaccounts?page&per_page",
+    providers: BOOKS_ONLY,
+    owner: "BooksClient.listItemAccounts",
+    purpose: "Choose the organization's sales, purchase and inventory accounts for new items",
+  },
   "items.create": {
     key: "items.create",
     method: "POST",
@@ -232,6 +240,30 @@ export const ENDPOINTS = {
     owner: "InventoryClient.searchItems",
     purpose:
       "Direct SKU or name lookup across all Zoho items (including inactive items) when a searched SKU is absent from the active catalog",
+  },
+  "items.get.inventory": {
+    key: "items.get.inventory",
+    method: "GET",
+    path: "/items/{item_id}",
+    providers: INVENTORY_ONLY,
+    owner: "InventoryClient.getItem",
+    purpose: "Read serial-tracking state and item metadata from Zoho Inventory",
+  },
+  "items.update.inventory": {
+    key: "items.update.inventory",
+    method: "PUT",
+    path: "/items/{item_id}",
+    providers: INVENTORY_ONLY,
+    owner: "InventoryClient.updateItem",
+    purpose: "Enable track_serial_number or update item fields in Zoho Inventory",
+  },
+  "serialnumbers.list.inventory": {
+    key: "serialnumbers.list.inventory",
+    method: "GET",
+    path: "/serialnumbers?item_id&page&per_page",
+    providers: INVENTORY_ONLY,
+    owner: "InventoryClient.getLastSerialNumberForPrefix",
+    purpose: "Read existing serial numbers for an item in Zoho Inventory to avoid collisions",
   },
 } as const satisfies Record<string, EndpointSpec>;
 

@@ -352,8 +352,9 @@ function InwardScreen() {
                 mode="inward"
                 vendors={vendors}
                 onSuccess={(res) => {
-                  if (res.shipmentId) {
-                    router.push(`/inbound/${res.shipmentId}`);
+                  const id = res.shipmentId ?? res.inboundShipmentId;
+                  if (id) {
+                    router.push(`/inbound/${id}`);
                   } else {
                     fetchData();
                   }

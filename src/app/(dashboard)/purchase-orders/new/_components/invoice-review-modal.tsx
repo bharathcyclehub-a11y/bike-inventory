@@ -22,19 +22,27 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
-import type { ExtractedVendorInvoice, ExtractedInvoiceLineItem } from "@/lib/invoice-extraction/types";
+import type { ExtractedVendorInvoice, ExtractedInvoiceLineItem, InvoiceLineMatchStatus } from "@/lib/invoice-extraction/types";
 import type { VendorOption } from "./vendor-section";
 
-const log = createLogger("purchase-orders:invoice-review");
+const log = createLogger("inbound:invoice-review");
+
+interface ItemSetupData {
+  accounts: Array<{ id: string; name: string; type: string }>;
+  accountsError?: string | null;
+  brands: Array<{ id: string; name: string }>;
+  categories: Array<{ id: string; name: string; skuPrefix?: string | null }>;
+  nextSku: string | null;
+}
 
 interface Props {
   vendors: VendorOption[];
   mode?: "po" | "inward";
   onSuccess: (result: {
-    purchaseOrderId?: string;
-    poNumber?: string;
+    inboundShipmentId?: string;
     shipmentId?: string;
-    shipmentNo?: string;
+    shipmentNo: string;
+    vendorBillId: string;
     zohoBillId: string | null;
     zohoBillNumber: string | null;
   }) => void;
@@ -70,24 +78,156 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
   const [dueDate, setDueDate] = useState<string>("");
   const [referenceNumber, setReferenceNumber] = useState<string>("");
   const [lineItems, setLineItems] = useState<ExtractedInvoiceLineItem[]>([]);
-  const [pushToZoho, setPushToZoho] = useState<boolean>(true);
   const [fileBase64, setFileBase64] = useState<string | null>(null);
+  const [setupData, setSetupData] = useState<ItemSetupData | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [unit, setUnit] = useState<string>("pcs");
+  const [salesAccountId, setSalesAccountId] = useState<string>("");
+  const [purchaseAccountId, setPurchaseAccountId] = useState<string>("");
+  const [inventoryAccountId, setInventoryAccountId] = useState<string>("");
   const [successInfo, setSuccessInfo] = useState<{
-    poNumber?: string;
-    purchaseOrderId?: string;
-    shipmentId?: string;
-    shipmentNo?: string;
-    serialsGenerated?: number;
+    shipmentNo: string;
+    inboundShipmentId: string;
     zohoBillNumber: string | null;
     zohoBillId: string | null;
     notice?: string | null;
   } | null>(null);
+
+  const formatSkuWithCategory = (
+    rawSku: string,
+    categoryId: string | null | undefined,
+    categoriesList?: Array<{ id: string; skuPrefix?: string | null }>
+  ) => {
+    const match = /^(?:[A-Z0-9]+-)?([1-9][0-9]*)$/i.exec(rawSku.trim());
+    if (!match) return rawSku;
+    const numPart = match[1];
+    const prefix = categoriesList?.find((c) => c.id === categoryId)?.skuPrefix;
+    return prefix ? `${prefix}-${numPart}` : numPart;
+  };
+
+  const assignSequentialSkus = (
+    items: ExtractedInvoiceLineItem[],
+    startingSku: string | null,
+    categoriesList?: Array<{ id: string; skuPrefix?: string | null }>
+  ) => {
+    let next = startingSku && /^[1-9][0-9]*$/.test(startingSku) ? Number(startingSku) : null;
+    return items.map((li) => {
+      const status: InvoiceLineMatchStatus =
+        li.matchStatus ?? (li.matchedProductId ? "confirmed" : "new");
+      if (status === "new" && !li.matchedProductId) {
+        const existingMatch = li.proposedSku ? /^(?:[A-Z0-9]+-)?([1-9][0-9]*)$/i.exec(li.proposedSku.trim()) : null;
+        const baseNum = existingMatch
+          ? existingMatch[1]
+          : next !== null
+          ? String(next++)
+          : "";
+        const formatted = baseNum
+          ? formatSkuWithCategory(baseNum, li.categoryId, categoriesList)
+          : "";
+        return { ...li, matchStatus: "new" as const, proposedSku: formatted };
+      }
+      return { ...li, matchStatus: status };
+    });
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    setSetupError(null);
+    apiTry<ItemSetupData>("/api/inbound/invoice-item-setup").then(({ data, error: err }) => {
+      if (cancelled) return;
+      if (err || !data) {
+        setSetupError(err || "Could not load Zoho Books item setup");
+        return;
+      }
+      setSetupData(data);
+      if (data.accountsError) setSetupError(data.accountsError);
+      setSalesAccountId((prev) => prev || data.accounts.find((a) => /sales|income/i.test(a.name) || /income/i.test(a.type))?.id || "");
+      setPurchaseAccountId((prev) => prev || data.accounts.find((a) => /cost of goods|cogs|purchase/i.test(a.name) || /cost_of_goods_sold/i.test(a.type))?.id || "");
+      setInventoryAccountId((prev) => prev || data.accounts.find((a) => /inventory|stock/i.test(a.name) || /stock/i.test(a.type))?.id || "");
+      setLineItems((prev) => assignSequentialSkus(prev, data.nextSku, data.categories));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
 
   // Product search state per line item
   const [activeSearchLineId, setActiveSearchLineId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [searchResults, setSearchResults] = useState<Array<{ id: string; name: string; sku: string }>>([]);
   const [searchingProduct, setSearchingProduct] = useState(false);
+  const [editingSerialLineId, setEditingSerialLineId] = useState<string | null>(null);
+  const [customSerialLines, setCustomSerialLines] = useState<Record<string, boolean>>({});
+  const [showPromptPanel, setShowPromptPanel] = useState(false);
+  const [basePrompt, setBasePrompt] = useState("");
+  const [additionalPrompt, setAdditionalPrompt] = useState("");
+  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [promptNotice, setPromptNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    apiTry<{ basePrompt: string; additionalPrompt: string }>("/api/inbound/match-prompt").then(
+      ({ data }) => {
+        if (cancelled || !data) return;
+        setBasePrompt(data.basePrompt);
+        setAdditionalPrompt(data.additionalPrompt);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  const handleSavePrompt = async (rematch: boolean) => {
+    setSavingPrompt(true);
+    setPromptNotice(null);
+    setError(null);
+    const { data, error: saveErr } = await apiTry<{
+      basePrompt: string;
+      additionalPrompt: string;
+      matches?: Array<{
+        matchedProductId: string | null;
+        matchedProductName: string | null;
+        matchedProductSku: string | null;
+        matchStatus: InvoiceLineMatchStatus;
+      }> | null;
+    }>("/api/inbound/match-prompt", {
+      method: "PUT",
+      json: {
+        additionalPrompt,
+        lineNames: rematch && lineItems.length > 0 ? lineItems.map((li) => li.name) : undefined,
+        vendorId: selectedVendorId || null,
+      },
+    });
+    setSavingPrompt(false);
+    if (saveErr || !data) {
+      setError(saveErr || "Could not save matching prompt");
+      return;
+    }
+    setBasePrompt(data.basePrompt);
+    setAdditionalPrompt(data.additionalPrompt);
+    if (rematch && Array.isArray(data.matches)) {
+      const updated = lineItems.map((li, idx) => {
+        const m = data.matches![idx];
+        if (!m || !m.matchedProductId || li.matchStatus === "confirmed") return li;
+        return {
+          ...li,
+          matchedProductId: m.matchedProductId,
+          matchedProductName: m.matchedProductName,
+          matchedProductSku: m.matchedProductSku,
+          matchStatus: m.matchStatus,
+          proposedSku: null,
+        };
+      });
+      setLineItems(assignSequentialSkus(updated, setupData?.nextSku ?? null, setupData?.categories));
+      const matchedCount = updated.filter((li) => Boolean(li.matchedProductId)).length;
+      setPromptNotice(`Prompt saved and re-matched: ${matchedCount} of ${updated.length} items matched.`);
+    } else {
+      setPromptNotice("Matching prompt saved for all future invoices.");
+    }
+  };
 
   const handleOpenProductSearch = (lineId: string, currentName: string) => {
     setActiveSearchLineId(lineId);
@@ -127,15 +267,23 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
         matchedProductId: null,
         matchedProductName: null,
         matchedProductSku: null,
+        matchStatus: "new",
       });
+      setLineItems((prev) => assignSequentialSkus(prev, setupData?.nextSku ?? null, setupData?.categories));
     } else {
       updateLineItem(lineId, {
         matchedProductId: product.id,
         matchedProductName: product.name,
         matchedProductSku: product.sku,
+        matchStatus: "confirmed",
+        proposedSku: null,
       });
     }
     setActiveSearchLineId(null);
+  };
+
+  const confirmLineMatch = (lineId: string) => {
+    updateLineItem(lineId, { matchStatus: "confirmed" });
   };
 
   // Calculations
@@ -168,7 +316,7 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
       setInvoiceDate(data.invoice.invoiceDate || new Date().toISOString().split("T")[0]);
       setDueDate(data.invoice.dueDate || "");
       setReferenceNumber(data.invoice.referenceNumber || "");
-      setLineItems(data.lineItems || []);
+      setLineItems(assignSequentialSkus(data.lineItems || [], setupData?.nextSku ?? null, setupData?.categories));
       setFileBase64(data.fileBase64 || null);
 
       // Match vendor from list
@@ -225,9 +373,67 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
       matchedProductId: null,
       matchedProductName: null,
       matchedProductSku: null,
+      matchStatus: "new",
     };
-    setLineItems((prev) => [...prev, newItem]);
+    setLineItems((prev) => assignSequentialSkus([...prev, newItem], setupData?.nextSku ?? null, setupData?.categories));
   };
+
+  const uncertainCount = lineItems.filter((li) => li.matchStatus === "uncertain").length;
+  const hasNewItems = lineItems.some((li) => !li.matchedProductId);
+
+  const serialFingerprint = lineItems
+    .map(
+      (li) =>
+        `${li.id ?? ""}:${li.matchedProductId ?? ""}:${li.proposedSku ?? ""}:${li.hsn ?? ""}:${li.categoryId ?? ""}:${li.quantity}:${li.generateSerials ?? "auto"}`
+    )
+    .join("|");
+
+  useEffect(() => {
+    if (!isOpen || lineItems.length === 0) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const { data } = await apiTry<{
+        previews: Array<{
+          lineId: string;
+          isCycle: boolean;
+          generateSerials: boolean;
+          serialNumbers: string[];
+        }>;
+      }>("/api/inbound/serial-preview", {
+        method: "POST",
+        json: {
+          lines: lineItems.map((li) => ({
+            lineId: li.id || "",
+            productId: li.matchedProductId || null,
+            sku: li.matchedProductSku || li.proposedSku || null,
+            hsn: li.hsn || null,
+            categoryId: li.categoryId || null,
+            quantity: li.quantity || 1,
+            generateSerials: li.generateSerials,
+          })),
+        },
+      });
+      if (cancelled || !data?.previews) return;
+      const byId = new Map(data.previews.map((p) => [p.lineId, p]));
+      setLineItems((prev) =>
+        prev.map((li) => {
+          const p = li.id ? byId.get(li.id) : undefined;
+          if (!p) return li;
+          const keepCustom = li.id && customSerialLines[li.id] && (li.serialNumbers?.length ?? 0) === li.quantity;
+          return {
+            ...li,
+            generateSerials: li.generateSerials ?? p.generateSerials,
+            serialNumbers: keepCustom ? li.serialNumbers : p.serialNumbers,
+          };
+        })
+      );
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, serialFingerprint]);
 
   const handleSaveAndPush = async () => {
     if (!selectedVendorId) {
@@ -241,6 +447,31 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
     if (lineItems.length === 0) {
       setError("Invoice must contain at least one line item.");
       return;
+    }
+    if (uncertainCount > 0) {
+      setError(`Confirm or re-match the ${uncertainCount} uncertain item match${uncertainCount === 1 ? "" : "es"} before saving.`);
+      return;
+    }
+    if (hasNewItems) {
+      if (!unit.trim() || !salesAccountId || !purchaseAccountId || !inventoryAccountId) {
+        setError("New items require a unit and Zoho Books sales, purchase, and inventory accounts.");
+        return;
+      }
+      for (const [idx, li] of lineItems.entries()) {
+        if (li.matchedProductId) continue;
+        if (!li.proposedSku || !/^(?:[A-Z0-9]+-)?[1-9][0-9]*$/i.test(li.proposedSku.trim())) {
+          setError(`Line ${idx + 1}: enter a valid SKU (e.g. 40005 or C16-40005).`);
+          return;
+        }
+        if (!li.sellingPrice || !Number.isFinite(li.sellingPrice) || li.sellingPrice <= 0) {
+          setError(`Line ${idx + 1}: enter a valid selling price for the new item.`);
+          return;
+        }
+        if (!li.brandId || !li.categoryId) {
+          setError(`Line ${idx + 1}: choose a brand and category for the new item.`);
+          return;
+        }
+      }
     }
 
     setSaving(true);
@@ -260,47 +491,71 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
           taxTotal,
           grandTotal,
         },
-        pushToZoho,
-        createInward: isInward,
+        unit: unit.trim(),
+        salesAccountId,
+        purchaseAccountId,
+        inventoryAccountId,
         fileBase64,
         fileName: file?.name,
       };
 
-      const { data, error: apiError } = await apiTry<{
-        purchaseOrderId?: string;
-        poNumber?: string;
-        shipmentId?: string;
-        shipmentNo?: string;
-        serialsGenerated?: number;
+      const res = await fetch("/api/inbound/create-from-invoice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (!res.ok || !json?.data) {
+        if (Array.isArray(json?.resolvedLines) && json.resolvedLines.length > 0) {
+          const byId = new Map<string, { matchedProductId: string; matchedProductName: string; matchedProductSku: string }>(
+            json.resolvedLines
+              .filter((r: { id?: string }) => Boolean(r.id))
+              .map((r: { id: string; matchedProductId: string; matchedProductName: string; matchedProductSku: string }) => [r.id, r])
+          );
+          setLineItems((prev) =>
+            prev.map((li) => {
+              const resolved = li.id ? byId.get(li.id) : undefined;
+              if (!resolved) return li;
+              return {
+                ...li,
+                matchedProductId: resolved.matchedProductId,
+                matchedProductName: resolved.matchedProductName,
+                matchedProductSku: resolved.matchedProductSku,
+                matchStatus: "confirmed",
+                proposedSku: null,
+              };
+            })
+          );
+          throw new Error(
+            `${json.error || "Failed to import invoice"} (Already-created items were saved so retrying will not duplicate them.)`
+          );
+        }
+        throw new Error(json?.error || "Failed to import invoice");
+      }
+
+      const data = json.data as {
+        inboundShipmentId: string;
+        shipmentNo: string;
         vendorBillId: string;
         zohoBillId: string | null;
         zohoBillNumber: string | null;
-        notice: string | null;
-      }>("/api/purchase-orders/create-from-invoice", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-
-      if (apiError || !data) {
-        throw new Error(apiError || "Failed to create invoice");
-      }
+        notice?: string | null;
+      };
 
       setSuccessInfo({
-        poNumber: data.poNumber,
-        purchaseOrderId: data.purchaseOrderId,
-        shipmentId: data.shipmentId,
         shipmentNo: data.shipmentNo,
-        serialsGenerated: data.serialsGenerated,
+        inboundShipmentId: data.inboundShipmentId,
         zohoBillNumber: data.zohoBillNumber,
         zohoBillId: data.zohoBillId,
         notice: data.notice,
       });
 
-      onSuccess(data);
+      onSuccess({ ...data, shipmentId: data.inboundShipmentId });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       log.error(`saving invoice error: ${errMsg}`, { error: errMsg });
-      setError(errMsg || "Failed to create invoice");
+      setError(errMsg || "Failed to import invoice");
     } finally {
       setSaving(false);
     }
@@ -354,38 +609,106 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                   </h1>
                 </div>
               </div>
-              <button
-                type="button"
-                aria-label="Close invoice extraction dialog"
-                onClick={closeModal}
-                className="min-h-[40px] min-w-[40px] rounded-lg inline-flex items-center justify-center text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 transition-colors focus-ring"
-              >
-                <X className="h-5 w-5" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setShowPromptPanel((prev) => !prev);
+                    setPromptNotice(null);
+                  }}
+                  className="min-h-[36px] text-xs gap-1.5"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-blue-600" />
+                  <span>{showPromptPanel ? "Hide Prompt" : "Matching Prompt"}</span>
+                </Button>
+                <button
+                  type="button"
+                  aria-label="Close invoice extraction dialog"
+                  onClick={closeModal}
+                  className="min-h-[40px] min-w-[40px] rounded-lg inline-flex items-center justify-center text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 transition-colors focus-ring"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
             </div>
 
             {/* Modal Body */}
             <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5">
-              {error && (
-                <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
-                    <div className="font-medium text-xs sm:text-sm">{error}</div>
+              {showPromptPanel && (
+                <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <h2 className="text-xs font-bold uppercase tracking-[0.04em] text-slate-800">
+                        AI Product Matching Prompt
+                      </h2>
+                      <p className="text-[11px] text-slate-500">
+                        View the base rules and add custom supplier/model matching instructions saved for all future invoices.
+                      </p>
+                    </div>
                   </div>
-                  {pushToZoho && (
+                  {basePrompt && (
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-[0.04em] text-slate-500 mb-1">
+                        Base System Prompt (Read-only)
+                      </label>
+                      <pre className="whitespace-pre-wrap rounded-md border border-slate-200 bg-white p-2.5 text-[11px] text-slate-600 font-mono max-h-32 overflow-y-auto">
+                        {basePrompt}
+                      </pre>
+                    </div>
+                  )}
+                  <div>
+                    <label
+                      htmlFor="additional-match-prompt"
+                      className="block text-[10px] font-semibold uppercase tracking-[0.04em] text-slate-600 mb-1"
+                    >
+                      Additional Matching Rules (Saved)
+                    </label>
+                    <textarea
+                      id="additional-match-prompt"
+                      rows={3}
+                      value={additionalPrompt}
+                      onChange={(e) => setAdditionalPrompt(e.target.value)}
+                      placeholder="e.g. 21S means MS (Multi-Speed); CULTSPORT BRAVE 16T = BRAVE 16T; ignore color suffix if only one variant exists..."
+                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:outline-none focus:border-slate-900"
+                    />
+                  </div>
+                  {promptNotice && (
+                    <p className="text-xs font-medium text-emerald-700">{promptNotice}</p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="shrink-0 min-h-[38px] text-xs border-red-300 hover:bg-red-100 text-red-700"
-                      onClick={() => {
-                        setPushToZoho(false);
-                        setError(null);
-                      }}
+                      disabled={savingPrompt}
+                      onClick={() => handleSavePrompt(false)}
+                      className="min-h-[34px] text-xs"
                     >
-                      Save PO without Zoho push
+                      {savingPrompt ? "Saving…" : "Save Prompt"}
                     </Button>
-                  )}
+                    {lineItems.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={savingPrompt}
+                        onClick={() => handleSavePrompt(true)}
+                        className="min-h-[34px] text-xs gap-1.5"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        {savingPrompt ? "Re-matching…" : "Save & Re-match Lines"}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {(error || setupError) && (
+                <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
+                  <div className="font-medium text-xs sm:text-sm">{error || setupError}</div>
                 </div>
               )}
 
@@ -395,30 +718,18 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                     <CheckCircle2 className="h-8 w-8" />
                   </div>
                   <h2 className="text-xl font-bold text-slate-900">
-                    {isInward ? "Inward Invoice Created & Barcodes Ready" : "Invoice Created Successfully"}
+                    Inbound Shipment Created
                   </h2>
                   <p className="text-slate-600 max-w-md mx-auto text-sm">
-                    {isInward ? (
-                      <>
-                        Inward Shipment <span className="font-semibold font-mono tabular-nums text-slate-900">{successInfo.shipmentNo}</span> is created
-                        {typeof successInfo.serialsGenerated === "number" && successInfo.serialsGenerated > 0
-                          ? ` with ${successInfo.serialsGenerated} Zoho serial barcode(s) ready for arrival.`
-                          : "."}
-                      </>
-                    ) : (
-                      <>
-                        Purchase Order <span className="font-semibold font-mono tabular-nums text-slate-900">{successInfo.poNumber}</span> has been raised.
-                      </>
-                    )}
+                    Inbound <span className="font-semibold font-mono tabular-nums text-slate-900">{successInfo.shipmentNo}</span> is ready for approval and bin receiving.
                   </p>
-                  {successInfo.zohoBillNumber ? (
+                  {successInfo.notice && (
+                    <p className="text-xs text-slate-500">{successInfo.notice}</p>
+                  )}
+                  {successInfo.zohoBillNumber && (
                     <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-xs sm:text-sm font-medium">
                       <CheckCircle2 className="h-4 w-4 text-blue-700" />
-                      Zoho Bill pushed: <span className="font-bold font-mono tabular-nums">{successInfo.zohoBillNumber}</span>
-                    </div>
-                  ) : (
-                    <div className="text-xs sm:text-sm text-amber-700">
-                      {successInfo.notice || "Zoho Bill was not pushed (check Zoho Push card on shipment detail to retry)."}
+                      Zoho Books Bill: <span className="font-bold font-mono tabular-nums">{successInfo.zohoBillNumber}</span>
                     </div>
                   )}
 
@@ -426,16 +737,13 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                     <Button
                       type="button"
                       onClick={() => {
-                        const targetHref = isInward && successInfo.shipmentId
-                          ? `/inbound/${successInfo.shipmentId}`
-                          : `/purchase-orders/${successInfo.purchaseOrderId}`;
                         closeModal();
-                        window.location.href = targetHref;
+                        window.location.href = `/inbound/${successInfo.inboundShipmentId}`;
                       }}
                       variant="default"
                       className="min-h-[44px] gap-2 bg-[#185ad8] hover:bg-[#1047b3] text-white"
                     >
-                      {isInward ? "Open Inward & Print Labels" : "View Purchase Order"}
+                      Open Inbound Record
                       <ExternalLink className="h-4 w-4" />
                     </Button>
                     <Button type="button" variant="outline" className="min-h-[44px]" onClick={closeModal}>
@@ -656,16 +964,39 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
 
                                 {/* Matched Product Badge & Re-match Button */}
                                 <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                                  {li.matchedProductId ? (
+                                  {li.matchedProductId && li.matchStatus === "uncertain" ? (
+                                    <>
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-300">
+                                        <AlertTriangle className="h-3 w-3" />
+                                        Uncertain match: <span className="font-mono font-semibold">{li.matchedProductSku || "SKU"}</span> —{" "}
+                                        <span className="truncate max-w-[140px]">{li.matchedProductName}</span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => confirmLineMatch(li.id!)}
+                                        className="text-[10px] font-semibold text-emerald-700 hover:underline inline-flex items-center gap-0.5"
+                                      >
+                                        <Check className="h-2.5 w-2.5" />
+                                        Confirm
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => selectMatchedProduct(li.id!, null)}
+                                        className="text-[10px] text-amber-700 hover:underline"
+                                      >
+                                        Treat as new
+                                      </button>
+                                    </>
+                                  ) : li.matchedProductId ? (
                                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                                       <Check className="h-3 w-3" />
                                       <span className="font-mono font-semibold">{li.matchedProductSku || "SKU"}</span>:{" "}
                                       <span className="truncate max-w-[140px]">{li.matchedProductName}</span>
                                     </span>
                                   ) : (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-700 border border-blue-200">
                                       <Tag className="h-3 w-3" />
-                                      New Product (Auto-creates)
+                                      New Item (Creates in Zoho &amp; DB)
                                     </span>
                                   )}
 
@@ -682,6 +1013,139 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                                     {li.matchedProductId ? "Change match" : "Match to existing"}
                                   </button>
                                 </div>
+
+                                {/* Required new-item fields when creating a missing item */}
+                                {!li.matchedProductId && (
+                                  <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-2 rounded bg-slate-50 border border-slate-200">
+                                    <div>
+                                      <label className="block text-[10px] font-semibold text-slate-600">SKU *</label>
+                                      <Input
+                                        type="text"
+                                        value={li.proposedSku || ""}
+                                        onChange={(e) =>
+                                          updateLineItem(li.id!, {
+                                            proposedSku: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""),
+                                          })
+                                        }
+                                        placeholder="e.g. C16-40005"
+                                        className="h-7 text-[11px] font-mono mt-0.5"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] font-semibold text-slate-600">Selling ₹ *</label>
+                                      <Input
+                                        type="number"
+                                        step="0.01"
+                                        value={li.sellingPrice ?? ""}
+                                        onChange={(e) => updateLineItem(li.id!, { sellingPrice: parseFloat(e.target.value) || null })}
+                                        placeholder="MRP / Rate"
+                                        className="h-7 text-[11px] tabular-nums mt-0.5"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] font-semibold text-slate-600">Brand *</label>
+                                      <select
+                                        value={li.brandId || ""}
+                                        onChange={(e) => updateLineItem(li.id!, { brandId: e.target.value || null })}
+                                        className="h-7 text-[11px] border border-slate-300 rounded-md bg-white w-full px-1 mt-0.5"
+                                      >
+                                        <option value="">-- Brand --</option>
+                                        {(setupData?.brands || []).map((b) => (
+                                          <option key={b.id} value={b.id}>{b.name}</option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] font-semibold text-slate-600">Category *</label>
+                                      <select
+                                        value={li.categoryId || ""}
+                                        onChange={(e) => {
+                                          const nextCategoryId = e.target.value || null;
+                                          const nextSku = li.proposedSku
+                                            ? formatSkuWithCategory(li.proposedSku, nextCategoryId, setupData?.categories)
+                                            : li.proposedSku;
+                                          updateLineItem(li.id!, { categoryId: nextCategoryId, proposedSku: nextSku });
+                                        }}
+                                        className="h-7 text-[11px] border border-slate-300 rounded-md bg-white w-full px-1 mt-0.5"
+                                      >
+                                        <option value="">-- Category --</option>
+                                        {(setupData?.categories || []).map((c) => (
+                                          <option key={c.id} value={c.id}>{c.name}</option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Per-line Zoho Serial Number Preview & Toggle */}
+                                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-700">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(li.generateSerials)}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked;
+                                        if (li.id) {
+                                          setCustomSerialLines((prev) => ({ ...prev, [li.id!]: false }));
+                                        }
+                                        updateLineItem(li.id!, {
+                                          generateSerials: checked,
+                                          serialNumbers: checked ? li.serialNumbers : [],
+                                        });
+                                      }}
+                                      className="h-3.5 w-3.5 rounded border-slate-300 accent-slate-900"
+                                    />
+                                    <span className="font-medium">Generate Zoho Serials</span>
+                                  </label>
+
+                                  {li.generateSerials && (
+                                    <>
+                                      {li.serialNumbers && li.serialNumbers.length > 0 ? (
+                                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono text-[10px]">
+                                          {li.serialNumbers.length === 1
+                                            ? li.serialNumbers[0]
+                                            : `${li.serialNumbers[0]} … ${li.serialNumbers[li.serialNumbers.length - 1]} (${li.serialNumbers.length})`}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[10px] text-slate-500">
+                                          Enter SKU to preview serials
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setEditingSerialLineId(editingSerialLineId === li.id ? null : li.id!)
+                                        }
+                                        className="text-[10px] text-blue-600 hover:underline"
+                                      >
+                                        {editingSerialLineId === li.id ? "Done" : "Edit serials"}
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+
+                                {li.generateSerials && editingSerialLineId === li.id && (
+                                  <div className="mt-1.5 p-2 rounded bg-slate-50 border border-slate-200 space-y-1">
+                                    <label className="block text-[10px] font-semibold text-slate-600">
+                                      Serial numbers (one per line or comma-separated, must match qty {li.quantity})
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      value={(li.serialNumbers || []).join(", ")}
+                                      onChange={(e) => {
+                                        const parsed = e.target.value
+                                          .split(/[\n,]+/)
+                                          .map((s) => s.trim())
+                                          .filter(Boolean);
+                                        if (li.id) {
+                                          setCustomSerialLines((prev) => ({ ...prev, [li.id!]: true }));
+                                        }
+                                        updateLineItem(li.id!, { serialNumbers: parsed });
+                                      }}
+                                      className="w-full rounded border border-slate-300 bg-white p-1.5 text-[11px] font-mono"
+                                    />
+                                  </div>
+                                )}
 
                                 {/* Inline Search Dropdown */}
                                 {activeSearchLineId === li.id && (
@@ -820,25 +1284,77 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                     </div>
                   </div>
 
-                  {/* Totals Summary */}
-                  <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-4 p-4 rounded-lg bg-slate-50 border border-slate-200">
-                    <div className="space-y-1 text-sm">
-                      <label className="inline-flex min-h-[36px] items-center gap-2 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={pushToZoho}
-                          onChange={(e) => setPushToZoho(e.target.checked)}
-                          className="h-4 w-4 rounded border-slate-300 accent-slate-900"
-                        />
-                        <span className="font-semibold text-slate-900">
-                          {isInward ? "Push Bill + Cycle Serials to Zoho" : "Push Draft Bill to Zoho Books"}
-                        </span>
-                      </label>
-                      <p className="text-xs text-slate-500">
-                        {isInward
-                          ? "Pre-generates {CAT}-{SKU}-{N} cycle labels immediately & pushes to Zoho Inventory/Zakya"
-                          : "Posts to Purchases → Bills as Draft with original PDF attached"}
-                      </p>
+                  {/* Zoho New-Item Settings & Totals Summary */}
+                  <div className="flex flex-col lg:flex-row items-start lg:items-end justify-between gap-4 p-4 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="space-y-2.5 flex-1 w-full">
+                      {hasNewItems ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700">
+                              Zoho Books New-Item Defaults
+                            </span>
+                            {setupData && !setupData.nextSku && (
+                              <a href="/settings/product-sku" className="text-xs font-medium text-blue-600 hover:underline">
+                                Set next numeric SKU in Settings → Product SKU
+                              </a>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-600">Unit *</label>
+                              <Input
+                                value={unit}
+                                onChange={(e) => setUnit(e.target.value)}
+                                placeholder="pcs"
+                                className="h-8 text-xs mt-0.5"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-600">Sales Account *</label>
+                              <select
+                                value={salesAccountId}
+                                onChange={(e) => setSalesAccountId(e.target.value)}
+                                className="h-8 text-xs border border-slate-300 rounded-md bg-white w-full px-2 mt-0.5"
+                              >
+                                <option value="">-- Select --</option>
+                                {(setupData?.accounts || []).map((a) => (
+                                  <option key={a.id} value={a.id}>{a.name}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-600">Purchase Account *</label>
+                              <select
+                                value={purchaseAccountId}
+                                onChange={(e) => setPurchaseAccountId(e.target.value)}
+                                className="h-8 text-xs border border-slate-300 rounded-md bg-white w-full px-2 mt-0.5"
+                              >
+                                <option value="">-- Select --</option>
+                                {(setupData?.accounts || []).map((a) => (
+                                  <option key={a.id} value={a.id}>{a.name}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-600">Inventory Account *</label>
+                              <select
+                                value={inventoryAccountId}
+                                onChange={(e) => setInventoryAccountId(e.target.value)}
+                                className="h-8 text-xs border border-slate-300 rounded-md bg-white w-full px-2 mt-0.5"
+                              >
+                                <option value="">-- Select --</option>
+                                {(setupData?.accounts || []).map((a) => (
+                                  <option key={a.id} value={a.id}>{a.name}</option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="text-xs text-slate-600">
+                          All items match existing products. Submitting will create the Zoho Books draft bill (with PDF attached) and open the Inbound shipment.
+                        </p>
+                      )}
                     </div>
 
                     <div className="w-full sm:w-72 space-y-1.5 text-right text-xs tabular-nums">
@@ -890,13 +1406,11 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                     type="button"
                     variant="success"
                     onClick={handleSaveAndPush}
-                    disabled={saving || !selectedVendorId || lineItems.length === 0}
+                    disabled={saving || !selectedVendorId || lineItems.length === 0 || uncertainCount > 0}
                     className="min-h-[44px] gap-2"
                   >
                     {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-                    {isInward
-                      ? (pushToZoho ? "Create Inward & Push Serials to Zoho" : "Create Inward & Pre-Generate Labels")
-                      : (pushToZoho ? "Save Draft & Sync to Zoho Books" : "Save Draft Purchase Order")}
+                    {hasNewItems ? "Create Zoho Items, Bill & Inbound" : "Create Zoho Bill & Inbound"}
                   </Button>
                 </div>
               </div>

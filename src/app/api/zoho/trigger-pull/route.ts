@@ -315,10 +315,22 @@ export async function POST(req: NextRequest) {
           fetched = bills.length;
           apiCalls += Math.ceil(bills.length / 200) || 1;
 
-          const billNumbers = bills.map((b) => b.bill_number);
+          const billIds = bills.map((b) => b.bill_id).filter(Boolean);
+          const billNumbers = bills.map((b) => b.bill_number).filter(Boolean);
           const existingBills = await prisma.vendorBill.findMany({
-            where: { billNo: { in: billNumbers } },
-            select: { billNo: true, id: true, inboundShipment: { select: { id: true, shipmentNo: true, status: true } }, _count: { select: { payments: true } } },
+            where: {
+              OR: [
+                ...(billIds.length > 0 ? [{ zohoBillId: { in: billIds } }] : []),
+                ...(billNumbers.length > 0 ? [{ billNo: { in: billNumbers } }] : []),
+              ],
+            },
+            select: {
+              billNo: true,
+              zohoBillId: true,
+              id: true,
+              inboundShipment: { select: { id: true, shipmentNo: true, status: true } },
+              _count: { select: { payments: true } },
+            },
           });
           // Auto-cleanup orphaned VendorBills (no shipment + no payments) so they can be re-fetched
           const orphanedBillIds = existingBills
@@ -327,13 +339,16 @@ export async function POST(req: NextRequest) {
           if (orphanedBillIds.length > 0) {
             await prisma.vendorBill.deleteMany({ where: { id: { in: orphanedBillIds } } });
           }
-          // Only block bills that still have a shipment or payments
-          const existingMap = new Map(
-            existingBills
-              .filter((b) => b.inboundShipment || b._count.payments > 0)
-              .map((b) => [b.billNo, b])
+          // Only block bills that still have a shipment or payments; match by Zoho bill ID first, then billNo.
+          const activeExisting = existingBills.filter((b) => b.inboundShipment || b._count.payments > 0);
+          const existingByZohoId = new Map(
+            activeExisting.filter((b) => b.zohoBillId).map((b) => [b.zohoBillId!, b])
           );
-          const newBills = bills.filter((b) => !existingMap.has(b.bill_number));
+          const existingByBillNo = new Map(activeExisting.map((b) => [b.billNo, b]));
+          const findExistingBill = (b: IntegrationBill) =>
+            existingByZohoId.get(b.bill_id) ?? existingByBillNo.get(b.bill_number);
+
+          const newBills = bills.filter((b) => !findExistingBill(b));
 
           // ALREADY-IMPORTED IS NOT AN ERROR.
           //
@@ -341,10 +356,10 @@ export async function POST(req: NextRequest) {
           // "partial" and the notification announce failures — for the entirely normal case
           // of re-fetching a window whose bills are already in. They belong in `skipped`
           // (§5.2), which the inbound screen renders as a neutral "Already imported" card.
-          const skippedBills = bills.filter((b) => existingMap.has(b.bill_number));
+          const skippedBills = bills.filter((b) => Boolean(findExistingBill(b)));
           for (const sb of skippedBills) {
             const ref = sb.bill_number;
-            const existing = existingMap.get(ref);
+            const existing = findExistingBill(sb);
             const shipment = existing?.inboundShipment;
             alreadyImported++;
             skippedItems.push(

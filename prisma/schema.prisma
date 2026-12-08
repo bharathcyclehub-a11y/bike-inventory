@@ -1406,6 +1406,9 @@ model VendorBill {
   purchaseOrderId  String?
   purchaseOrder    PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id])
   billNo           String
+  zohoBillId       String?
+  zohoBillNumber   String?
+  zohoOrganizationId String?
   billDate         DateTime
   dueDate          DateTime
   amount           Float
@@ -1426,6 +1429,7 @@ model VendorBill {
   ledgerEntries     BrandLedgerEntry[] // brand statement rows matched to this bill
 
   @@unique([vendorId, billNo])
+  @@unique([zohoOrganizationId, zohoBillId])
   @@index([vendorId])
   @@index([status])
   @@index([dueDate])

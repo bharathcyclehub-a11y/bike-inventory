@@ -53,7 +53,15 @@ const NON_CYCLE_EXCLUDE_TOKENS = [
   "service",
 ];
 
-const NUMERIC_WHEEL_SIZE_REGEX = /^(10|12|14|16|18|20|22|24|26|27\.5|28|29|700c?)(\s|$)/i;
+const NUMERIC_WHEEL_SIZE_REGEX = /^(10|12|14|16|18|20|22|24|26|27\.5|28|29|700c?)(t|"|'|-|\s|$)/i;
+const CYCLE_SKU_REGEX = /^C(10|12|14|16|18|20|22|24|26|27\.5|275|28|29)/i;
+
+export function isCycleHint(opts: { hsn?: string | null; sku?: string | null }): boolean {
+  const hsn = (opts.hsn ?? "").trim();
+  if (hsn.startsWith("8712")) return true;
+  const sku = (opts.sku ?? "").trim();
+  return Boolean(sku && CYCLE_SKU_REGEX.test(sku));
+}
 
 export function isBicycleCategoryName(name: string | null | undefined): boolean {
   const n = (name ?? "").trim().toLowerCase();
@@ -130,17 +138,51 @@ function escapeRegex(s: string): string {
 }
 
 /**
+ * Return the highest trailing integer `N` already used locally for `{prefix}-{N}`
+ * across `inventory_units`, `InboundLineItem.serialNumbers`, and `counter`.
+ */
+export async function getLocalMaxSerialNumber(db: Db, prefix: string): Promise<number> {
+  const likePattern = `${prefix}-%`;
+  const trailingIntRegex = `^${escapeRegex(prefix)}-([0-9]+)$`;
+  const key = `SERIAL:${prefix}`;
+
+  const [rows, counter] = await Promise.all([
+    db.$queryRaw<Array<{ max_num: number | null }>>(Prisma.sql`
+      SELECT GREATEST(
+        COALESCE((
+          SELECT MAX((substring("unit_code" FROM ${trailingIntRegex}))::int)
+          FROM "inventory_units"
+          WHERE "unit_code" LIKE ${likePattern}
+            AND "unit_code" ~ ${trailingIntRegex}
+        ), 0),
+        COALESCE((
+          SELECT MAX((substring(sn FROM ${trailingIntRegex}))::int)
+          FROM "InboundLineItem", LATERAL unnest("serialNumbers") AS sn
+          WHERE sn LIKE ${likePattern}
+            AND sn ~ ${trailingIntRegex}
+        ), 0)
+      )::int AS max_num
+    `),
+    db.counter.findUnique({ where: { key }, select: { current: true } }),
+  ]);
+
+  return Math.max(rows[0]?.max_num ?? 0, counter?.current ?? 0);
+}
+
+/**
  * Atomically allocate `count` sequential Zoho-format serial numbers (`{CAT}-{SKU}-{N}`, e.g.
  * `C20-2282-1`, `C20-2282-2`, ...) for a product.
  *
  * Uses `nextSequenceBlock` keyed per SKU prefix so two simultaneous invoices never mint the
- * same serial, and seeds from any pre-existing `{prefix}-{int}` rows in `inventory_units` +
- * `InboundLineItem.serialNumbers` so manual/Zakya serials never collide.
+ * same serial, and seeds from any pre-existing `{prefix}-{int}` rows in `inventory_units`,
+ * `InboundLineItem.serialNumbers`, plus an optional `minSeed` (e.g. Zoho Inventory's max serial)
+ * so manual/Zoho serials never collide.
  */
 export async function allocateProductSerialCodes(
   tx: Db,
   productId: string,
-  count: number
+  count: number,
+  minSeed = 0
 ): Promise<string[]> {
   if (!Number.isInteger(count) || count < 1) return [];
 
@@ -156,9 +198,11 @@ export async function allocateProductSerialCodes(
   const likePattern = `${prefix}-%`;
   const trailingIntRegex = `^${escapeRegex(prefix)}-([0-9]+)$`;
   const key = `SERIAL:${prefix}`;
+  const floor = Number.isInteger(minSeed) && minSeed > 0 ? minSeed : 0;
 
   const seedSql = Prisma.sql`
     SELECT GREATEST(
+      ${floor},
       COALESCE((
         SELECT MAX((substring("unit_code" FROM ${trailingIntRegex}))::int)
         FROM "inventory_units"
