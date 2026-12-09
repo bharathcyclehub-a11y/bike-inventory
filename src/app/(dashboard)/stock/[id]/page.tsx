@@ -306,12 +306,13 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
         </div>
       )}
 
-      <div className="flex items-center gap-2 mb-4">
-        <Link href={backHref} aria-label="Back to Stock" className="p-2 -ml-2 rounded-lg hover:bg-slate-100 focus-ring"><ArrowLeft className="h-5 w-5 text-slate-600" /></Link>
-        <div className="flex-1 min-w-0">
-          <h1 className="text-lg font-bold text-slate-900 truncate">{product.name}</h1>
+      <div className="flex flex-wrap items-start gap-x-2 gap-y-2 mb-4">
+        <Link href={backHref} aria-label="Back to Stock" className="p-2 -ml-2 rounded-lg hover:bg-slate-100 focus-ring shrink-0"><ArrowLeft className="h-5 w-5 text-slate-600" /></Link>
+        <div className="flex-1 min-w-[12rem] basis-[calc(100%-3rem)] sm:basis-0 pt-1">
+          <h1 className="text-lg font-bold leading-snug text-slate-900 line-clamp-2 break-words" title={product.name}>{product.name}</h1>
           <p className="text-xs text-slate-500 tabular-nums truncate">{product.sku}</p>
         </div>
+        <div className="flex items-center gap-2 ml-auto shrink-0">
         {canEdit && (
           <button
             onClick={async () => {
@@ -347,6 +348,7 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
           sellingPrice: product.sellingPrice,
           brand: product.brand?.name,
         }} />
+        </div>
       </div>
 
       {editing && (

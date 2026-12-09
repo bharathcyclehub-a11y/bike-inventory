@@ -4,7 +4,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { stockCountUpdateSchema } from "@/lib/validations";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { requireAccess, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan, getAccess, canApproveByHierarchy, assertApprovalHierarchy } from "@/lib/rbac";
 import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { logActivity } from "@/lib/activity-log";
@@ -841,6 +841,8 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   const { id } = await params;
   try {
     const user = await requireFeature("stock_audit", "delete");
+    const { access } = await requireAccess();
+    const isTier1Admin = (access.roleHierarchyLevel ?? 3) <= 1;
 
     const stockCount = await prisma.stockCount.findUnique({
       where: { id },
@@ -848,9 +850,9 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     });
     if (!stockCount) return errorResponse("Stock count not found", 404);
 
-    if (stockCount.status === "APPROVED") {
+    if (stockCount.status === "APPROVED" && !isTier1Admin) {
       return errorResponse(
-        "Approved stock counts are locked as audit history. To wipe test audit history and reset warehouse stock to 0, use Reset Warehouse Stock on the Stock Audit dashboard.",
+        "Approved stock counts are locked as audit history. Only a Tier 1 System Administrator can delete an approved audit record.",
         403
       );
     }

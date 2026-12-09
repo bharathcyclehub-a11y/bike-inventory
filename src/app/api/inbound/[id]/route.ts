@@ -883,46 +883,73 @@ export async function DELETE(
         where: { inboundShipmentId: id, status: "EXPECTED" },
       });
 
-      // Capture the actual warehouse(s) holding this shipment's live units BEFORE retiring them,
-      // as a fallback for older lines whose `binId` was null.
+      // Capture the actual warehouse(s) and live count holding this shipment's still-live units BEFORE retiring them.
+      // Any units already marked RESET (e.g. by Reset Warehouse Stock) have ALREADY been deducted from StockLevel,
+      // so we must NOT double-deduct them or fail when onHand is 0 after a reset.
+      const allNonExpectedCount = await tx.inventoryUnit.count({
+        where: { inboundShipmentId: id, status: { not: "EXPECTED" } },
+      });
       const liveShipmentUnits = await tx.inventoryUnit.findMany({
         where: { inboundShipmentId: id, status: { notIn: ["EXPECTED", "SOLD", "LOST", "RESET"] } },
-        select: { id: true, productId: true, warehouseId: true },
+        select: { id: true, productId: true, warehouseId: true, inboundLineItemId: true },
       });
       const unitWarehouseByProduct = new Map<string, string>();
+      const liveCountByProduct = new Map<string, number>();
+      const liveCountByLineItem = new Map<string, number>();
       for (const u of liveShipmentUnits) {
         if (!unitWarehouseByProduct.has(u.productId)) {
           unitWarehouseByProduct.set(u.productId, u.warehouseId);
+        }
+        liveCountByProduct.set(u.productId, (liveCountByProduct.get(u.productId) ?? 0) + 1);
+        if (u.inboundLineItemId) {
+          liveCountByLineItem.set(
+            u.inboundLineItemId,
+            (liveCountByLineItem.get(u.inboundLineItemId) ?? 0) + 1
+          );
         }
       }
 
       const retiredUnits = await retireUnits(tx, liveShipmentUnits.map((u) => u.id), "LOST");
 
+      // Unlink all remaining historical (LOST / RESET) units from this shipment & its line items
+      // so deleting the InboundShipment never violates `InventoryUnit_inbound_shipment_id_fkey`.
+      await tx.inventoryUnit.updateMany({
+        where: { inboundShipmentId: id },
+        data: { inboundShipmentId: null, inboundLineItemId: null },
+      });
+
       // Reverse stock for delivered or partially scanned items from the exact warehouse that received them
       for (const li of shipment.lineItems) {
         const receivedQty = li.isDelivered ? (li.deliveredQty ?? li.quantity) : (li.deliveredQty ?? 0);
         if (receivedQty > 0 && li.productId) {
-          const qty = receivedQty;
+          // For serialized lines (or shipments that generated units), only reverse units that were STILL LIVE
+          // prior to this delete (already-RESET units were already cleared from StockLevel).
+          const desiredReverse =
+            li.isSerialized || allNonExpectedCount > 0
+              ? (liveCountByLineItem.get(li.id) ??
+                Math.min(receivedQty, liveCountByProduct.get(li.productId) ?? 0))
+              : receivedQty;
+
           const product = await tx.product.findUnique({ where: { id: li.productId } });
-          if (product && qty > 0) {
+          if (product && desiredReverse > 0) {
             const targetWarehouseId = li.bin?.warehouseId ?? unitWarehouseByProduct.get(product.id) ?? null;
             if (targetWarehouseId) {
               const level = await tx.stockLevel.findUnique({
                 where: { productId_warehouseId: { productId: product.id, warehouseId: targetWarehouseId } },
                 select: { quantity: true },
               });
-              const onHand = level?.quantity ?? 0;
-              if (onHand < qty) {
-                throw new Error(
-                  `Cannot reverse ${qty} of ${li.productName} (${product.sku}): receiving warehouse holds only ${onHand}. Some stock has already moved out.`
-                );
+              const onHand = Math.max(0, level?.quantity ?? 0);
+              const qtyToDeduct = Math.min(desiredReverse, onHand);
+              if (qtyToDeduct > 0) {
+                await adjustWarehouseQty(tx, product.id, targetWarehouseId, -qtyToDeduct);
+                if (li.bin?.id) await syncBinStock(tx, [li.bin.id]);
+                await reconcileWarehouseReservations(tx, product.id, targetWarehouseId);
               }
-              await adjustWarehouseQty(tx, product.id, targetWarehouseId, -qty);
-              if (li.bin?.id) await syncBinStock(tx, [li.bin.id]);
-              await reconcileWarehouseReservations(tx, product.id, targetWarehouseId);
             } else {
-              // Legacy pre-bin receipt with no unit records: best-effort reversal
-              await deductAnywhere(tx, product.id, qty, `${li.productName} (${product.sku})`);
+              const safeQty = Math.min(desiredReverse, Math.max(0, product.currentStock));
+              if (safeQty > 0) {
+                await deductAnywhere(tx, product.id, safeQty, `${li.productName} (${product.sku})`);
+              }
             }
           }
           // Delete inventory transactions for this shipment
@@ -932,28 +959,38 @@ export async function DELETE(
         }
       }
 
-      // Reset pre-bookings
+      // Reset pre-bookings BEFORE deleting line items / shipment
       await tx.preBooking.updateMany({
         where: { matchedShipmentId: id },
         data: { status: "WAITING", matchedShipmentId: null, matchedLineItemId: null },
       });
 
-      // Delete line items, then shipment
-      await tx.inboundLineItem.deleteMany({ where: { shipmentId: id } });
+      const linkedVendorBillId = shipment.vendorBillId;
 
-      // Delete linked VendorBill (so it can be re-fetched from Zoho)
-      if (shipment.vendorBillId) {
-        // Only delete if no payments recorded against it
-        const paymentCount = await tx.vendorPayment.count({ where: { billId: shipment.vendorBillId } });
+      // Delete line items, then delete the InboundShipment FIRST (so InboundShipment_vendorBillId_fkey is released)
+      await tx.inboundLineItem.deleteMany({ where: { shipmentId: id } });
+      await tx.inboundShipment.delete({ where: { id } });
+
+      // Now safely delete the linked VendorBill if it has no recorded payments
+      if (linkedVendorBillId) {
+        const paymentCount = await tx.vendorPayment.count({ where: { billId: linkedVendorBillId } });
         if (paymentCount === 0) {
-          await tx.vendorBill.delete({ where: { id: shipment.vendorBillId } });
-        } else {
-          // Unlink but keep the VendorBill
-          await tx.inboundShipment.update({ where: { id }, data: { vendorBillId: null } });
+          await tx.vendorIssue.updateMany({
+            where: { billId: linkedVendorBillId },
+            data: { billId: null },
+          });
+          await tx.bankTransaction.updateMany({
+            where: { suggestedBillId: linkedVendorBillId },
+            data: { suggestedBillId: null },
+          });
+          await tx.brandLedgerEntry.updateMany({
+            where: { billId: linkedVendorBillId },
+            data: { billId: null },
+          });
+          await tx.vendorBill.deleteMany({ where: { id: linkedVendorBillId } });
         }
       }
 
-      await tx.inboundShipment.delete({ where: { id } });
       return retiredUnits;
     });
 

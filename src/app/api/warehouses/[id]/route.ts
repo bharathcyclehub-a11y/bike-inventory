@@ -175,14 +175,18 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       warehouse._count.orderTransfersFrom + warehouse._count.orderTransfersTo;
     const blockers: string[] = [];
 
-    const nonZeroProducts = warehouse._count.stockLevels
-      ? await prisma.stockLevel.count({
-          where: {
-            warehouseId: id,
-            OR: [{ quantity: { not: 0 } }, { reservedQuantity: { not: 0 } }],
-          },
-        })
-      : 0;
+    const [nonZeroProducts, binInboundLines, binSecondHand] = await Promise.all([
+      warehouse._count.stockLevels
+        ? prisma.stockLevel.count({
+            where: {
+              warehouseId: id,
+              OR: [{ quantity: { not: 0 } }, { reservedQuantity: { not: 0 } }],
+            },
+          })
+        : Promise.resolve(0),
+      prisma.inboundLineItem.count({ where: { bin: { warehouseId: id } } }),
+      prisma.secondHandCycle.count({ where: { bin: { warehouseId: id } } }),
+    ]);
 
     if (nonZeroProducts > 0) {
       blockers.push(`${nonZeroProducts} product(s) still holding stock or holds`);
@@ -199,6 +203,8 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     if (transfers) blockers.push(`${transfers} transfer line(s)`);
     if (transferOrders) blockers.push(`${transferOrders} transfer order(s)`);
     if (warehouse._count.stockCounts) blockers.push(`${warehouse._count.stockCounts} stock audit(s)`);
+    if (binInboundLines) blockers.push(`${binInboundLines} inward putaway bin link(s)`);
+    if (binSecondHand) blockers.push(`${binSecondHand} second-hand cycle(s) in its bins`);
 
     if (blockers.length) {
       log.info("warehouse delete refused", { warehouseId: id, blockers });
@@ -212,8 +218,29 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     }
 
     await prisma.$transaction(async (tx) => {
-      // Remove any 0-qty / 0-hold StockLevel rows before deleting the warehouse so an unused
-      // warehouse with empty zeroed rows does not trip `StockLevel_warehouseId_fkey`.
+      // Remove bin movement logs referencing bins of this warehouse first so cascading Bin
+      // deletion does not trip `BinMovementLog_from_bin_id_fkey` / `BinMovementLog_to_bin_id_fkey`.
+      await tx.binMovementLog.deleteMany({
+        where: {
+          OR: [
+            { warehouseId: id },
+            { fromBin: { warehouseId: id } },
+            { toBin: { warehouseId: id } },
+          ],
+        },
+      });
+      await tx.deliveryUnitScan.updateMany({
+        where: { fromBin: { warehouseId: id } },
+        data: { fromBinId: null },
+      });
+      await tx.serialItem.updateMany({
+        where: { bin: { warehouseId: id } },
+        data: { binId: null },
+      });
+      await tx.product.updateMany({
+        where: { bin: { warehouseId: id } },
+        data: { binId: null },
+      });
       await tx.stockLevel.deleteMany({
         where: { warehouseId: id, quantity: 0, reservedQuantity: 0 },
       });
