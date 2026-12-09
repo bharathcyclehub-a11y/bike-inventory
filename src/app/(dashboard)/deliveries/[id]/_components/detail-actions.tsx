@@ -63,10 +63,9 @@ export function DetailActions({
   const mayApprove = canApprove("deliveries");
   const mayEditDelivery = canEdit("deliveries");
 
-  // R26a: dispatch and ship are blocked until the outward is approved. The server refuses either
-  // way; disabling the button is what stops a person pressing it and reading a refusal instead.
+  // R26a: dispatch and ship are blocked until the outward is approved. Hide dispatch actions
+  // until approved so the screen shows one step at a time.
   const blockedByApproval = !data.approved;
-  const dispatchTitle = blockedByApproval ? "Approval is needed before dispatch" : undefined;
 
   const handleStatusUpdate = async (status: string, extra?: Record<string, unknown>) => {
     setActionLoading(true);
@@ -79,13 +78,11 @@ export function DetailActions({
 
   return (
     <div className="space-y-3">
-      {/* Non-blocking accessory / charger packing reminder before handover or dispatch (Q7) */}
+      {/* Compact accessory packing reminder (Q7) */}
       {(data.status === "PENDING" || data.status === "VERIFIED" || data.status === "SCHEDULED" || data.status === "PACKED") && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 mt-0.5" aria-hidden="true" />
-          <span>
-            <strong className="text-slate-900">Accessory Check:</strong>{" "}Verify charger, bell, stand, mudguards &amp; promised accessories before dispatch/handover.
-          </span>
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+          <span className="truncate font-medium">Check: Charger · Bell · Stand · Mudguards</span>
         </div>
       )}
 
@@ -216,13 +213,12 @@ export function DetailActions({
         </div>
       )}
 
-      {/* Inside Bangalore: SCHEDULED -> OUT_FOR_DELIVERY / Batch Dispatch (R8: no direct SCHEDULED -> DELIVERED bypass) */}
-      {data.status === "SCHEDULED" && !isOuts && !showHandover && (
+      {/* Inside Bangalore: SCHEDULED -> OUT_FOR_DELIVERY / Batch Dispatch (only shown once approved) */}
+      {data.status === "SCHEDULED" && !isOuts && !showHandover && !blockedByApproval && (
         <div className="grid grid-cols-2 gap-2">
           <button
             onClick={() => handleStatusUpdate("OUT_FOR_DELIVERY")}
-            disabled={actionLoading || blockedByApproval}
-            title={dispatchTitle}
+            disabled={actionLoading}
             className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
           >
             <Truck className="h-4 w-4 text-slate-500" />
@@ -239,9 +235,9 @@ export function DetailActions({
         </div>
       )}
 
-      {/* Outstation: SCHEDULED -> dispatch form / PACKED */}
+      {/* Outstation: SCHEDULED -> PACKED, plus Dispatch once approved */}
       {data.status === "SCHEDULED" && isOuts && !showDispatch && (
-        <div className="grid grid-cols-2 gap-2">
+        <div className={`grid gap-2 ${blockedByApproval ? "grid-cols-1" : "grid-cols-2"}`}>
           <button
             onClick={() => handleStatusUpdate("PACKED")}
             disabled={actionLoading}
@@ -250,15 +246,16 @@ export function DetailActions({
             <Package className="h-4 w-4 text-slate-500" />
             <span>Mark Packed</span>
           </button>
-          <button
-            onClick={() => setShowDispatch(true)}
-            disabled={actionLoading || blockedByApproval}
-            title={dispatchTitle}
-            className="flex items-center justify-center gap-1.5 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
-          >
-            <Truck className="h-4 w-4" />
-            <span>Dispatch</span>
-          </button>
+          {!blockedByApproval && (
+            <button
+              onClick={() => setShowDispatch(true)}
+              disabled={actionLoading}
+              className="flex items-center justify-center gap-1.5 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
+            >
+              <Truck className="h-4 w-4" />
+              <span>Dispatch</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -317,28 +314,29 @@ export function DetailActions({
               </div>
             </div>
           )}
-          <button
-            onClick={() => {
-              if (isOuts) {
-                if (!inlineTrackingNo.trim()) {
-                  onError("Enter the Courier AWB / Tracking Number before marking Shipped.");
-                  return;
+          {!blockedByApproval && (
+            <button
+              onClick={() => {
+                if (isOuts) {
+                  if (!inlineTrackingNo.trim()) {
+                    onError("Enter the Courier AWB / Tracking Number before marking Shipped.");
+                    return;
+                  }
+                  void handleStatusUpdate("SHIPPED", {
+                    courierTrackingNo: inlineTrackingNo.trim(),
+                    ...(inlineCourierName.trim() ? { courierName: inlineCourierName.trim() } : {}),
+                  });
+                } else {
+                  void handleStatusUpdate("SHIPPED");
                 }
-                void handleStatusUpdate("SHIPPED", {
-                  courierTrackingNo: inlineTrackingNo.trim(),
-                  ...(inlineCourierName.trim() ? { courierName: inlineCourierName.trim() } : {}),
-                });
-              } else {
-                void handleStatusUpdate("SHIPPED");
-              }
-            }}
-            disabled={actionLoading || blockedByApproval || (isOuts && !inlineTrackingNo.trim())}
-            title={dispatchTitle}
-            className="w-full flex items-center justify-center gap-2 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            <span>Mark Shipped</span>
-            <ArrowRight className="h-4 w-4" aria-hidden="true" />
-          </button>
+              }}
+              disabled={actionLoading || (isOuts && !inlineTrackingNo.trim())}
+              className="w-full flex items-center justify-center gap-2 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <span>Mark Shipped</span>
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
           <button
             onClick={() => handleStatusUpdate("VERIFIED")}
             disabled={actionLoading}

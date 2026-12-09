@@ -1,6 +1,7 @@
 export const dynamic = "force-dynamic";
 
 import { NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { getCurrentUser } from "@/lib/auth-helpers";
@@ -121,17 +122,26 @@ export async function GET(req: NextRequest) {
 
     // 2. Transfers: In-transit arrivals + Approved waiting to send
     if (canViewTransfers) {
+      const transferFilters: Prisma.TransferOrderWhereInput[] = [];
+      if (storeId) {
+        transferFilters.push({
+          OR: [{ toWarehouse: { storeId } }, { fromWarehouse: { storeId } }],
+        });
+      }
+      if (user.warehouseId) {
+        transferFilters.push({
+          OR: [
+            { fromWarehouseId: user.warehouseId },
+            { toWarehouseId: user.warehouseId },
+            { assignedToId: user.id },
+          ],
+        });
+      }
+
       const transfers = await prisma.transferOrder.findMany({
         where: {
           status: { in: ["IN_TRANSIT", "APPROVED"] },
-          ...(storeId
-            ? {
-                OR: [
-                  { toWarehouse: { storeId } },
-                  { fromWarehouse: { storeId } },
-                ],
-              }
-            : {}),
+          ...(transferFilters.length > 0 ? { AND: transferFilters } : {}),
         },
         orderBy: { updatedAt: "desc" },
         take: 50,
@@ -139,6 +149,10 @@ export async function GET(req: NextRequest) {
           id: true,
           orderNo: true,
           status: true,
+          assignedToId: true,
+          assignedTo: { select: { name: true } },
+          fromWarehouseId: true,
+          toWarehouseId: true,
           fromWarehouse: { select: { name: true } },
           toWarehouse: { select: { name: true } },
         },
@@ -150,11 +164,19 @@ export async function GET(req: NextRequest) {
           id: `transfer-${t.id}`,
           kind: "transfer",
           refNo: t.orderNo,
-          statusLabel: inTransit ? "On the way" : "Approved — waiting to send",
+          statusLabel: inTransit
+            ? "Arriving"
+            : t.assignedToId === user.id
+              ? "Assigned to you"
+              : "Waiting to send",
           statusTone: inTransit ? "blue" : "amber",
           title: routeLabel,
-          subtitle: inTransit ? "Waiting for arrival check" : "Attach document & dispatch van",
-          ctaLabel: inTransit ? "Check what arrived" : "Prepare dispatch",
+          subtitle: inTransit
+            ? "Ready to scan in Receive"
+            : t.assignedTo
+              ? `Assigned to ${t.assignedTo.name} · Scan stickers & send`
+              : "Scan stickers & send",
+          ctaLabel: inTransit ? "Scan & Receive" : "Scan & Send",
           href: `/transfers/${t.id}`,
           secondaryLabel: "Transfers",
           secondaryHref: "/transfers",

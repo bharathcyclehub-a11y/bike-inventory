@@ -9,17 +9,13 @@ import {
   Printer,
   CheckCircle2,
   AlertTriangle,
-  ShieldCheck,
-  QrCode,
   RefreshCw,
   ArrowRight,
-  Clock,
   Inbox,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { WorkbenchHeader, KpiTile } from "@/components/ui/workbench";
 import { useDebounce } from "@/hooks/use-debounce";
 import { type DateRangeKey } from "@/components/date-filter";
 import { FilterSheet } from "@/components/filter-sheet";
@@ -191,24 +187,14 @@ function InwardScreen() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const rawChip = searchParams.get("filter");
-  const chip: QuickChip = isInboundQuickFilter(rawChip) ? rawChip : "all";
+  const chip: QuickChip =
+    rawChip === "all" ? "all" : isInboundQuickFilter(rawChip) ? rawChip : "not_approved";
 
   const { canCreate, canApprove, canEdit, canView } = usePermissions();
   const canIntake = canCreate("inbound");
   const canApproveInward = canApprove("inbound");
   const canReceive = canEdit("inbound");
   const canPrintLabels = canCreate("barcode") || canView("inbound");
-
-  // Access-level UX profile (tailored per capability, never comparing role names)
-  const accessRoleBanner = canIntake && canApproveInward
-    ? "Admin / Ops Lead View — enter bills, verify Zoho push, approve shipments & oversee dock arrival."
-    : canApproveInward
-      ? "Approver View — review pending invoices & serial lots first, then approve before physical arrival."
-      : canIntake
-        ? "Manager Intake View — enter vendor invoices, pre-generate Cycle serials & verify Zoho Push status."
-        : canReceive
-          ? "Dock Receiver View — print/download {CAT}-{SKU}-{N} labels, take truck photo & scan cycles into bins."
-          : "Read-Only View — inspect shipment status, Zoho serials & audit trail.";
 
   const [vendors, setVendors] = useState<VendorOption[]>([]);
   useEffect(() => {
@@ -241,11 +227,11 @@ function InwardScreen() {
 
   const selectChip = (next: QuickChip) => {
     setFilter("ALL");
-    router.replace(next === "all" ? "/inbound" : `/inbound?filter=${next}`, { scroll: false });
+    router.replace(next === "not_approved" ? "/inbound" : `/inbound?filter=${next}`, { scroll: false });
   };
   const selectStatus = (next: StatusFilter) => {
     setFilter(next);
-    if (chip !== "all") router.replace("/inbound", { scroll: false });
+    if (chip !== "all") router.replace("/inbound?filter=all", { scroll: false });
   };
 
   const [reloadTick, setReloadTick] = useState(0);
@@ -323,112 +309,121 @@ function InwardScreen() {
   // Filter chip strip tailored slightly so Approvers & Dock Staff both find their primary queue cleanly
   const chips: Array<{ key: QuickChip; label: string }> = canReceive && !canApproveInward && !canIntake
     ? [
-        { key: "all", label: "All" },
+        { key: "not_approved", label: "Not Approved" },
         { key: "labels_ready", label: "Labels Ready" },
         { key: "partial", label: "Partial Arrival" },
-        { key: "not_approved", label: "Not Approved" },
         { key: "completed", label: "Completed" },
+        { key: "all", label: "All" },
       ]
     : [
-        { key: "all", label: "All" },
         { key: "not_approved", label: "Not Approved" },
         { key: "labels_ready", label: "Labels Ready" },
         { key: "partial", label: "Partial" },
         { key: "completed", label: "Completed" },
         { key: "returned", label: "Sent Back" },
         { key: "this_week", label: "This Week" },
+        { key: "all", label: "All" },
       ];
 
   return (
-    <div className="space-y-3 sm:space-y-3.5 pb-24 sm:pb-10">
-      <WorkbenchHeader
-        eyebrow="Operations · Stock Management"
-        title="Inward"
-        subtitle="Vendor invoice entry, Zoho serial push, pre-arrival barcode labels & dock scan putaway"
-        actions={
-          canIntake ? (
-            <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 w-full sm:w-auto">
-              <InvoiceReviewModal
-                mode="inward"
-                vendors={vendors}
-                onSuccess={(res) => {
-                  if (res.shipmentId) {
-                    router.push(`/inbound/${res.shipmentId}`);
-                  } else {
-                    fetchData();
-                  }
-                }}
-              />
-              <ManualInwardModal
-                vendors={vendors}
-                onCreated={(shipmentId) => router.push(`/inbound/${shipmentId}`)}
-              />
-            </div>
-          ) : undefined
-        }
-      />
-
-      {/* Access-level contextual UX ribbon */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700">
-        <div className="flex items-start sm:items-center gap-2 min-w-0">
-          {canApproveInward && !canIntake ? (
-            <ShieldCheck className="h-4 w-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-          ) : canReceive && !canIntake ? (
-            <QrCode className="h-4 w-4 text-[#185ad8] shrink-0 mt-0.5 sm:mt-0" />
-          ) : (
-            <Clock className="h-4 w-4 text-[#185ad8] shrink-0 mt-0.5 sm:mt-0" />
-          )}
-          <span className="font-medium leading-snug">{accessRoleBanner}</span>
-        </div>
-        {canApproveInward && (counts.not_approved ?? stats?.notApprovedCount ?? 0) > 0 && chip !== "not_approved" && (
-          <button
-            type="button"
-            onClick={() => selectChip("not_approved")}
-            className="shrink-0 rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
-          >
-            Review {counts.not_approved ?? stats?.notApprovedCount} Pending Approval →
-          </button>
+    <div className="space-y-2 pb-24 sm:pb-10">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-slate-900">Inward</h1>
+        {canIntake && (
+          <div className="flex items-center gap-1.5">
+            <InvoiceReviewModal
+              mode="inward"
+              vendors={vendors}
+              onSuccess={(res) => {
+                if (res.shipmentId) {
+                  router.push(`/inbound/${res.shipmentId}`);
+                } else {
+                  fetchData();
+                }
+              }}
+            />
+            <ManualInwardModal
+              vendors={vendors}
+              onCreated={(shipmentId) => router.push(`/inbound/${shipmentId}`)}
+            />
+          </div>
         )}
       </div>
 
-      {/* 2x2 Mobile / 4-Col Desktop KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <KpiTile
-          label="Not Approved"
-          value={counts.not_approved ?? stats?.notApprovedCount ?? 0}
-          tone="warning"
+      {/* Ultra-Compact 1-Row 4-Col Stat Strip (~46px height so invoices take center stage) */}
+      <div className="grid grid-cols-4 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden">
+        <button
+          type="button"
           onClick={() => selectChip("not_approved")}
-          active={chip === "not_approved"}
-        />
-        <KpiTile
-          label="Labels Ready · Expected"
-          value={`${counts.labels_ready ?? stats?.labelsReadyCount ?? 0}`}
-          tone="info"
+          aria-pressed={chip === "not_approved"}
+          className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
+            chip === "not_approved"
+              ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
+              : "hover:bg-slate-50/60"
+          }`}
+        >
+          <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
+            {counts.not_approved ?? stats?.notApprovedCount ?? 0}
+          </p>
+          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Not Approved</p>
+        </button>
+
+        <button
+          type="button"
           onClick={() => selectChip("labels_ready")}
-          active={chip === "labels_ready"}
-        />
+          aria-pressed={chip === "labels_ready"}
+          className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
+            chip === "labels_ready"
+              ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
+              : "hover:bg-slate-50/60"
+          }`}
+        >
+          <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
+            {counts.labels_ready ?? stats?.labelsReadyCount ?? 0}
+          </p>
+          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Labels Ready</p>
+        </button>
+
         {canIntake ? (
-          <KpiTile
-            label="Zoho Push Errors"
-            value={stats?.zohoPushErrorCount ?? 0}
-            tone={(stats?.zohoPushErrorCount ?? 0) > 0 ? "danger" : "success"}
-          />
+          <div className="px-2 py-1.5 text-center">
+            <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
+              {stats?.zohoPushErrorCount ?? 0}
+            </p>
+            <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Zoho Errors</p>
+          </div>
         ) : (
-          <KpiTile
-            label="Partial Arrival"
-            value={counts.partial ?? stats?.partialCount ?? 0}
-            tone="neutral"
+          <button
+            type="button"
             onClick={() => selectChip("partial")}
-            active={chip === "partial"}
-          />
+            aria-pressed={chip === "partial"}
+            className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
+              chip === "partial"
+                ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
+                : "hover:bg-slate-50/60"
+            }`}
+          >
+            <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
+              {counts.partial ?? stats?.partialCount ?? 0}
+            </p>
+            <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Partial</p>
+          </button>
         )}
-        <KpiTile
-          label="Done This Week"
-          value={stats?.completedThisWeek ?? stats?.deliveredThisMonth ?? 0}
-          tone="success"
+
+        <button
+          type="button"
           onClick={() => selectChip("completed")}
-          active={chip === "completed"}
-        />
+          aria-pressed={chip === "completed"}
+          className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
+            chip === "completed"
+              ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
+              : "hover:bg-slate-50/60"
+          }`}
+        >
+          <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
+            {stats?.completedThisWeek ?? stats?.deliveredThisMonth ?? 0}
+          </p>
+          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Done</p>
+        </button>
       </div>
 
       {listError && (
@@ -442,8 +437,8 @@ function InwardScreen() {
         />
       )}
 
-      {/* Single-Row Scrollable Quick Chips + Search Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3 space-y-2.5">
+      {/* Compact Flat Filter Pills + Slim Search Row (No outer card wrapper bloat) */}
+      <div className="space-y-1.5">
         <div
           role="tablist"
           aria-label="Filter inward shipments"
@@ -459,19 +454,15 @@ function InwardScreen() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => selectChip(c.key)}
-                className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1 h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
                   active
-                    ? "bg-[#185ad8] border-[#185ad8] text-white"
-                    : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                    ? "bg-slate-900 border-slate-900 text-white font-semibold"
+                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
                 }`}
               >
                 <span>{c.label}</span>
                 {count !== undefined && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                      active ? "bg-white/20 text-white" : "bg-white text-slate-600 border border-slate-200"
-                    }`}
-                  >
+                  <span className={`text-[11px] tabular-nums ${active ? "text-slate-300" : "text-slate-400"}`}>
                     {count}
                   </span>
                 )}
@@ -480,15 +471,15 @@ function InwardScreen() {
           })}
         </div>
 
-        <search aria-label="Search inward shipments" className="flex items-center gap-2">
+        <search aria-label="Search inward shipments" className="flex items-center gap-1.5">
           <div className="relative flex-1">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <Input
               id="inward-search"
-              placeholder="Search IB #, bill #, vendor, serial C20-…"
+              placeholder="Search IB #, bill #, vendor, serial…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="pl-9 min-h-[44px] sm:min-h-[38px] text-xs"
+              className="pl-8 h-9 min-h-[36px] bg-white text-xs"
             />
           </div>
           <FilterSheet

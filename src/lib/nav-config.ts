@@ -12,7 +12,6 @@ const DESKTOP_EXACT_ROUTES = new Set([
   "/barcode",
   "/deliveries",
   "/inbound",
-  "/more",
   "/reports",
   "/stock",
   "/team",

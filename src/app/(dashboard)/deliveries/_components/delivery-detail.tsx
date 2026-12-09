@@ -6,11 +6,12 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, ChevronDown } from "lucide-react";
 import { ActionConfirmation } from "@/components/ui/action-confirmation";
 import { ErrorBanner } from "@/components/ui/error-banner";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { apiTry } from "@/lib/api-client";
+import { usePermissions } from "@/lib/use-permissions";
 import { createLogger } from "@/lib/logger";
 import { StockShortLine } from "../[id]/_components/types";
 import { useDelivery } from "../[id]/_components/use-delivery";
@@ -18,10 +19,7 @@ import { DetailHeader } from "../[id]/_components/detail-header";
 import { SummaryCard } from "../[id]/_components/summary-card";
 import { CustomerInfoCard } from "../[id]/_components/customer-info-card";
 import { LineItemsCard } from "../[id]/_components/line-items-card";
-import { DeliveryDetailsCard } from "../[id]/_components/delivery-details-card";
 import { DeliveryDateEditor } from "../[id]/_components/delivery-date-editor";
-import { CourierInfoCard } from "../[id]/_components/courier-info-card";
-import { WhatsAppActions } from "../[id]/_components/whatsapp-actions";
 import { SelfFillLinkButton } from "../[id]/_components/self-fill-link-button";
 import { DetailActions } from "../[id]/_components/detail-actions";
 import { StockHoldCard } from "../[id]/_components/stock-hold-card";
@@ -58,14 +56,14 @@ export function DeliveryDetail({ id, backHref }: DeliveryDetailProps) {
   const [stockShort, setStockShort] = useState<StockShortLine[]>([]);
   const [templates, setTemplates] = useState<Record<string, string>>({});
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const { can, loading: permsLoading } = usePermissions();
 
   useEffect(() => {
+    if (permsLoading || !can("whatsapp_templates", "view")) return;
     void apiTry<Record<string, string>>("/api/whatsapp-templates").then((res) => {
       if (res.data) setTemplates(res.data);
-      // Not fatal: the WhatsApp buttons fall back to their built-in wording.
-      else log.warn("whatsapp templates not loaded", { status: res.status });
     });
-  }, []);
+  }, [permsLoading, can]);
 
   const handleStatusChange = async (status: string, extra?: Record<string, unknown>) => {
     const res = await apiTry<{ stockShort?: StockShortLine[] }>(`/api/deliveries/${id}`, {
@@ -188,7 +186,9 @@ export function DeliveryDetail({ id, backHref }: DeliveryDetailProps) {
             <ScanHandoverCard deliveryId={id} onRefreshParent={handleRefetch} />
           )}
 
-          <CustomerInfoCard data={data} onSaved={handleRefetch} />
+          {!customerSaved && (
+            <CustomerInfoCard data={data} onSaved={handleRefetch} />
+          )}
 
           <LineItemsCard lineItems={data.lineItems} />
 
@@ -204,8 +204,15 @@ export function DeliveryDetail({ id, backHref }: DeliveryDetailProps) {
                 }}
               />
 
-              <DeliveryDetailsCard data={data} deliveryId={id} onSaved={handleRefetch} onError={setActionError} />
-              <OutwardComplianceCard delivery={data} onDeliveryRefresh={handleRefetch} />
+              <details className="group mt-3 rounded-xl border border-slate-200 bg-white">
+                <summary className="flex items-center justify-between gap-2 px-3.5 py-3 text-xs font-semibold text-slate-700 cursor-pointer list-none">
+                  <span>E-Way Bill &amp; Returns</span>
+                  <ChevronDown className="h-4 w-4 text-slate-400 transition-transform group-open:rotate-180" aria-hidden="true" />
+                </summary>
+                <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-100">
+                  <OutwardComplianceCard delivery={data} onDeliveryRefresh={handleRefetch} />
+                </div>
+              </details>
             </>
           )}
         </div>
@@ -236,8 +243,6 @@ export function DeliveryDetail({ id, backHref }: DeliveryDetailProps) {
             </div>
 
             <DeliveryDateEditor data={data} deliveryId={id} onSaved={handleRefetch} onError={setActionError} />
-            <CourierInfoCard data={data} deliveryId={id} onSaved={handleRefetch} onError={setActionError} />
-            <WhatsAppActions data={data} deliveryId={id} templates={templates} onSent={handleRefetch} />
           </div>
         )}
       </div>

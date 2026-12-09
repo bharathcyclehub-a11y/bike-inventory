@@ -118,6 +118,7 @@ export interface AuditDetailSummary {
   misplacedItems?: MisplacedItemRow[];
   items?: AuditLineItem[];
   scopeLabel: string;
+  canParticipate?: boolean;
   canCorrectStock: boolean;
   totalItems: number;
   countedItems: number;
@@ -126,6 +127,14 @@ export interface AuditDetailSummary {
   totalCountedUnits?: number;
   totalVariance: number;
   itemsWithVariance: number;
+}
+
+export interface AuditSkuSearchResult {
+  id: string;
+  sku: string;
+  name: string;
+  brandName: string | null;
+  categoryName: string | null;
 }
 
 export interface ActiveScannedBin {

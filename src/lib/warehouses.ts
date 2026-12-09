@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { createLogger } from "@/lib/logger";
 import { listStores } from "@/lib/stores";
+import { serverCache } from "@/lib/server-cache";
 
 const log = createLogger("warehouses");
 
@@ -146,4 +147,5 @@ export async function primaryFloorWarehouse(
  */
 export function clearWarehouseCache() {
   cache = null;
+  serverCache.invalidatePrefix("warehouses:");
 }

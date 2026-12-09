@@ -9,7 +9,6 @@ import {
   Search,
   X,
   ArrowRight,
-  ArrowRightLeft,
   Star,
   Phone,
   Wrench,
@@ -21,13 +20,12 @@ import { getStatusLabel } from "@/lib/status-colors";
 import { formatINR } from "@/lib/utils";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ErrorBanner } from "@/components/ui/error-banner";
-import { MatchWarehousesButton } from "./_components/match-warehouses-button";
 import { ZohoImportFlow } from "./_components/zoho-import-flow";
 
 const log = createLogger("deliveries:hub-ui");
 
 type OutwardTier = "admin" | "manager" | "executor";
-type ChannelKey = "ALL" | "WALKOUT" | "BLR" | "OUTSTATION" | "BOX_PIECE" | "COMPLETED";
+type ChannelKey = "WALKOUT" | "BLR" | "OUTSTATION" | "BOX_PIECE" | "COMPLETED";
 
 interface UnitHint {
   sku: string;
@@ -100,7 +98,6 @@ interface DashboardResponse {
 }
 
 const CHANNELS: Array<{ key: ChannelKey; label: string }> = [
-  { key: "ALL", label: "All" },
   { key: "WALKOUT", label: "Walk-Out" },
   { key: "BLR", label: "BLR Van" },
   { key: "OUTSTATION", label: "Courier" },
@@ -111,10 +108,10 @@ const CHANNELS: Array<{ key: ChannelKey; label: string }> = [
 export default function DeliveriesPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialChannel = (searchParams.get("channel") as ChannelKey | null) || "ALL";
+  const initialChannel = (searchParams.get("channel") as ChannelKey | null) || "BLR";
 
   const [channel, setChannel] = useState<ChannelKey>(
-    CHANNELS.some((c) => c.key === initialChannel) ? initialChannel : "ALL"
+    CHANNELS.some((c) => c.key === initialChannel) ? initialChannel : "BLR"
   );
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebounce(search, 250);
@@ -186,7 +183,6 @@ export default function DeliveriesPage() {
 
   function channelCount(key: ChannelKey): number | null {
     if (!kpis) return null;
-    if (key === "ALL") return kpis.openTotal;
     if (key === "WALKOUT") return kpis.walkoutReady;
     if (key === "BLR") return kpis.blrOpen;
     if (key === "OUTSTATION") return kpis.outstationOpen;
@@ -217,79 +213,75 @@ export default function DeliveriesPage() {
         </div>
 
         {/* Utility row wrapped cleanly below heading on 390px */}
-        <div className="flex flex-wrap items-center gap-2">
-          {perms?.canFetch && (
+        {perms?.canFetch && (
+          <div className="flex flex-wrap items-center gap-2">
             <ZohoImportFlow canFetch={perms.canFetch} onImported={() => void loadHub()} />
-          )}
-          {perms?.canEdit && <MatchWarehousesButton onMatched={() => void loadHub()} />}
-          <Link
-            href="/transfers"
-            className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 text-xs font-medium text-slate-800 transition-colors"
-          >
-            <ArrowRightLeft className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-            <span>Transfers</span>
-          </Link>
-        </div>
+          </div>
+        )}
       </div>
 
-      {/* 2x2 Compact Mobile KPI Strip (Stitch Screen 1) */}
+      {/* Compact 4-column Single-Line KPI Strip */}
       {kpis && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-4 gap-1.5 sm:gap-2.5">
           {tier === "executor" ? (
             <>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Counter Walk-Out</p>
-                <p className="text-xl font-semibold text-slate-900 tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-indigo-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Walk-Out</p>
+                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                   {kpis.walkoutReady}
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">BLR Van Queue</p>
-                <p className="text-xl font-semibold text-slate-900 tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-blue-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">BLR Van</p>
+                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                   {kpis.blrOpen}
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Outstation Pack</p>
-                <p className="text-xl font-semibold text-slate-900 tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-amber-500 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Courier</p>
+                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                   {kpis.outstationOpen}
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Done This Month</p>
-                <p className="text-xl font-semibold text-[#047857] tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-emerald-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Done</p>
+                <p className="text-lg sm:text-xl font-bold text-[#047857] tabular-nums mt-0.5">
                   {kpis.deliveredThisMonthCount}
                 </p>
               </div>
             </>
           ) : (
             <>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Open Outward</p>
-                <p className="text-xl font-semibold text-slate-900 tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-blue-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Open</p>
+                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                   {kpis.openTotal}
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">BLR Van Today</p>
-                <p className="text-xl font-semibold text-slate-900 tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-amber-500 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">BLR Today</p>
+                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                   {kpis.blrTodaySlots}
-                  <span className="text-sm font-normal text-slate-400">/{kpis.blrTodaySlotMax}</span>
+                  <span className="text-xs sm:text-sm font-normal text-slate-400">/{kpis.blrTodaySlotMax}</span>
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Floor Short</p>
+              <div
+                className={`rounded-xl border border-slate-300 border-l-4 ${
+                  kpis.shortOnFloor > 0 ? "border-l-rose-600" : "border-l-slate-400"
+                } bg-white p-2 sm:p-3.5 min-w-0 shadow-xs`}
+              >
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Floor Short</p>
                 <p
-                  className={`text-xl font-semibold tabular-nums mt-0.5 ${
+                  className={`text-lg sm:text-xl font-bold tabular-nums mt-0.5 ${
                     kpis.shortOnFloor > 0 ? "text-[#BE123C]" : "text-slate-900"
                   }`}
                 >
                   {kpis.shortOnFloor}
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Box-Piece</p>
-                <p className="text-xl font-semibold text-[#1D4ED8] tabular-nums mt-0.5">
+              <div className="rounded-xl border border-slate-300 border-l-4 border-l-indigo-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
+                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Box-Piece</p>
+                <p className="text-lg sm:text-xl font-bold text-[#1D4ED8] tabular-nums mt-0.5">
                   {kpis.boxPieceTotalCount}
                 </p>
               </div>
@@ -386,12 +378,21 @@ export default function DeliveriesPage() {
               const firstHint = o.unitHints[0];
               const walkoutCandidate = isWalkoutCandidate(o);
               const isClosed = o.status === "DELIVERED" || o.status === "WALK_OUT";
+              const cardAccent = isClosed
+                ? "border-l-emerald-600"
+                : o.isShortOnFloor || o.status === "FLAGGED"
+                  ? "border-l-rose-600"
+                  : o.priorityAt || o.status === "OUT_FOR_DELIVERY" || o.status === "SHIPPED" || o.status === "IN_TRANSIT"
+                    ? "border-l-amber-500"
+                    : walkoutCandidate
+                      ? "border-l-indigo-600"
+                      : "border-l-blue-600";
 
               return (
                 <div
                   key={o.id}
                   onClick={() => openOrder(o)}
-                  className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5 cursor-pointer active:bg-slate-50"
+                  className={`rounded-xl border border-slate-300 border-l-4 ${cardAccent} bg-white p-3.5 space-y-2.5 cursor-pointer shadow-xs active:bg-slate-50`}
                 >
                   {/* Top row: Invoice + Status Pill */}
                   <div className="flex items-start justify-between gap-2">

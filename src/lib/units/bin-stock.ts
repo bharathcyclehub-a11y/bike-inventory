@@ -46,20 +46,21 @@ export async function syncBinStock(tx: Tx, binIds: Array<string | null | undefin
   ];
   const tracked = new Set<string>();
   if (orphanProducts.length > 0) {
-    const withUnits = await tx.inventoryUnit.findMany({
+    const withUnits = await tx.inventoryUnit.groupBy({
+      by: ["productId"],
       where: { productId: { in: orphanProducts } },
-      select: { productId: true },
-      distinct: ["productId"],
     });
     for (const u of withUnits) tracked.add(u.productId);
   }
 
   let zeroed = 0;
   let set = 0;
-  for (const r of existing) {
-    if (r.quantity === 0 || counted.has(key(r.binId, r.productId)) || !tracked.has(r.productId)) continue;
-    await tx.binStock.update({ where: { id: r.id }, data: { quantity: 0 } });
-    zeroed += 1;
+  const idsToZero = existing
+    .filter((r) => r.quantity !== 0 && !counted.has(key(r.binId, r.productId)) && tracked.has(r.productId))
+    .map((r) => r.id);
+  if (idsToZero.length > 0) {
+    await tx.binStock.updateMany({ where: { id: { in: idsToZero } }, data: { quantity: 0 } });
+    zeroed = idsToZero.length;
   }
   for (const [k, n] of counted) {
     const row = rows.get(k);

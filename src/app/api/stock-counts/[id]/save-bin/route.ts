@@ -4,6 +4,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { stockCountSaveBinSchema } from "@/lib/validations";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
@@ -42,8 +43,14 @@ export async function POST(
       },
     });
     if (!sc) return errorResponse("Stock audit not found", 404);
-    if (sc.assignedToId !== user.id) {
-      return errorResponse("Only the assigned auditor can save bin counts", 403);
+    const canSave = canParticipateInStockCount(user, {
+      assignedToId: sc.assignedToId,
+      storeId: sc.storeId,
+      warehouseId: sc.warehouseId,
+      isMultiBin: sc.stockCountBins.length > 0,
+    });
+    if (!canSave) {
+      return errorResponse("Only team members in this warehouse can save bin counts", 403);
     }
     if (sc.status !== "IN_PROGRESS") {
       return errorResponse(

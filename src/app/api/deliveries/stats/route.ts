@@ -8,27 +8,58 @@ export async function GET() {
   try {
     await requireFeature("deliveries", "view");
 
-    const baseWhere = { OR: [{ invoiceType: null as string | null }, { invoiceType: { not: "SERVICE" } }] };
-
     const now = new Date();
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    const [pending, verified, scheduled, outForDelivery, deliveredThisMonth, deliveredToday, flagged, prebooked, packed, shipped, inTransit, walkOut, walkOutToday] = await Promise.all([
-      prisma.delivery.count({ where: { ...baseWhere, status: "PENDING" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "VERIFIED" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "SCHEDULED" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "OUT_FOR_DELIVERY" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "DELIVERED", deliveredAt: { gte: startOfMonth } } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "DELIVERED", deliveredAt: { gte: startOfDay } } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "FLAGGED" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "PREBOOKED" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "PACKED" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "SHIPPED" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "IN_TRANSIT" } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "WALK_OUT", deliveredAt: { gte: startOfMonth } } }),
-      prisma.delivery.count({ where: { ...baseWhere, status: "WALK_OUT", deliveredAt: { gte: startOfDay } } }),
-    ]);
+    const [row] = await prisma.$queryRaw<
+      Array<{
+        pending: number;
+        verified: number;
+        scheduled: number;
+        outForDelivery: number;
+        deliveredThisMonth: number;
+        deliveredToday: number;
+        flagged: number;
+        prebooked: number;
+        packed: number;
+        shipped: number;
+        inTransit: number;
+        walkOut: number;
+        walkOutToday: number;
+      }>
+    >`
+      SELECT
+        COUNT(*) FILTER (WHERE "status" = 'PENDING')::int AS "pending",
+        COUNT(*) FILTER (WHERE "status" = 'VERIFIED')::int AS "verified",
+        COUNT(*) FILTER (WHERE "status" = 'SCHEDULED')::int AS "scheduled",
+        COUNT(*) FILTER (WHERE "status" = 'OUT_FOR_DELIVERY')::int AS "outForDelivery",
+        COUNT(*) FILTER (WHERE "status" = 'DELIVERED' AND "deliveredAt" >= ${startOfMonth})::int AS "deliveredThisMonth",
+        COUNT(*) FILTER (WHERE "status" = 'DELIVERED' AND "deliveredAt" >= ${startOfDay})::int AS "deliveredToday",
+        COUNT(*) FILTER (WHERE "status" = 'FLAGGED')::int AS "flagged",
+        COUNT(*) FILTER (WHERE "status" = 'PREBOOKED')::int AS "prebooked",
+        COUNT(*) FILTER (WHERE "status" = 'PACKED')::int AS "packed",
+        COUNT(*) FILTER (WHERE "status" = 'SHIPPED')::int AS "shipped",
+        COUNT(*) FILTER (WHERE "status" = 'IN_TRANSIT')::int AS "inTransit",
+        COUNT(*) FILTER (WHERE "status" = 'WALK_OUT' AND "deliveredAt" >= ${startOfMonth})::int AS "walkOut",
+        COUNT(*) FILTER (WHERE "status" = 'WALK_OUT' AND "deliveredAt" >= ${startOfDay})::int AS "walkOutToday"
+      FROM "Delivery"
+      WHERE ("invoiceType" IS NULL OR "invoiceType" <> 'SERVICE')
+    `;
+
+    const pending = row?.pending ?? 0;
+    const verified = row?.verified ?? 0;
+    const scheduled = row?.scheduled ?? 0;
+    const outForDelivery = row?.outForDelivery ?? 0;
+    const deliveredThisMonth = row?.deliveredThisMonth ?? 0;
+    const deliveredToday = row?.deliveredToday ?? 0;
+    const flagged = row?.flagged ?? 0;
+    const prebooked = row?.prebooked ?? 0;
+    const packed = row?.packed ?? 0;
+    const shipped = row?.shipped ?? 0;
+    const inTransit = row?.inTransit ?? 0;
+    const walkOut = row?.walkOut ?? 0;
+    const walkOutToday = row?.walkOutToday ?? 0;
 
     return successResponse({
       pending,

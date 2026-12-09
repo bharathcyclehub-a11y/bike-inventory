@@ -5,8 +5,9 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
+import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { stockCountMoveMisplacedSchema } from "@/lib/validations";
-import { syncBinStock } from "@/lib/units";
+import { LIVE_UNIT_STATUSES, syncBinStock } from "@/lib/units";
 import { getBinQtyMap } from "@/lib/units/bin-qty";
 import {
   loadDetailedWarehouseBinRules,
@@ -51,6 +52,7 @@ export async function POST(
         title: true,
         status: true,
         assignedToId: true,
+        storeId: true,
         warehouseId: true,
         stockCountBins: { select: { binId: true } },
       },
@@ -58,9 +60,17 @@ export async function POST(
     if (!sc) return errorResponse("Stock audit not found", 404);
 
     const canApprove = await userCan(user.id, "stock_audit", "approve");
-    if (sc.assignedToId !== user.id && !canApprove) {
+    const canMove =
+      canApprove ||
+      canParticipateInStockCount(user, {
+        assignedToId: sc.assignedToId,
+        storeId: sc.storeId,
+        warehouseId: sc.warehouseId,
+        isMultiBin: sc.stockCountBins.length > 0,
+      });
+    if (!canMove) {
       return errorResponse(
-        "Only the assigned auditor or a stock-audit approver can confirm post-audit moves",
+        "Only team members in this warehouse or a stock-audit approver can confirm post-audit moves",
         403
       );
     }
@@ -85,6 +95,7 @@ export async function POST(
           select: {
             id: true,
             unitCode: true,
+            status: true,
             warehouseId: true,
             binId: true,
             assembledAt: true,
@@ -200,15 +211,19 @@ export async function POST(
       if (claim.count !== 1) return null;
 
       if (misplaced.unitId && misplaced.unit) {
-        await tx.inventoryUnit.update({
-          where: { id: misplaced.unitId },
-          data: {
-            binId: destBin.id,
-            warehouseId: destBin.warehouseId,
-            ...(destBin.nonAssemblable ? { nonAssemblable: true } : {}),
-          },
-        });
-        await syncBinStock(tx, [misplaced.foundInBinId, destBin.id]);
+        if ((LIVE_UNIT_STATUSES as readonly string[]).includes(misplaced.unit.status)) {
+          await tx.inventoryUnit.update({
+            where: { id: misplaced.unitId },
+            data: {
+              binId: destBin.id,
+              warehouseId: destBin.warehouseId,
+              ...(destBin.nonAssemblable ? { nonAssemblable: true } : {}),
+            },
+          });
+          await syncBinStock(tx, [misplaced.foundInBinId, destBin.id]);
+        }
+        // RESET / LOST unit stickers keep 0 live stock until audit approval, where
+        // `destLine.scannedUnitIds` below reactivates the exact sticker into `destBin`.
       } else {
         // Uncoded SKU move between bins inside the same warehouse
         const srcRow = await tx.binStock.findUnique({

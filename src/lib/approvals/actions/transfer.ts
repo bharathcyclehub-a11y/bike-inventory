@@ -275,12 +275,14 @@ export function notifyTransferReturned(input: {
 }
 
 /**
- * A location asked another location for stock (request-only transfer flow, Dec 2026).
+ * A location asked another location for stock, or a manager assigned a stock transfer (Dec 2026).
  *
- * No approval is involved — the request is ready to send the moment it is raised. Two groups are
- * told: the staff pinned to the SOURCE location who hold `transfers.edit` (they scan and send it),
- * and every holder of `transfers.approve`, so a Manager sees each request as it is raised. The
- * person who asked is never notified about their own request. Never throws into the caller.
+ * No approval is involved — the transfer is ready to send the moment it is raised.
+ * - When `assignedToId` is set: notifies the assignee directly ("assigned to you") and notifies
+ *   holders of `transfers.approve` that the transfer was assigned.
+ * - When unassigned: notifies active `transfers.edit` staff pinned to the SOURCE location plus
+ *   holders of `transfers.approve`.
+ * The actor who raised it is never notified about their own action. Never throws into the caller.
  */
 export function notifyStockRequested(input: {
   orderId: string;
@@ -291,9 +293,41 @@ export function notifyStockRequested(input: {
   fromName: string;
   toName: string;
   units: number;
+  assignedToId?: string | null;
+  assignedToName?: string | null;
 }) {
   after(async () => {
     try {
+      const unitLabel = `${input.units} unit${input.units === 1 ? "" : "s"}`;
+
+      if (input.assignedToId) {
+        if (input.assignedToId !== input.actorId) {
+          await notify("stock.transfer_needed", {
+            recipients: [input.assignedToId],
+            title: `Stock Transfer ${input.orderNo} assigned to you`,
+            body: `Scan & send ${unitLabel} from ${input.fromName} to ${input.toName} · by ${input.actorName}`,
+            refId: input.orderId,
+            link: `/transfers/${input.orderId}`,
+            data: { activity: "TRANSFER", recordId: input.orderId },
+          });
+        }
+
+        const managers = (await usersWithPermission("transfers", "approve")).filter(
+          (uid) => uid !== input.actorId && uid !== input.assignedToId
+        );
+        if (managers.length > 0) {
+          await notify("stock.transfer_needed", {
+            recipients: managers,
+            title: `Stock Transfer ${input.orderNo} assigned to ${input.assignedToName ?? "staff"}`,
+            body: `${unitLabel} from ${input.fromName} to ${input.toName} · by ${input.actorName}`,
+            refId: input.orderId,
+            link: `/transfers/${input.orderId}`,
+            data: { activity: "TRANSFER", recordId: input.orderId },
+          });
+        }
+        return;
+      }
+
       const [editors, managers, sourceStaff] = await Promise.all([
         usersWithPermission("transfers", "edit"),
         usersWithPermission("transfers", "approve"),
@@ -311,7 +345,7 @@ export function notifyStockRequested(input: {
       }
       await notify("stock.transfer_needed", {
         recipients,
-        title: `${input.toName} requested ${input.units} unit${input.units === 1 ? "" : "s"}`,
+        title: `Send ${unitLabel} to ${input.toName}`,
         body: `From ${input.fromName} · ${input.orderNo} · by ${input.actorName}`,
         refId: input.orderId,
         link: `/transfers/${input.orderId}`,
@@ -319,6 +353,55 @@ export function notifyStockRequested(input: {
       });
     } catch (error) {
       log.error("stock request notification failed", {
+        orderId: input.orderId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+}
+
+/**
+ * Stock was scanned and sent towards a destination warehouse. Notifies active staff pinned to the
+ * destination who hold `transfers.edit` plus holders of `transfers.approve` (excluding the sender).
+ * Never throws into the caller.
+ */
+export function notifyTransferDispatched(input: {
+  orderId: string;
+  orderNo: string;
+  actorId: string;
+  actorName: string;
+  fromName: string;
+  toWarehouseId: string;
+  toName: string;
+  units: number;
+}) {
+  after(async () => {
+    try {
+      const [editors, managers, destStaff] = await Promise.all([
+        usersWithPermission("transfers", "edit"),
+        usersWithPermission("transfers", "approve"),
+        prisma.user.findMany({
+          where: { warehouseId: input.toWarehouseId, isActive: true },
+          select: { id: true },
+        }),
+      ]);
+      const editorSet = new Set(editors);
+      const receivers = destStaff.map((u) => u.id).filter((uid) => editorSet.has(uid));
+      const recipients = [...new Set([...receivers, ...managers])].filter((uid) => uid !== input.actorId);
+      if (recipients.length === 0) {
+        log.debug("transfer dispatched but nobody to notify", { orderId: input.orderId });
+        return;
+      }
+      await notify("stock.transfer_needed", {
+        recipients,
+        title: `${input.units} unit${input.units === 1 ? "" : "s"} arriving at ${input.toName}`,
+        body: `Sent from ${input.fromName} · ${input.orderNo} · by ${input.actorName}`,
+        refId: input.orderId,
+        link: `/transfers/${input.orderId}`,
+        data: { activity: "TRANSFER", recordId: input.orderId },
+      });
+    } catch (error) {
+      log.error("transfer dispatched notification failed", {
         orderId: input.orderId,
         message: error instanceof Error ? error.message : String(error),
       });

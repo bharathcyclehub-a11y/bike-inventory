@@ -56,6 +56,12 @@ export async function POST(req: NextRequest) {
       return errorResponse("These permissions are reserved for the system role", 400);
     }
 
+    const defaultHierarchyLevel =
+      /\b(MANAGER|SUPERVISOR|HEAD|LEAD)\b/i.test(data.name) ||
+      /(MANAGER|SUPERVISOR|HEAD|LEAD)/i.test(key)
+        ? 2
+        : 3;
+
     const role = await prisma.role.create({
       data: {
         key,
@@ -64,7 +70,7 @@ export async function POST(req: NextRequest) {
         // Roles created through the UI are never system roles — only the seed creates those,
         // so an admin cannot accidentally mint an undeletable role.
         isSystem: false,
-        hierarchyLevel: data.hierarchyLevel ?? 3,
+        hierarchyLevel: data.hierarchyLevel ?? defaultHierarchyLevel,
         permissions: data.permissionIds?.length
           ? { create: data.permissionIds.map((permissionId) => ({ permissionId })) }
           : undefined,

@@ -16,6 +16,17 @@
 
 import { cache } from "react";
 import { prisma } from "@/lib/db";
+import { serverCache } from "@/lib/server-cache";
+
+const RBAC_TTL_MS = 15_000;
+
+export function invalidateAccessCache(userId?: string): void {
+  if (userId) {
+    serverCache.invalidate(`rbac:access:${userId}`);
+  } else {
+    serverCache.invalidatePrefix("rbac:access:");
+  }
+}
 
 export type PermAction = "view" | "create" | "edit" | "delete" | "approve" | "fetch";
 
@@ -121,102 +132,122 @@ const EMPTY_ACCESS = (userId: string): ResolvedAccess => ({
   modules: [],
 });
 
+interface AccessJoinRow {
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  user_is_active: boolean;
+  user_warehouse_id: string | null;
+  user_store_id: string | null;
+  user_nav_tabs: string[] | null;
+  role_id: string;
+  role_key: string;
+  role_name: string;
+  role_hierarchy_level: number;
+  perm_action: string | null;
+  mod_key: string | null;
+  mod_label: string | null;
+  mod_icon: string | null;
+  mod_route: string | null;
+  mod_group: string | null;
+  mod_sort_order: number | null;
+  mod_divider_before: boolean | null;
+  parent_key: string | null;
+  parent_label: string | null;
+  parent_icon: string | null;
+  parent_route: string | null;
+  parent_group: string | null;
+  parent_sort_order: number | null;
+}
+
 /**
- * Resolve everything the user is allowed to do, in ONE query.
+ * Resolve everything the user is allowed to do, in ONE SQL round-trip.
  *
- * We walk role_permissions -> permissions -> modules rather than issuing a query per check,
- * because a page like /stock asks about view/edit/delete/create in a single render.
+ * We collapse User -> Role -> RolePermission -> Permission -> Module (+ parent) into a single
+ * LEFT JOIN query so guarded requests pay 1 round-trip instead of 6 nested Prisma queries.
  */
 export const getAccess = cache(async (userId: string): Promise<ResolvedAccess> => {
   if (!userId) return EMPTY_ACCESS(userId);
 
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: {
-      id: true,
-      // name and email are here for getCurrentUser — see ResolvedAccess.user.
-      name: true,
-      email: true,
-      isActive: true,
-      // See ResolvedAccess.user.warehouseId & storeId — site scoping, read once per request.
-      warehouseId: true,
-      storeId: true,
-      warehouse: { select: { storeId: true } },
-      // See ResolvedAccess.user.navTabs — a display preference, carried on this same read.
-      navTabs: true,
-      role: {
-        select: {
-          id: true,
-          key: true,
-          name: true,
-          isActive: true,
-          hierarchyLevel: true,
-          permissions: {
-            select: {
-              permission: {
-                select: {
-                  action: true,
-                  module: {
-                    select: {
-                      key: true,
-                      label: true,
-                      icon: true,
-                      route: true,
-                      group: true,
-                      sortOrder: true,
-                      dividerBefore: true,
-                      isActive: true,
-                      // The parent may not be granted — see GrantedModule.parent.
-                      parent: {
-                        select: {
-                          key: true,
-                          label: true,
-                          icon: true,
-                          route: true,
-                          group: true,
-                          sortOrder: true,
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
+  return serverCache.getOrSet(`rbac:access:${userId}`, RBAC_TTL_MS, async () => {
+    const rows = await prisma.$queryRaw<AccessJoinRow[]>`
+    SELECT
+      u."id"                             AS "user_id",
+      u."name"                           AS "user_name",
+      u."email"                          AS "user_email",
+      u."isActive"                       AS "user_is_active",
+      u."warehouseId"                    AS "user_warehouse_id",
+      COALESCE(u."storeId", w."storeId") AS "user_store_id",
+      u."navTabs"                        AS "user_nav_tabs",
+      r."id"                             AS "role_id",
+      r."key"                            AS "role_key",
+      r."name"                           AS "role_name",
+      r."hierarchyLevel"                 AS "role_hierarchy_level",
+      p."action"                         AS "perm_action",
+      m."key"                            AS "mod_key",
+      m."label"                          AS "mod_label",
+      m."icon"                           AS "mod_icon",
+      m."route"                          AS "mod_route",
+      m."group"                          AS "mod_group",
+      m."sortOrder"                      AS "mod_sort_order",
+      m."dividerBefore"                  AS "mod_divider_before",
+      pm."key"                           AS "parent_key",
+      pm."label"                         AS "parent_label",
+      pm."icon"                          AS "parent_icon",
+      pm."route"                         AS "parent_route",
+      pm."group"                         AS "parent_group",
+      pm."sortOrder"                     AS "parent_sort_order"
+    FROM "User" u
+    INNER JOIN "roles" r ON r."id" = u."roleId"
+    LEFT JOIN "Warehouse" w ON w."id" = u."warehouseId"
+    LEFT JOIN "role_permissions" rp ON rp."roleId" = r."id"
+    LEFT JOIN "permissions" p ON p."id" = rp."permissionId"
+    LEFT JOIN "modules" m ON m."id" = p."moduleId" AND m."isActive" = true
+    LEFT JOIN "modules" pm ON pm."id" = m."parent_id"
+    WHERE u."id" = ${userId}
+      AND u."isActive" = true
+      AND r."isActive" = true
+  `;
 
-  // An inactive user, or a user on a deactivated role, holds nothing.
-  if (!user || !user.isActive || !user.role || !user.role.isActive) {
+  if (rows.length === 0) {
     return EMPTY_ACCESS(userId);
   }
 
+  const head = rows[0];
   const permissions: ResolvedAccess["permissions"] = {};
   const moduleMap = new Map<string, GrantedModule>();
 
-  for (const { permission } of user.role.permissions) {
-    const mod = permission.module;
-    if (!mod.isActive) continue; // a disabled module grants nothing, even if the row survives
+  for (const row of rows) {
+    if (!row.mod_key || !row.perm_action) continue;
 
-    const action = permission.action as PermAction;
-    (permissions[mod.key] ??= {})[action] = true;
+    const action = row.perm_action as PermAction;
+    (permissions[row.mod_key] ??= {})[action] = true;
 
-    let entry = moduleMap.get(mod.key);
+    let entry = moduleMap.get(row.mod_key);
     if (!entry) {
+      const parent: ModuleParent | null = row.parent_key
+        ? {
+            key: row.parent_key,
+            label: row.parent_label ?? row.parent_key,
+            icon: row.parent_icon,
+            route: row.parent_route,
+            group: row.parent_group,
+            sortOrder: row.parent_sort_order ?? 0,
+          }
+        : null;
+
       entry = {
-        key: mod.key,
-        label: mod.label,
-        icon: mod.icon,
-        route: mod.route,
-        group: mod.group,
-        sortOrder: mod.sortOrder,
-        dividerBefore: mod.dividerBefore,
+        key: row.mod_key,
+        label: row.mod_label ?? row.mod_key,
+        icon: row.mod_icon,
+        route: row.mod_route,
+        group: row.mod_group,
+        sortOrder: row.mod_sort_order ?? 0,
+        dividerBefore: row.mod_divider_before === true,
         actions: [],
-        parent: mod.parent,
+        parent,
       };
-      moduleMap.set(mod.key, entry);
+      moduleMap.set(row.mod_key, entry);
     }
     entry.actions.push(action);
   }
@@ -228,22 +259,23 @@ export const getAccess = cache(async (userId: string): Promise<ResolvedAccess> =
 
   return {
     userId,
-    roleId: user.role.id,
-    roleKey: user.role.key,
-    roleName: user.role.name,
-    roleHierarchyLevel: user.role.hierarchyLevel,
+    roleId: head.role_id,
+    roleKey: head.role_key,
+    roleName: head.role_name,
+    roleHierarchyLevel: head.role_hierarchy_level,
     user: {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      isActive: user.isActive,
-      warehouseId: user.warehouseId,
-      storeId: user.storeId ?? user.warehouse?.storeId ?? null,
-      navTabs: user.navTabs,
+      id: head.user_id,
+      name: head.user_name,
+      email: head.user_email,
+      isActive: head.user_is_active,
+      warehouseId: head.user_warehouse_id,
+      storeId: head.user_store_id,
+      navTabs: head.user_nav_tabs ?? [],
     },
     permissions,
     modules,
   };
+  });
 });
 
 /**
@@ -258,14 +290,20 @@ export function canApproveByHierarchy(approverLevel: number, creatorLevel: numbe
 
 export async function assertApprovalHierarchy(
   approverId: string,
-  creatorId: string | null | undefined
+  creatorId: string | null | undefined,
+  opts?: { allowTier1Self?: boolean }
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!creatorId) return { ok: true };
-  if (creatorId === approverId) {
-    return { ok: false, error: "Self-approval is blocked." };
-  }
   const access = await getAccess(approverId);
-  if (access.roleHierarchyLevel <= 1) return { ok: true };
+  if (access.roleHierarchyLevel <= 1 && (opts?.allowTier1Self || creatorId !== approverId)) {
+    return { ok: true };
+  }
+  if (creatorId === approverId) {
+    return {
+      ok: false,
+      error: "Self-approval is blocked: another manager or administrator must review and approve your submission.",
+    };
+  }
 
   const creator = await prisma.user.findUnique({
     where: { id: creatorId },

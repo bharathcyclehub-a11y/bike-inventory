@@ -8,6 +8,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { categorySchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { serverCache } from "@/lib/server-cache";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("api:categories");
@@ -26,30 +27,38 @@ export async function GET(req: NextRequest) {
     await requireFeature("stock", "view");
     const flag = req.nextUrl.searchParams.get("includeInactive");
     const includeInactive = flag === "1" || flag === "true";
-    const categories = await prisma.category.findMany({
-      where: includeInactive ? {} : { isActive: true },
-      include: {
-        children: { select: { id: true, name: true, isActive: true } },
-        parent: { select: { id: true, name: true } },
-        _count: { select: { products: true, children: true } },
-      },
-      orderBy: { name: "asc" },
-    });
-    const activeGrouped = await prisma.product.groupBy({
-      by: ["categoryId"],
-      where: { status: "ACTIVE" },
-      _count: { id: true },
-    });
-    const activeCountByCategory = new Map<string, number>();
-    for (const row of activeGrouped) {
-      if (row.categoryId) {
-        activeCountByCategory.set(row.categoryId, row._count.id);
+    const enriched = await serverCache.getOrSet(
+      `categories:${includeInactive ? "all" : "active"}`,
+      30_000,
+      async () => {
+        const [categories, activeGrouped] = await Promise.all([
+          prisma.category.findMany({
+            where: includeInactive ? {} : { isActive: true },
+            include: {
+              children: { select: { id: true, name: true, isActive: true } },
+              parent: { select: { id: true, name: true } },
+              _count: { select: { products: true, children: true } },
+            },
+            orderBy: { name: "asc" },
+          }),
+          prisma.product.groupBy({
+            by: ["categoryId"],
+            where: { status: "ACTIVE" },
+            _count: { id: true },
+          }),
+        ]);
+        const activeCountByCategory = new Map<string, number>();
+        for (const row of activeGrouped) {
+          if (row.categoryId) {
+            activeCountByCategory.set(row.categoryId, row._count.id);
+          }
+        }
+        return categories.map((cat) => ({
+          ...cat,
+          activeProductsCount: activeCountByCategory.get(cat.id) ?? 0,
+        }));
       }
-    }
-    const enriched = categories.map((cat) => ({
-      ...cat,
-      activeProductsCount: activeCountByCategory.get(cat.id) ?? 0,
-    }));
+    );
     return successResponse(enriched);
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
@@ -84,6 +93,7 @@ export async function POST(req: NextRequest) {
     const category = await prisma.category.create({
       data: { ...data, name: data.name.trim(), parentId: data.parentId || null },
     });
+    serverCache.invalidatePrefix("categories:");
     log.info("category created", { categoryId: category.id, parentId: category.parentId });
     return successResponse(category, 201);
   } catch (error) {

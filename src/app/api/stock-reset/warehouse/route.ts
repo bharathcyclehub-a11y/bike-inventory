@@ -16,6 +16,7 @@ const log = createLogger("stock-reset:warehouse");
 const bodySchema = z.object({
   warehouseId: z.string().min(1, "Choose a warehouse"),
   confirm: z.literal("RESET_STOCK", { error: "Type RESET_STOCK to confirm" }),
+  wipeAuditHistory: z.boolean().optional().default(false),
 });
 
 /**
@@ -49,7 +50,7 @@ export async function POST(req: NextRequest) {
     if (!parsed.success) {
       return errorResponse(parsed.error.issues[0]?.message ?? "Invalid request", 400);
     }
-    const { warehouseId } = parsed.data;
+    const { warehouseId, wipeAuditHistory } = parsed.data;
 
     const warehouse = await prisma.warehouse.findUnique({
       where: { id: warehouseId },
@@ -68,7 +69,7 @@ export async function POST(req: NextRequest) {
         // clears what untracked products had typed into those bins.
         const units = await tx.inventoryUnit.findMany({
           where: { warehouseId, status: { in: LIVE_UNIT_STATUSES } },
-          select: { id: true },
+          select: { id: true, productId: true },
         });
         const unitsReset = await retireUnits(tx, units.map((u) => u.id), "RESET");
 
@@ -82,7 +83,29 @@ export async function POST(req: NextRequest) {
           data: { quantity: 0, reservedQuantity: 0 },
         });
 
-        const productIds = levels.map((l) => l.productId);
+        // Always delete open/unapproved stock audits in this warehouse so a post-reset audit
+        // never joins a stale pre-reset snapshot; when `wipeAuditHistory` is checked, also
+        // clear past approved audit records in this warehouse for a 100% blank slate.
+        const auditsToClear = await tx.stockCount.findMany({
+          where: {
+            warehouseId,
+            ...(wipeAuditHistory ? {} : { status: { not: "APPROVED" } }),
+          },
+          select: { id: true, status: true },
+        });
+        const auditIds = auditsToClear.map((a) => a.id);
+        const approvedAuditsCleared = auditsToClear.filter((a) => a.status === "APPROVED").length;
+        const openAuditsCleared = auditIds.length - approvedAuditsCleared;
+        if (auditIds.length > 0) {
+          await tx.stockCountMisplacedItem.deleteMany({ where: { stockCountId: { in: auditIds } } });
+          await tx.stockCountBin.deleteMany({ where: { stockCountId: { in: auditIds } } });
+          await tx.stockCountItem.deleteMany({ where: { stockCountId: { in: auditIds } } });
+          await tx.stockCount.deleteMany({ where: { id: { in: auditIds } } });
+        }
+
+        const productIds = [
+          ...new Set([...levels.map((l) => l.productId), ...units.map((u) => u.productId)]),
+        ];
         let ledgerRows = 0;
         if (productIds.length > 0) {
           const before = await tx.product.findMany({
@@ -143,6 +166,9 @@ export async function POST(req: NextRequest) {
           stockLevelRows: zeroed.count,
           binStockRows: binStock.count,
           unitRecordsReset: unitsReset,
+          openAuditsCleared,
+          approvedAuditsCleared,
+          auditsCleared: auditIds.length,
           ledgerRows,
         };
 
@@ -152,7 +178,7 @@ export async function POST(req: NextRequest) {
           entityType: "Warehouse",
           entityId: warehouse.id,
           entityRef: warehouse.code,
-          details: `${warehouse.store.name} · ${warehouse.name}: ${summary.unitsCleared} stock cleared across ${summary.products} products, ${unitsReset} unit records reset`,
+          details: `${warehouse.store.name} · ${warehouse.name}: ${summary.unitsCleared} stock cleared across ${summary.products} products, ${unitsReset} unit records reset, ${auditIds.length} audit(s) cleared`,
           userId: user.id,
           userName: user.name,
         });

@@ -2,10 +2,7 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import {
-  IndianRupee, Package, ArrowDownCircle, ArrowUpCircle,
-  Truck, AlertTriangle, Users, TrendingUp, Loader2,
-} from "lucide-react";
+import { AlertTriangle, Users, Loader2 } from "lucide-react";
 
 function formatINR(n: number) {
   return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(n);
@@ -14,8 +11,6 @@ function formatINR(n: number) {
 interface KPI {
   label: string;
   value: string | number;
-  icon: typeof IndianRupee;
-  color: string;
   href: string;
 }
 
@@ -62,14 +57,14 @@ export default function DesktopDashboard() {
         const stockValueInsight = insightData.find((i: { type: string }) => i.type === "stock_value");
 
         setKpis([
-          { label: "Payable", value: formatINR(acct?.stats?.outstandingPayable || 0), icon: IndianRupee, color: "bg-red-50 text-red-700 border-red-200", href: "/desktop/accounts" },
-          { label: "Receivable", value: formatINR(acct?.stats?.outstandingReceivable || 0), icon: TrendingUp, color: "bg-blue-50 text-blue-700 border-blue-200", href: "/desktop/accounts" },
-          { label: "Stock Value", value: formatINR(stockValueInsight?.value || 0), icon: Package, color: "bg-green-50 text-green-700 border-green-200", href: "/desktop/stock" },
-          { label: "Overdue Bills", value: acct?.stats?.overdueBills || 0, icon: AlertTriangle, color: "bg-amber-50 text-amber-700 border-amber-200", href: "/desktop/accounts" },
-          { label: "Today Inwards", value: inwardsRes.success ? (inwardsRes.pagination?.total || 0) : 0, icon: ArrowDownCircle, color: "bg-emerald-50 text-emerald-700 border-emerald-200", href: "/desktop/inbound" },
-          { label: "Today Outwards", value: outwardsRes.success ? (outwardsRes.pagination?.total || 0) : 0, icon: ArrowUpCircle, color: "bg-purple-50 text-purple-700 border-purple-200", href: "/desktop/deliveries" },
-          { label: "In Transit", value: inboundRes.success ? (inboundRes.data?.inTransit?.items || 0) : 0, icon: Truck, color: "bg-sky-50 text-sky-700 border-sky-200", href: "/desktop/inbound" },
-          { label: "Pending Deliveries", value: delivRes.success ? (delivRes.data?.pending || 0) : 0, icon: Truck, color: "bg-orange-50 text-orange-700 border-orange-200", href: "/desktop/deliveries" },
+          { label: "Payable", value: formatINR(acct?.stats?.outstandingPayable || 0), href: "/desktop/accounts" },
+          { label: "Receivable", value: formatINR(acct?.stats?.outstandingReceivable || 0), href: "/desktop/accounts" },
+          { label: "Stock Value", value: formatINR(stockValueInsight?.value || 0), href: "/desktop/stock" },
+          { label: "Overdue Bills", value: acct?.stats?.overdueBills || 0, href: "/desktop/accounts" },
+          { label: "Today Inwards", value: inwardsRes.success ? (inwardsRes.pagination?.total || 0) : 0, href: "/desktop/inbound" },
+          { label: "Today Outwards", value: outwardsRes.success ? (outwardsRes.pagination?.total || 0) : 0, href: "/desktop/deliveries" },
+          { label: "In Transit", value: inboundRes.success ? (inboundRes.data?.inTransit?.items || 0) : 0, href: "/desktop/inbound" },
+          { label: "Pending Deliveries", value: delivRes.success ? (delivRes.data?.pending || 0) : 0, href: "/desktop/deliveries" },
         ]);
 
         if (healthRes.success) {
@@ -95,21 +90,15 @@ export default function DesktopDashboard() {
       <h1 className="text-xl font-bold text-slate-900">Dashboard</h1>
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
-        {kpis.map((kpi) => {
-          const Icon = kpi.icon;
-          return (
-            <Link key={kpi.label} href={kpi.href} className="min-w-0">
-              <div className={`rounded-xl border p-4 transition-shadow hover:shadow-md ${kpi.color}`}>
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <span className="text-xs font-semibold uppercase tracking-wider opacity-70 truncate">{kpi.label}</span>
-                  <Icon className="h-4.5 w-4.5 opacity-50 shrink-0" />
-                </div>
-                <p className="text-xl xl:text-2xl font-bold tabular-nums truncate">{kpi.value}</p>
-              </div>
-            </Link>
-          );
-        })}
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+        {kpis.map((kpi) => (
+          <Link key={kpi.label} href={kpi.href} className="min-w-0 focus-ring rounded-xl block">
+            <div className="rounded-xl border border-slate-200 bg-white hover:border-slate-300 p-3.5 transition-colors">
+              <p className="text-[11px] font-medium text-slate-500 truncate">{kpi.label}</p>
+              <p className="text-xl xl:text-2xl font-semibold text-slate-900 tabular-nums mt-0.5 truncate">{kpi.value}</p>
+            </div>
+          </Link>
+        ))}
       </div>
 
       <div className="grid grid-cols-3 gap-6">

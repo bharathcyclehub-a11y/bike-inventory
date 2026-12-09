@@ -8,6 +8,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { brandSchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { serverCache } from "@/lib/server-cache";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("api:brands");
@@ -21,11 +22,16 @@ export async function GET(req: NextRequest) {
     await requireFeature("brands", "view");
     const flag = req.nextUrl.searchParams.get("includeInactive");
     const includeInactive = flag === "1" || flag === "true";
-    const brands = await prisma.brand.findMany({
-      where: includeInactive ? {} : { isActive: true },
-      include: { _count: { select: { products: true } } },
-      orderBy: { name: "asc" },
-    });
+    const brands = await serverCache.getOrSet(
+      `brands:${includeInactive ? "all" : "active"}`,
+      30_000,
+      () =>
+        prisma.brand.findMany({
+          where: includeInactive ? {} : { isActive: true },
+          include: { _count: { select: { products: true } } },
+          orderBy: { name: "asc" },
+        })
+    );
     log.debug("brands listed", { count: brands.length, includeInactive });
     return successResponse(brands);
   } catch (error) {
@@ -51,6 +57,7 @@ export async function POST(req: NextRequest) {
     if (clash) return errorResponse(`"${clash.name}" already exists.`, 409);
 
     const brand = await prisma.brand.create({ data });
+    serverCache.invalidatePrefix("brands:");
     log.info("brand created", { brandId: brand.id });
     return successResponse(brand, 201);
   } catch (error) {

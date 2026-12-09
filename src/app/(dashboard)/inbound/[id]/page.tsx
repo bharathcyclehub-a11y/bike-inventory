@@ -4,6 +4,7 @@ import { useState, useEffect, use, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  ArrowLeft,
   Phone,
   CheckCircle2,
   MapPin,
@@ -13,21 +14,18 @@ import {
   Lock,
   Undo2,
   QrCode,
-  Camera,
   RefreshCw,
   Printer,
   Download,
   ExternalLink,
   Loader2,
-  Info,
 } from "lucide-react";
-import { getStatusColor, getStatusLabel } from "@/lib/status-colors";
+import { getStatusLabel } from "@/lib/status-colors";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ActionConfirmation } from "@/components/ui/action-confirmation";
-import { WorkbenchHeader } from "@/components/ui/workbench";
 import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
 import { usePermissions } from "@/lib/use-permissions";
@@ -139,33 +137,6 @@ function formatDate(d: string) {
   return new Date(d).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 }
 
-async function compressPhotoToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read photo file"));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error("Invalid photo format"));
-      img.onload = () => {
-        const maxSide = 900;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(String(reader.result));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", 0.72));
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 export default function InwardDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const router = useRouter();
@@ -187,7 +158,6 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
   const [scanBanner, setScanBanner] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
-  const [photoBusy, setPhotoBusy] = useState(false);
   const [showLabelsModal, setShowLabelsModal] = useState(false);
   const [activeGuided, setActiveGuided] = useState<LineItem | null>(null);
 
@@ -345,26 +315,6 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
       setActionError("");
     }
     await refreshShipment();
-  };
-
-  const handleUploadTruckPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setPhotoBusy(true);
-    try {
-      const dataUrl = await compressPhotoToDataUrl(file);
-      const { error } = await apiTry(`/api/inbound/${id}`, {
-        method: "PUT",
-        json: { vehiclePhotoUrl: dataUrl },
-      });
-      if (error) setActionError(error);
-      else await refreshShipment();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to save truck photo");
-    } finally {
-      setPhotoBusy(false);
-      e.target.value = "";
-    }
   };
 
   const handleScanSerial = async (rawCode: string): Promise<boolean> => {
@@ -540,65 +490,101 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
     );
   }
 
-  const statusBadge = {
-    colorClass: getStatusColor(shipment.status),
-    label: shipment.status === "PARTIALLY_DELIVERED" ? "Partial" : getStatusLabel(shipment.status),
-  };
+  const statusLabel =
+    shipment.status === "PARTIALLY_DELIVERED" ? "Partial" : getStatusLabel(shipment.status);
 
   const pushOk = shipment.zohoPushStatus === "PUSHED" || Boolean(shipment.zohoBillId);
   const pushFailed = shipment.zohoPushStatus === "FAILED" || shipment.zohoPushStatus === "NOT_CONNECTED";
   const vendorDisplay = shipment.vendor?.name || shipment.brand.name;
 
-  // Tailored access role header message
-  const accessCaption = !isApproved && canApproveInward
-    ? "Approver Mode — verify bill details & serials below before approving."
-    : canDeliver && isApproved && shipment.status !== "DELIVERED"
-      ? "Dock Arrival Mode — print/download labels, snap truck photo, and scan {CAT}-{SKU}-{N} stickers into bins."
-      : canIntake && !canDeliver
-        ? "Manager Intake Mode — track Zoho bill push & pre-arrival label readiness."
-        : "Inspection View";
-
   return (
-    <div className="space-y-3.5 pb-16">
-      <WorkbenchHeader
-        backHref="/inbound"
-        backLabel="Back to Inward"
-        eyebrow={`Inward · ${vendorDisplay}`}
-        title={`${shipment.shipmentNo} · Bill #${shipment.billNo}`}
-        badge={
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge className={`text-xs shrink-0 ${statusBadge.colorClass}`}>{statusBadge.label}</Badge>
-            {expectedUnitsCount > 0 && (
-              <Badge className="text-xs shrink-0 bg-blue-50 text-[#185ad8] border border-blue-200 tabular-nums">
-                {scannedUnitsCount} / {expectedUnitsCount} Scanned
-              </Badge>
+    <div className="max-w-xl lg:max-w-5xl mx-auto space-y-3 pb-16">
+      {/* Compact Stitch Top Bar */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Link
+            href="/inbound"
+            aria-label="Back to Inward"
+            className="h-9 w-9 -ml-1.5 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors focus-ring shrink-0"
+          >
+            <ArrowLeft className="h-4.5 w-4.5" aria-hidden="true" />
+          </Link>
+          <h1 className="text-base sm:text-lg font-semibold font-mono tracking-tight text-slate-900 truncate">
+            {shipment.shipmentNo}
+          </h1>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700">
+            {statusLabel}
+          </span>
+          {expectedUnitsCount > 0 && (
+            <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-800 tabular-nums">
+              {scannedUnitsCount}/{expectedUnitsCount}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Structured Invoice Summary Card */}
+      <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
+        <div className="p-3.5 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-slate-900 truncate">{vendorDisplay}</p>
+            <p className="text-xs font-mono text-slate-500 mt-0.5 truncate">Bill #{shipment.billNo}</p>
+          </div>
+          <div className="text-right shrink-0 tabular-nums">
+            <p className="text-sm font-semibold text-slate-900">{formatINR(shipment.totalAmount)}</p>
+            <p className="text-[11px] text-slate-500 mt-0.5">{formatDate(shipment.billDate)}</p>
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap text-xs">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-500">Zoho</span>
+            <span className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+              {pushOk ? "Synced ✓" : pushFailed ? "Failed" : shipment.zohoPushStatus || "Local"}
+            </span>
+            {shipment.billPdfUrl && (
+              <a
+                href={shipment.billPdfUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 underline font-medium ml-1"
+              >
+                PDF <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </a>
             )}
           </div>
-        }
-        actions={
-          expectedUnitsCount > 0 && canPrintLabels ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setShowLabelsModal(true)}
-                className="min-h-[40px] gap-1.5 text-xs font-semibold"
-              >
-                <Printer className="h-3.5 w-3.5 text-[#185ad8]" />
-                Print / Download Labels ({expectedUnitsCount})
-              </Button>
-            </div>
-          ) : undefined
-        }
-      />
 
-      {/* Contextual Access Mode Strip */}
-      <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600 flex items-center justify-between gap-2 flex-wrap">
-        <span className="font-medium">{accessCaption}</span>
-        <span className="font-mono text-slate-800 font-semibold tabular-nums">
-          Total: {formatINR(shipment.totalAmount)} · Bill Date: {formatDate(shipment.billDate)}
-        </span>
+          <div className="flex items-center gap-2">
+            {expectedUnitsCount > 0 && canPrintLabels && (
+              <button
+                type="button"
+                onClick={() => setShowLabelsModal(true)}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 cursor-pointer focus-ring"
+              >
+                <Printer className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                Labels ({expectedUnitsCount})
+              </button>
+            )}
+            {canIntake && !pushOk && (
+              <button
+                type="button"
+                disabled={pushBusy}
+                onClick={() => void handleRetryZohoPush()}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium cursor-pointer focus-ring"
+              >
+                {pushBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {pushFailed ? "Retry Zoho" : "Push Zoho"}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       {actionError && (
@@ -631,112 +617,94 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
         </div>
       )}
 
-      {/* Supervisor Approval Gate Card (Prominent at Top when Not Approved) */}
+      {/* Approval Gate Card (Compact Stitch Style) */}
       {!isApproved && !isReturned && shipment.status !== "DELIVERED" && (
-        <Card className="rounded-xl border-amber-300 bg-amber-50/70 shadow-none">
-          <CardContent className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-amber-700" />
-                <h2 className="text-sm font-bold text-slate-900">Approval Required Before Arrival Stock Entry</h2>
-              </div>
-              <p className="text-xs text-slate-700">
-                Entered by <strong>{shipment.createdBy.name}</strong>. Barcode stickers can be printed/downloaded now, while physical stock scanning unlocks right after Supervisor Approval.
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ShieldCheck className="h-4 w-4 text-slate-700 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-slate-900">Pending Approval</h2>
+              <p className="text-xs text-slate-500">
+                Entered by {shipment.createdBy.name} · Approve to unlock receiving
               </p>
             </div>
-            {canApproveInward && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <Button
-                  type="button"
-                  onClick={() => void handleApprove()}
-                  disabled={approveLoading}
-                  variant="success"
-                  className="min-h-[44px] px-4 rounded-lg text-xs font-semibold"
-                >
-                  <ShieldCheck className="h-4 w-4 mr-1.5" />
-                  {approveLoading ? "Approving…" : "Approve Inward ✓"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    setShowReject(true);
-                    setRejectNote("");
-                  }}
-                  disabled={approveLoading}
-                  className="min-h-[44px] px-3.5 rounded-lg text-xs font-semibold text-red-700 border-red-200 bg-white hover:bg-red-50"
-                >
-                  <Undo2 className="h-3.5 w-3.5 mr-1.5" />
-                  Send Back
-                </Button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+          </div>
+          {canApproveInward && (
+            <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleApprove()}
+                disabled={approveLoading}
+                className="min-h-[40px] px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                {approveLoading ? "Approving…" : "Approve"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowReject(true);
+                  setRejectNote("");
+                }}
+                disabled={approveLoading}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+              >
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Send Back
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
-      {/* Main 12-Col Workbench Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* LEFT 8 COLS: Labels Ready, Arrival Scan Bar, Line Items + Serial Checklists */}
-        <div className="lg:col-span-8 space-y-3.5">
-          {/* 1) Pre-Arrival Labels Card (Available BEFORE & DURING truck arrival) */}
+      {/* Main Content Stack */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+        <div className="lg:col-span-8 space-y-3">
+          {/* 1) Pre-Arrival Labels Bar */}
           {expectedUnitsCount > 0 && canPrintLabels && (
-            <Card className="rounded-xl border-[#185ad8]/40 bg-white shadow-none">
-              <CardContent className="p-4 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <QrCode className="h-4 w-4 text-[#185ad8]" />
-                      <h2 className="text-sm font-bold text-slate-900">
-                        Arrival Sticker Labels Ready ({expectedUnitsCount} Cycle{expectedUnitsCount === 1 ? "" : "s"})
-                      </h2>
-                    </div>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Zoho serials only (`{units[0]?.unitCode}`…) — print or download PDF before/when the truck arrives.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => setShowLabelsModal(true)}
-                      className="min-h-[42px] gap-1.5 bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold"
-                    >
-                      <Printer className="h-4 w-4" /> Print / Download PDF
-                    </Button>
-                    <Link
-                      href={`/units/labels?inboundShipmentId=${shipment.id}`}
-                      className="min-h-[42px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                    >
-                      <Download className="h-3.5 w-3.5 text-[#185ad8]" />
-                      Full Sheet
-                    </Link>
-                  </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <QrCode className="h-4 w-4 text-slate-700" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Barcode Labels ({expectedUnitsCount})
+                  </h2>
                 </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowLabelsModal(true)}
+                    className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer focus-ring"
+                  >
+                    <Printer className="h-3.5 w-3.5" aria-hidden="true" /> Print / PDF
+                  </button>
+                  <Link
+                    href={`/units/labels?inboundShipmentId=${shipment.id}`}
+                    className="h-9 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-ring"
+                  >
+                    <Download className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                    Sheet
+                  </Link>
+                </div>
+              </div>
 
-                {/* Preview first 6 serial pills */}
-                <div className="flex flex-wrap gap-1.5">
-                  {units.slice(0, 8).map((u) => (
-                    <span
-                      key={u.id}
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px] font-semibold ${
-                        u.status === "EXPECTED"
-                          ? "border-slate-200 bg-slate-50 text-slate-700"
-                          : "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      }`}
-                    >
-                      {u.unitCode}
-                      {u.status !== "EXPECTED" && <CheckCircle2 className="h-3 w-3 text-emerald-600" />}
-                    </span>
-                  ))}
-                  {units.length > 8 && (
-                    <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-500">
-                      +{units.length - 8} more
-                    </span>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
+              <div className="flex flex-wrap gap-1.5">
+                {units.slice(0, 8).map((u) => (
+                  <span
+                    key={u.id}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700"
+                  >
+                    {u.unitCode}
+                    {u.status !== "EXPECTED" && <CheckCircle2 className="h-3 w-3 text-slate-900" aria-hidden="true" />}
+                  </span>
+                ))}
+                {units.length > 8 && (
+                  <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-500">
+                    +{units.length - 8}
+                  </span>
+                )}
+              </div>
+            </div>
           )}
 
           {/* 2) Physical Arrival Barcode Scanner Bar (Receiver / Approved only) */}
@@ -789,12 +757,18 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
           )}
 
           {/* 3) Line Items & Serialized Unit Checklists */}
-          <section aria-labelledby="inward-lines-heading" className="space-y-2.5">
-            <h2 id="inward-lines-heading" className="text-xs font-bold uppercase tracking-[0.04em] text-slate-600 px-0.5">
-              Line Items ({shipment.lineItems.length})
-            </h2>
+          <section aria-labelledby="inward-lines-heading" className="space-y-2">
+            <div className="flex items-center justify-between px-0.5">
+              <h2 id="inward-lines-heading" className="text-xs font-semibold text-slate-600">
+                Items ({shipment.lineItems.length})
+              </h2>
+            </div>
 
-            {shipment.lineItems.map((li) => {
+            {shipment.lineItems.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500">
+                No line items recorded on this bill.
+              </div>
+            ) : shipment.lineItems.map((li) => {
               const info = putawayItems[li.id];
               const locked = isRuleLocked(li.id);
               const lineUnits = units.filter(
@@ -985,162 +959,68 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
           </section>
         </div>
 
-        {/* RIGHT 4 COLS: Zoho Push Verification, Arrival Photo & Audit Trail */}
-        <div className="lg:col-span-4 space-y-3.5">
-          {/* Zoho Push Verification Card */}
-          <Card className="rounded-xl border-slate-200 shadow-none bg-white">
-            <CardContent className="p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-bold uppercase tracking-[0.04em] text-slate-600">
-                  Zoho Inventory / Zakya Push
-                </h2>
-                {pushOk ? (
-                  <Badge variant="success" className="text-[11px]">Pushed Cleanly ✓</Badge>
-                ) : pushFailed ? (
-                  <Badge variant="danger" className="text-[11px]">Push Failed !</Badge>
-                ) : (
-                  <Badge className="bg-slate-100 text-slate-700 text-[11px]">
-                    {shipment.zohoPushStatus || "Pending"}
-                  </Badge>
-                )}
+        {/* RIGHT 4 COLS: Compact Structured Sign-Off Table */}
+        <div className="lg:col-span-4 space-y-3">
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div className="px-3.5 py-2.5 border-b border-slate-100">
+              <h2 className="text-xs font-semibold text-slate-700">Activity &amp; Sign-Off</h2>
+            </div>
+            <div className="divide-y divide-slate-100 text-xs">
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-slate-500">Entered</span>
+                <div className="text-right tabular-nums">
+                  <span className="font-medium text-slate-900">{shipment.createdBy.name}</span>
+                  <span className="block text-[11px] text-slate-400">{formatDateTime(shipment.createdAt)}</span>
+                </div>
               </div>
-
-              {pushOk ? (
-                <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-2.5 text-xs text-emerald-900 space-y-0.5">
-                  <p className="font-semibold">
-                    Bill {shipment.zohoBillNumber || shipment.billNo} synced ({shipment.zohoPushProvider || "ZOHO"})
-                  </p>
-                  {shipment.zohoPushedAt && (
-                    <p className="text-[11px] text-emerald-700">Pushed at {formatDateTime(shipment.zohoPushedAt)}</p>
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900 flex items-start gap-2">
-                    <Info className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
-                    <span>
-                      {shipment.zohoPushError ||
-                        "Not pushed to Zoho yet. Click Push / Retry once Zoho Inventory / Zakya is connected."}
-                    </span>
-                  </div>
-                  {canIntake && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={pushBusy}
-                      onClick={() => void handleRetryZohoPush()}
-                      className="w-full min-h-[40px] bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold"
-                    >
-                      {pushBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> : <RefreshCw className="h-3.5 w-3.5 mr-1.5" />}
-                      {pushFailed ? "Retry Zoho Bill + Serials Push" : "Push Bill + Serials to Zoho"}
-                    </Button>
-                  )}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Truck / Delivery Arrival Photo Proof Card */}
-          <Card className="rounded-xl border-slate-200 shadow-none bg-white">
-            <CardContent className="p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-bold uppercase tracking-[0.04em] text-slate-600">
-                  Arrival Proof &amp; Truck Photo
-                </h2>
-                {shipment.vehiclePhotoUrl && (
-                  <Badge variant="success" className="text-[10px]">Uploaded ✓</Badge>
-                )}
-              </div>
-
-              {shipment.vehiclePhotoUrl ? (
-                // eslint-disable-next-line @next/next/no-img-element -- compressed base64 data URI uploaded at dock
-                <img
-                  src={shipment.vehiclePhotoUrl}
-                  alt="Inward delivery truck proof"
-                  className="w-full h-36 object-cover rounded-lg border border-slate-200"
-                />
-              ) : (
-                <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 py-5 text-center text-xs text-slate-500">
-                  No truck / unpacking photo uploaded yet
-                </div>
-              )}
-
-              {canDeliver && (
-                <label className="w-full min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer">
-                  <Camera className="h-3.5 w-3.5 text-[#185ad8]" />
-                  {photoBusy ? "Uploading Photo…" : shipment.vehiclePhotoUrl ? "Retake Truck Photo" : "Upload Truck / Lot Photo"}
-                  <input
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    onChange={(e) => void handleUploadTruckPhoto(e)}
-                    disabled={photoBusy}
-                    className="sr-only"
-                  />
-                </label>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Governance & Sign-Off Trail */}
-          <Card className="rounded-xl border-slate-200 shadow-none bg-white">
-            <CardContent className="p-4 space-y-2.5 text-xs">
-              <h2 className="text-xs font-bold uppercase tracking-[0.04em] text-slate-600">
-                Governance &amp; Sign-Off Trail
-              </h2>
-              <div className="space-y-2">
-                <div className="flex items-start justify-between gap-2 rounded-lg bg-slate-50 p-2.5">
-                  <span className="text-slate-500 font-medium">Entered by</span>
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-slate-500">Approved</span>
+                {shipment.approvedBy ? (
                   <div className="text-right tabular-nums">
-                    <p className="font-semibold text-slate-900">{shipment.createdBy.name}</p>
-                    <p className="text-[11px] text-slate-500">{formatDateTime(shipment.createdAt)}</p>
+                    <span className="font-medium text-slate-900">{shipment.approvedBy.name}</span>
+                    {shipment.approvedAt && (
+                      <span className="block text-[11px] text-slate-400">{formatDateTime(shipment.approvedAt)}</span>
+                    )}
                   </div>
-                </div>
-                <div className="flex items-start justify-between gap-2 rounded-lg bg-slate-50 p-2.5">
-                  <span className="text-slate-500 font-medium">Approved by</span>
-                  {shipment.approvedBy ? (
-                    <div className="text-right tabular-nums">
-                      <p className="font-semibold text-emerald-700">{shipment.approvedBy.name}</p>
-                      <p className="text-[11px] text-slate-500">{shipment.approvedAt ? formatDateTime(shipment.approvedAt) : ""}</p>
-                    </div>
-                  ) : (
-                    <span className="text-amber-700 font-semibold">Pending</span>
-                  )}
-                </div>
-                {shipment.deliveredBy && (
-                  <div className="flex items-start justify-between gap-2 rounded-lg bg-slate-50 p-2.5">
-                    <span className="text-slate-500 font-medium">Completed by</span>
-                    <div className="text-right tabular-nums">
-                      <p className="font-semibold text-slate-900">{shipment.deliveredBy.name}</p>
-                      {shipment.deliveredAt && <p className="text-[11px] text-slate-500">{formatDateTime(shipment.deliveredAt)}</p>}
-                    </div>
-                  </div>
+                ) : (
+                  <span className="text-slate-500 font-medium">Pending</span>
                 )}
               </div>
-
-              {shipment.billPdfUrl && (
-                <a
-                  href={shipment.billPdfUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#185ad8] hover:underline pt-1"
-                >
-                  Open Vendor Invoice PDF <ExternalLink className="h-3 w-3" />
-                </a>
+              {shipment.deliveredBy && (
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-slate-500">Received</span>
+                  <div className="text-right tabular-nums">
+                    <span className="font-medium text-slate-900">{shipment.deliveredBy.name}</span>
+                    {shipment.deliveredAt && (
+                      <span className="block text-[11px] text-slate-400">{formatDateTime(shipment.deliveredAt)}</span>
+                    )}
+                  </div>
+                </div>
               )}
-
-              {canDeleteInward && (
-                <button
-                  type="button"
-                  onClick={() => setShowDeleteConfirm(true)}
-                  disabled={actionLoading}
-                  className="mt-2 w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-200 text-xs font-semibold text-red-700 hover:bg-red-50"
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> Delete Inward Shipment
-                </button>
+              {pushOk && shipment.zohoPushedAt && (
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-slate-500">Zoho Synced</span>
+                  <span className="text-[11px] text-slate-500 tabular-nums">{formatDateTime(shipment.zohoPushedAt)}</span>
+                </div>
               )}
-            </CardContent>
-          </Card>
+              {shipment.zohoPushError && !pushOk && (
+                <div className="px-3.5 py-2.5 text-red-700 text-[11px]">
+                  Zoho error: {shipment.zohoPushError}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {canDeleteInward && (
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirm(true)}
+              disabled={actionLoading}
+              className="w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50 cursor-pointer focus-ring"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete Shipment
+            </button>
+          )}
         </div>
       </div>
 

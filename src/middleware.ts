@@ -61,6 +61,6 @@ export const config = {
     // reading the login page as a successful empty response.
     // `api/zoho/sync-sales` likewise runs either via session (`requireFeature`) or external
     // poller (`x-sync-key === ZOHO_SYNC_SECRET` checked inside the handler).
-    "/((?!login|fill|review|api/auth|api/public|api/earn-sync|api/services/earn-sync|api/zoho/sync-sales|api/services/reviews|api/analytics/counts|api/analytics/heartbeat|api/v1/counts|api/v1/heartbeat|_next/static|_next/image|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|json|txt|xml|html|webmanifest|js|mjs|css|map|woff|woff2|ttf)).*)",
+    "/((?!login|fill|review|api/auth|api/public|api/earn-sync|api/services/earn-sync|api/zoho/sync-sales|api/services/reviews|api/analytics/counts|api/analytics/heartbeat|api/v1/counts|api/v1/heartbeat|_next/static|_next/image|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|json|txt|xml|html|webmanifest|js|mjs|css|map|woff|woff2|ttf|wasm)).*)",
   ],
 };

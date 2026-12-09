@@ -4,8 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
+  Building2,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ClipboardCheck,
   Headphones,
   Lock,
@@ -16,12 +18,14 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Trash2,
+  Warehouse,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ErrorBanner } from "@/components/ui/error-banner";
-import { WorkbenchHeader } from "@/components/ui/workbench";
 import { BinLabelSheet } from "@/components/bins/bin-label-sheet";
 import { useStores } from "@/hooks/use-sites";
 import { apiTry } from "@/lib/api-client";
@@ -35,6 +39,9 @@ interface ResetResult {
   unitsCleared: number;
   holdsReleased: number;
   unitRecordsReset: number;
+  auditsCleared?: number;
+  openAuditsCleared?: number;
+  approvedAuditsCleared?: number;
 }
 
 function formatINR(val: number): string {
@@ -42,11 +49,48 @@ function formatINR(val: number): string {
   return `${sign}₹${Math.abs(val).toLocaleString("en-IN")}`;
 }
 
-function WarehouseResetCard() {
+function formatCompactINR(val: number): string {
+  const sign = val < 0 ? "-" : val > 0 ? "+" : "";
+  const abs = Math.abs(val);
+  if (abs >= 1_00_00_000) return `${sign}₹${(abs / 1_00_00_000).toFixed(1).replace(/\.0$/, "")}Cr`;
+  if (abs >= 1_00_000) return `${sign}₹${(abs / 1_00_000).toFixed(1).replace(/\.0$/, "")}L`;
+  if (abs >= 1_000) return `${sign}₹${(abs / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return `${sign}₹${abs.toLocaleString("en-IN")}`;
+}
+
+function cleanAuditTitle(rawTitle: string, warehouseName: string): string {
+  let t = rawTitle.trim();
+  const wh = warehouseName.trim();
+  const escapedWh = wh.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  t = t.replace(new RegExp(`^Stock\\s+Count\\s*[-·:]\\s*${escapedWh}\\s*[-·:]?\\s*`, "i"), "");
+  t = t.replace(new RegExp(`^Warehouse\\s+Audit\\s*[-·:]\\s*${escapedWh}\\s*[-·:]?\\s*`, "i"), "Full Warehouse Audit ");
+  t = t.replace(new RegExp(`^${escapedWh}\\s*·\\s*`, "i"), "Site Audit · ");
+  return t.trim() || rawTitle;
+}
+
+function formatStatusLabel(status: string): string {
+  switch (status) {
+    case "COMPLETED":
+      return "Ready to Review";
+    case "IN_PROGRESS":
+      return "In Progress";
+    case "APPROVED":
+      return "Approved";
+    case "REJECTED":
+      return "Returned";
+    case "PENDING":
+      return "Not Started";
+    default:
+      return status.charAt(0) + status.slice(1).toLowerCase();
+  }
+}
+
+function WarehouseResetCard({ onResetDone }: { onResetDone: () => void }) {
   const { stores, loading, error: storesError } = useStores();
   const [open, setOpen] = useState(false);
   const [storeId, setStoreId] = useState("");
   const [warehouseId, setWarehouseId] = useState("");
+  const [wipeAuditHistory, setWipeAuditHistory] = useState(true);
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -62,7 +106,7 @@ function WarehouseResetCard() {
     setError("");
     const { data, error: err } = await apiTry<ResetResult>("/api/stock-reset/warehouse", {
       method: "POST",
-      json: { warehouseId: warehouse.id, confirm: "RESET_STOCK" },
+      json: { warehouseId: warehouse.id, confirm: "RESET_STOCK", wipeAuditHistory },
       timeoutMs: 70_000,
     });
     setBusy(false);
@@ -73,6 +117,7 @@ function WarehouseResetCard() {
     }
     setResult(data);
     setTyped("");
+    onResetDone();
   };
 
   return (
@@ -94,8 +139,9 @@ function WarehouseResetCard() {
       {open && (
         <div className="px-3.5 pb-3.5 pt-2 space-y-3 border-t border-red-200/70 bg-white rounded-b-xl">
           <p className="text-xs text-slate-600">
-            Sets every product in the chosen warehouse to 0, releases holds, empties bins, and
-            retires live unit records as RESET before a fresh opening/unit-level audit.
+            Sets every product in the chosen warehouse to 0, releases holds, empties bins, closes
+            unfinished audits, and marks existing unit stickers RESET (ready to be scanned and
+            reactivated in your next audit).
           </p>
           {storesError && <p className="text-xs text-red-600">{storesError}</p>}
           <div>
@@ -156,39 +202,57 @@ function WarehouseResetCard() {
           )}
 
           {warehouse && !result && (
-            <div>
-              <label
-                htmlFor="reset-confirm"
-                className="text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500 mb-1.5 block"
-              >
-                3 · Type RESET_STOCK to reset {warehouse.name}
+            <div className="space-y-2.5">
+              <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={wipeAuditHistory}
+                  onChange={(e) => setWipeAuditHistory(e.target.checked)}
+                  className="mt-0.5 accent-red-600"
+                />
+                <span className="text-xs text-slate-700">
+                  <span className="font-semibold text-slate-900 block">
+                    Also wipe old Approved test audits in {warehouse.name}
+                  </span>
+                  Unfinished audits are always cleared automatically so new counts start from 0.
+                </span>
               </label>
-              <input
-                id="reset-confirm"
-                value={typed}
-                onChange={(e) => setTyped(e.target.value.trim())}
-                autoCapitalize="characters"
-                autoComplete="off"
-                placeholder="RESET_STOCK"
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 min-h-[44px] text-sm font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => void reset()}
-                disabled={!ready}
-                className="mt-2 w-full flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white min-h-[46px] rounded-lg text-sm font-semibold disabled:opacity-50 cursor-pointer"
-              >
-                <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                <span>{busy ? "Resetting…" : `Reset ${warehouse.name}`}</span>
-              </button>
+              <div>
+                <label
+                  htmlFor="reset-confirm"
+                  className="text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500 mb-1.5 block"
+                >
+                  3 · Type RESET_STOCK to reset {warehouse.name}
+                </label>
+                <input
+                  id="reset-confirm"
+                  value={typed}
+                  onChange={(e) => setTyped(e.target.value.trim())}
+                  autoCapitalize="characters"
+                  autoComplete="off"
+                  placeholder="RESET_STOCK"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 min-h-[44px] text-sm font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => void reset()}
+                  disabled={!ready}
+                  className="mt-2 w-full flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white min-h-[46px] rounded-lg text-sm font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                  <span>{busy ? "Resetting…" : `Reset ${warehouse.name}`}</span>
+                </button>
+              </div>
             </div>
           )}
           {error && <p className="text-xs text-red-600">{error}</p>}
           {result && (
             <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-              {result.warehouse} reset complete ({result.unitsCleared} stock cleared).{" "}
+              {result.warehouse} reset complete ({result.unitsCleared} stock cleared,{" "}
+              {result.unitRecordsReset} sticker(s) reset, {result.auditsCleared ?? 0} audit(s)
+              cleared).{" "}
               <Link href="/stock-audit/new" className="underline font-bold">
-                Start warehouse audit →
+                Start fresh warehouse audit →
               </Link>
             </div>
           )}
@@ -207,6 +271,7 @@ interface DashboardPayload {
     canCorrectStock: boolean;
     canViewCost: boolean;
     canEditBins: boolean;
+    canDelete?: boolean;
     canResetWarehouse: boolean;
   };
   auditorView?: {
@@ -333,7 +398,11 @@ interface DashboardPayload {
   liveBinMap?: {
     warehouseId: string;
     warehouseName: string;
+    auditId?: string | null;
     auditRef: string | null;
+    auditStatus?: string | null;
+    savedBins?: number;
+    totalBins?: number;
     bins: Array<{
       id: string;
       code: string;
@@ -354,33 +423,43 @@ interface DashboardPayload {
     countNo: string | null;
     title: string;
     status: string;
+    createdAt?: string;
     dueDate: string;
     isOverdue: boolean;
     auditorName: string;
+    warehouseId?: string | null;
     warehouseName: string;
     isMultiBin: boolean;
     totalBins: number;
     savedBins: number;
+    scanningBins?: number;
     countedItems: number;
     totalItems: number;
+    countedUnits?: number;
     queuedMisplacedCount: number;
     netUnits: number;
     netVarianceInr: number | null;
   }>;
 }
 
+type AuditFilterTab = "all" | "active" | "review" | "approved";
+
 export default function StockAuditPage() {
   const [payload, setPayload] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [warehouseFilter, setWarehouseFilter] = useState("");
+  const [auditTab, setAuditTab] = useState<AuditFilterTab>("all");
+  const [deletingAuditId, setDeletingAuditId] = useState<string | null>(null);
   const [showBinLabels, setShowBinLabels] = useState(false);
 
   const loadDashboard = useCallback(async (whId = warehouseFilter) => {
     setLoading(true);
     setLoadError("");
     const q = whId ? `?warehouseId=${encodeURIComponent(whId)}` : "";
-    const { data, error } = await apiTry<DashboardPayload>(`/api/stock-counts/dashboard${q}`);
+    const { data, error } = await apiTry<DashboardPayload>(`/api/stock-counts/dashboard${q}`, {
+      cacheTtlMs: 0,
+    });
     if (error || !data) {
       log.error("stock audit dashboard load failed", { message: error });
       setLoadError(error ?? "Could not load stock audit dashboard");
@@ -673,147 +752,257 @@ export default function StockAuditPage() {
   const topVariances = payload.topVariances ?? [];
   const allAudits = payload.allAudits ?? [];
 
+  const activeFilterSite = siteCoverage.find((s) => s.warehouseId === warehouseFilter) ?? null;
+
+  const activeAuditsCount = allAudits.filter(
+    (a) => a.status === "IN_PROGRESS" || a.status === "PENDING" || a.status === "REJECTED"
+  ).length;
+  const reviewAuditsCount = allAudits.filter((a) => a.status === "COMPLETED").length;
+  const approvedAuditsCount = allAudits.filter((a) => a.status === "APPROVED").length;
+
+  const filteredAudits = allAudits.filter((a) => {
+    if (auditTab === "active") {
+      return a.status === "IN_PROGRESS" || a.status === "PENDING" || a.status === "REJECTED";
+    }
+    if (auditTab === "review") return a.status === "COMPLETED";
+    if (auditTab === "approved") return a.status === "APPROVED";
+    return true;
+  });
+
+  const handleDeleteDraft = async (auditId: string, label: string) => {
+    if (deletingAuditId) return;
+    if (!window.confirm(`Delete unapproved stock audit "${label}"?`)) return;
+    setDeletingAuditId(auditId);
+    const { error } = await apiTry(`/api/stock-counts/${auditId}`, { method: "DELETE" });
+    setDeletingAuditId(null);
+    if (error) {
+      window.alert(error);
+      return;
+    }
+    void loadDashboard(warehouseFilter);
+  };
+
   return (
-    <div className="space-y-4 pb-12">
-      <WorkbenchHeader
-        eyebrow={
-          isAdmin
-            ? `Executive Stock Audit Control · ${payload.roleName}`
-            : `Supervisor Audit Hub · ${payload.roleName}`
-        }
-        title={isAdmin ? "Stock Audit · Admin" : "Stock Audit · Manager"}
-        subtitle={
-          isAdmin
-            ? "Network inventory accuracy, financial shrinkage valuation, and final stock correction sign-off"
-            : "Live floor bin progress, operator help alerts, variance review, and post-audit relocations"
-        }
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            {siteCoverage.length > 1 && (
+    <div className="space-y-4 pb-14">
+      {/* Clean Responsive Header: Title + Primary CTA on Row 1, Balanced Filter & Tools on Row 2 */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 [text-wrap:balance]">
+              Stock Audit
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {activeFilterSite
+                ? `Filtered to ${activeFilterSite.warehouseName} (${activeFilterSite.storeName})`
+                : siteCoverage.length > 0
+                  ? `Monitoring ${siteCoverage.length} active location${siteCoverage.length === 1 ? "" : "s"}`
+                  : "Physical bin counts & stock reconciliation"}
+            </p>
+          </div>
+
+          {payload.permissions.canCreate && (
+            <Link
+              href="/stock-audit/new"
+              className="shrink-0 min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-[#185ad8] hover:bg-[#1047b3] px-4 text-xs sm:text-sm font-extrabold text-white shadow-xs transition-colors"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>{isAdmin ? "New Audit" : "Start Audit"}</span>
+            </Link>
+          )}
+        </div>
+
+        {/* Symmetrical Utility Bar — Never creates jagged overhanging button rows on mobile */}
+        <div className="flex flex-wrap items-center gap-2">
+          {siteCoverage.length > 1 && (
+            <div className="relative flex-1 min-w-[140px] sm:flex-initial sm:min-w-[180px]">
               <select
                 aria-label="Filter by site"
                 value={warehouseFilter}
                 onChange={(e) => setWarehouseFilter(e.target.value)}
-                className="min-h-[42px] sm:min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800"
+                className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white pl-3 pr-8 text-xs font-bold text-slate-800 focus:border-[#185ad8] focus:outline-none cursor-pointer"
               >
-                <option value="">All {siteCoverage.length} Sites</option>
+                <option value="">All {siteCoverage.length} Locations</option>
                 {siteCoverage.map((s) => (
                   <option key={s.warehouseId} value={s.warehouseId}>
                     {s.warehouseName}
                   </option>
                 ))}
               </select>
-            )}
+            </div>
+          )}
 
+          {warehouseFilter && (
+            <button
+              type="button"
+              onClick={() => setWarehouseFilter("")}
+              aria-label="Clear location filter"
+              className="min-h-[42px] px-2.5 rounded-xl border border-blue-200 bg-blue-50 text-xs font-bold text-[#185ad8] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Reset</span>
+            </button>
+          )}
+
+          <div className="flex items-center gap-2 flex-1 sm:flex-initial justify-end">
             {isAdmin && payload.permissions.canEditBins && (
               <Link
                 href="/bins"
-                className="min-h-[42px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 text-xs font-semibold text-slate-800"
+                className="flex-1 sm:flex-initial min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap transition-colors"
               >
-                <Sparkles className="h-3.5 w-3.5 text-[#185ad8]" aria-hidden="true" />
-                <span>Home Bin Rules</span>
+                <Sparkles className="h-3.5 w-3.5 text-[#185ad8] shrink-0" aria-hidden="true" />
+                <span>Bin Rules</span>
               </Link>
             )}
 
             <button
               type="button"
               onClick={() => setShowBinLabels(true)}
-              className="min-h-[42px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 text-xs font-semibold text-slate-800 cursor-pointer"
+              className="flex-1 sm:flex-initial min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap cursor-pointer transition-colors"
             >
-              <Printer className="h-3.5 w-3.5 text-[#185ad8]" aria-hidden="true" />
-              <span>Print Bin Barcodes</span>
+              <Printer className="h-3.5 w-3.5 text-[#185ad8] shrink-0" aria-hidden="true" />
+              <span>Bin Labels</span>
             </button>
-
-            {payload.permissions.canCreate && (
-              <Link
-                href="/stock-audit/new"
-                className="min-h-[42px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] px-3.5 text-xs font-bold text-white"
-              >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{isAdmin ? "Schedule Audit" : "Assign Audit"}</span>
-              </Link>
-            )}
           </div>
-        }
-      />
+        </div>
+      </div>
 
-      {/* 4 Role-Specific KPI Cards (2x2 on Mobile PWA, 4-col on Desktop) */}
+      {/* 4 Role-Specific KPI Cards — Single Horizontal 4-Column Row on Mobile & Desktop */}
       {isAdmin ? (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-          <div className="rounded-2xl bg-emerald-600 text-white p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-100">
-              IRA Accuracy
+        <div className="grid grid-cols-4 gap-1.5 sm:gap-2.5">
+          <div className="min-w-0 rounded-xl border border-slate-200 border-t-[3px] border-t-emerald-600 sm:border-t sm:border-t-slate-200 sm:border-l-4 sm:border-l-emerald-600 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs">
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-emerald-700 truncate">
+              <span className="sm:hidden">Accuracy</span>
+              <span className="hidden sm:inline">IRA Accuracy</span>
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">{kpis.iraPercent}%</p>
-            <p className="text-[11px] text-emerald-100 mt-0.5">Verified system vs physical</p>
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
+              {kpis.iraPercent}%
+            </p>
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              System vs physical match
+            </p>
           </div>
 
-          <div className="rounded-2xl bg-red-600 text-white p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-red-100">
-              {kpis.netShrinkageInr !== null ? "Shrinkage / Variance" : "Pending Sign-Offs"}
+          <div className="min-w-0 rounded-xl border border-slate-200 border-t-[3px] border-t-red-600 sm:border-t sm:border-t-slate-200 sm:border-l-4 sm:border-l-red-600 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs">
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-red-700 truncate">
+              <span className="sm:hidden">
+                {kpis.netShrinkageInr !== null ? "Variance" : "Sign-Offs"}
+              </span>
+              <span className="hidden sm:inline">
+                {kpis.netShrinkageInr !== null ? "Net Variance" : "Pending Sign-Offs"}
+              </span>
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">
-              {kpis.netShrinkageInr !== null
-                ? formatINR(kpis.netShrinkageInr)
-                : kpis.awaitingReviewCount}
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight truncate">
+              {kpis.netShrinkageInr !== null ? (
+                <>
+                  <span className="sm:hidden">{formatCompactINR(kpis.netShrinkageInr)}</span>
+                  <span className="hidden sm:inline">{formatINR(kpis.netShrinkageInr)}</span>
+                </>
+              ) : (
+                kpis.awaitingReviewCount
+              )}
             </p>
-            <p className="text-[11px] text-red-100 mt-0.5">Pending write-off impact</p>
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              Unapplied stock impact
+            </p>
           </div>
 
-          <div className="rounded-2xl bg-amber-500 text-slate-950 p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-950/80">
-              Ready to Apply
+          <button
+            type="button"
+            onClick={() => setAuditTab(auditTab === "review" ? "all" : "review")}
+            className={`min-w-0 text-left rounded-xl border border-t-[3px] border-t-amber-500 sm:border-t sm:border-l-4 sm:border-l-amber-500 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs transition-colors cursor-pointer ${
+              auditTab === "review"
+                ? "border-amber-400 sm:border-t-amber-400 ring-2 ring-amber-200"
+                : "border-slate-200 sm:border-t-slate-200 hover:border-slate-300"
+            }`}
+          >
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-amber-700 truncate">
+              <span className="sm:hidden">To Apply</span>
+              <span className="hidden sm:inline">Ready to Apply</span>
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
               {kpis.awaitingReviewCount}
             </p>
-            <p className="text-[11px] text-amber-950/80 mt-0.5">Needs final stock apply</p>
-          </div>
-
-          <div className="rounded-2xl bg-slate-700 text-white p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              Aging Bins (&gt;30d)
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              {kpis.awaitingReviewCount > 0 ? "Tap to review & apply →" : "All submitted applied"}
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">{kpis.agingBinsCount}</p>
-            <p className="text-[11px] text-slate-300 mt-0.5">Un-audited in last 30 days</p>
+          </button>
+
+          <div className="min-w-0 rounded-xl border border-slate-200 border-t-[3px] border-t-slate-600 sm:border-t sm:border-t-slate-200 sm:border-l-4 sm:border-l-slate-600 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs">
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-slate-600 truncate">
+              <span className="sm:hidden">Aging 30d</span>
+              <span className="hidden sm:inline">Aging Bins (&gt;30d)</span>
+            </p>
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
+              {kpis.agingBinsCount}
+            </p>
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              Unchecked in last 30 days
+            </p>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-          <div className="rounded-2xl bg-amber-500 text-slate-950 p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-950/80">
+        <div className="grid grid-cols-4 gap-1.5 sm:gap-2.5">
+          <button
+            type="button"
+            onClick={() => setAuditTab(auditTab === "review" ? "all" : "review")}
+            className={`min-w-0 text-left rounded-xl border border-t-[3px] border-t-amber-500 sm:border-t sm:border-l-4 sm:border-l-amber-500 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs transition-colors cursor-pointer ${
+              auditTab === "review"
+                ? "border-amber-400 sm:border-t-amber-400 ring-2 ring-amber-200"
+                : "border-slate-200 sm:border-t-slate-200 hover:border-slate-300"
+            }`}
+          >
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-amber-700 truncate">
               To Review
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
               {kpis.awaitingReviewCount}
             </p>
-            <p className="text-[11px] text-amber-950/80 mt-0.5">Self-approval blocked</p>
-          </div>
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              Staff counts awaiting sign-off
+            </p>
+          </button>
 
-          <div className="rounded-2xl bg-[#185ad8] text-white p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-blue-100">
+          <button
+            type="button"
+            onClick={() => setAuditTab(auditTab === "active" ? "all" : "active")}
+            className={`min-w-0 text-left rounded-xl border border-t-[3px] border-t-[#185ad8] sm:border-t sm:border-l-4 sm:border-l-[#185ad8] bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs transition-colors cursor-pointer ${
+              auditTab === "active"
+                ? "border-blue-400 sm:border-t-blue-400 ring-2 ring-blue-200"
+                : "border-slate-200 sm:border-t-slate-200 hover:border-slate-300"
+            }`}
+          >
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-[#185ad8] truncate">
               Live Floor
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">{kpis.liveFloorCount}</p>
-            <p className="text-[11px] text-blue-100 mt-0.5">Active audits in progress</p>
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
+              {kpis.liveFloorCount}
+            </p>
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              Active audits in progress
+            </p>
+          </button>
+
+          <div className="min-w-0 rounded-xl border border-slate-200 border-t-[3px] border-t-orange-500 sm:border-t sm:border-t-slate-200 sm:border-l-4 sm:border-l-orange-500 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs">
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-orange-700 truncate">
+              Moves
+            </p>
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
+              {kpis.pendingMovesCount}
+            </p>
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
+              Wrong-bin boxes queued
+            </p>
           </div>
 
-          <div className="rounded-2xl bg-amber-600 text-white p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-100">
-              Moves Left
+          <div className="min-w-0 rounded-xl border border-slate-200 border-t-[3px] border-t-red-600 sm:border-t sm:border-t-slate-200 sm:border-l-4 sm:border-l-red-600 bg-white px-2 py-2.5 sm:p-3.5 shadow-2xs">
+            <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-tight sm:tracking-wider text-red-700 truncate">
+              <span className="sm:hidden">Alerts</span>
+              <span className="hidden sm:inline">Help &amp; Overdue</span>
             </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">{kpis.pendingMovesCount}</p>
-            <p className="text-[11px] text-amber-100 mt-0.5">Wrong-bin boxes queued</p>
-          </div>
-
-          <div className="rounded-2xl bg-red-600 text-white p-3.5 shadow-2xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-red-100">
-              Help &amp; Overdue
-            </p>
-            <p className="text-2xl font-extrabold tabular-nums mt-0.5">
+            <p className="text-base sm:text-2xl font-extrabold tabular-nums text-slate-900 mt-0.5 leading-tight">
               {kpis.openHelpCount + kpis.overdueCount}
             </p>
-            <p className="text-[11px] text-red-100 mt-0.5">
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate">
               {kpis.openHelpCount} help · {kpis.overdueCount} overdue
             </p>
           </div>
@@ -824,86 +1013,213 @@ export default function StockAuditPage() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
         {isAdmin ? (
           <>
-            {/* Admin Left: Site Coverage Cards */}
+            {/* Admin Left: Interactive Site Coverage Cards */}
             <Card className="border-slate-200 rounded-2xl shadow-none bg-white">
-              <CardContent className="p-4 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-extrabold text-slate-900">Site Coverage</h2>
-                  <span className="text-xs text-slate-500">30-day bin verification</span>
+              <CardContent className="p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-extrabold text-slate-900 [text-wrap:balance]">
+                      Site Coverage
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      30-day bin verification · tap a location to filter
+                    </p>
+                  </div>
+                  {warehouseFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setWarehouseFilter("")}
+                      className="text-xs font-bold text-[#185ad8] hover:underline cursor-pointer"
+                    >
+                      Show all
+                    </button>
+                  )}
                 </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {siteCoverage.map((site) => {
-                    const pct =
-                      site.totalBins > 0
-                        ? Math.round((site.verifiedBins30d / site.totalBins) * 100)
-                        : 0;
-                    const tone =
-                      pct === 100
-                        ? "border-emerald-200 bg-emerald-50/60"
-                        : site.latestStatus === "IN_PROGRESS"
-                          ? "border-blue-200 bg-blue-50/60"
-                          : "border-amber-200 bg-amber-50/50";
+                    const hasBins = site.totalBins > 0;
+                    const pct = hasBins
+                      ? Math.round((site.verifiedBins30d / site.totalBins) * 100)
+                      : 0;
+                    const isSelected = warehouseFilter === site.warehouseId;
+                    const isFloor = site.kind === "FLOOR";
+                    const hasNonZeroVariance =
+                      site.varianceInr !== null && site.varianceInr !== 0;
+
                     return (
-                      <div
+                      <article
                         key={site.warehouseId}
-                        className={`rounded-xl border p-3 space-y-1 ${tone}`}
+                        className={`rounded-xl border p-3 transition-all flex flex-col justify-between gap-2.5 ${
+                          isSelected
+                            ? "border-[#185ad8] bg-blue-50/35 ring-2 ring-[#185ad8]/20"
+                            : !hasBins
+                              ? "border-slate-200 bg-slate-50/60"
+                              : pct === 100
+                                ? "border-emerald-200 bg-emerald-50/30 hover:border-emerald-300"
+                                : "border-slate-200 bg-white hover:border-slate-300"
+                        }`}
                       >
-                        <p className="text-sm font-extrabold text-slate-900">
-                          {site.warehouseName}
-                        </p>
-                        <p className="text-xs font-semibold text-slate-700 tabular-nums">
-                          {site.verifiedBins30d}/{site.totalBins} Bins ({pct}%)
-                          {site.varianceInr !== null && (
-                            <>
-                              {" · "}
-                              <span
-                                className={
-                                  site.varianceInr < 0
-                                    ? "text-red-700 font-bold"
-                                    : "text-emerald-700 font-bold"
-                                }
-                              >
-                                {formatINR(site.varianceInr)}
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setWarehouseFilter(isSelected ? "" : site.warehouseId)
+                            }
+                            className="text-left min-w-0 flex-1 group cursor-pointer"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              {isFloor ? (
+                                <Building2
+                                  className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Warehouse
+                                  className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="text-sm font-extrabold text-slate-900 group-hover:text-[#185ad8] transition-colors truncate">
+                                {site.warehouseName}
                               </span>
-                            </>
-                          )}
-                        </p>
-                      </div>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                              {site.storeName} · {isFloor ? "Retail Floor" : "Godown"}
+                            </p>
+                          </button>
+
+                          {!hasBins ? (
+                            isAdmin && payload.permissions.canEditBins ? (
+                              <Link
+                                href="/bins"
+                                className="shrink-0 min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <span>+ Add Bins</span>
+                              </Link>
+                            ) : (
+                              <Badge variant="default">No Bins</Badge>
+                            )
+                          ) : site.latestStatus === "COMPLETED" && site.latestAuditId ? (
+                            <Link
+                              href={`/stock-audit/${site.latestAuditId}/review`}
+                              className="shrink-0 min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg bg-[#11633e] hover:bg-[#0d4f31] text-[11px] font-bold text-white inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <span>Review →</span>
+                            </Link>
+                          ) : (site.latestStatus === "IN_PROGRESS" ||
+                              site.latestStatus === "PENDING") &&
+                            site.latestAuditId ? (
+                            <Link
+                              href={`/stock-audit/${site.latestAuditId}`}
+                              className="shrink-0 min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-[11px] font-bold text-white inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <span>Active →</span>
+                            </Link>
+                          ) : pct === 100 ? (
+                            <Badge variant="success">Verified ✓</Badge>
+                          ) : payload.permissions.canCreate ? (
+                            <Link
+                              href="/stock-audit/new"
+                              className="shrink-0 min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-200 hover:text-[#185ad8] text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                            >
+                              <span>Audit →</span>
+                            </Link>
+                          ) : null}
+                        </div>
+
+                        {hasBins ? (
+                          <div className="space-y-1.5">
+                            <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
+                              <div
+                                className={`h-1.5 rounded-full transition-all ${
+                                  pct === 100
+                                    ? "bg-emerald-600"
+                                    : pct > 0
+                                      ? "bg-[#185ad8]"
+                                      : "bg-slate-300"
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                              <span className="font-semibold text-slate-700">
+                                {site.verifiedBins30d}/{site.totalBins} Bins ({pct}%)
+                              </span>
+                              {hasNonZeroVariance && (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-bold ${
+                                    site.varianceInr! < 0
+                                      ? "bg-red-50 text-red-700"
+                                      : "bg-emerald-50 text-emerald-700"
+                                  }`}
+                                >
+                                  {formatINR(site.varianceInr!)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">
+                            No bins configured for this location yet.
+                          </p>
+                        )}
+                      </article>
                     );
                   })}
                 </div>
               </CardContent>
             </Card>
 
-            {/* Admin Right: Needs Final Stock Apply + Top Shrinkage SKUs */}
+            {/* Admin Right: Pending Stock Approval + Top Variances */}
             <Card className="border-slate-200 rounded-2xl shadow-none bg-white">
               <CardContent className="p-4 space-y-3">
-                <h2 className="text-sm font-extrabold text-slate-900">
-                  Needs Final Stock Apply &amp; High-Value Variance
-                </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-extrabold text-slate-900 [text-wrap:balance]">
+                      Pending Stock Approval
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Submitted audits ready to apply to live inventory
+                    </p>
+                  </div>
+                  <Badge variant={awaitingReview.length > 0 ? "warning" : "success"}>
+                    {awaitingReview.length > 0
+                      ? `${awaitingReview.length} Waiting`
+                      : "All Clear ✓"}
+                  </Badge>
+                </div>
 
-                {awaitingReview.length === 0 && topVariances.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-4 text-center">
-                    No unapproved variances awaiting stock write-off.
-                  </p>
+                {awaitingReview.length === 0 ? (
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 px-3.5 py-3 flex items-center gap-2.5">
+                    <CheckCircle2
+                      className="h-4 w-4 text-emerald-600 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <p className="text-xs font-medium text-emerald-950">
+                      No submitted audits waiting for approval right now.
+                    </p>
+                  </div>
                 ) : (
-                  <>
+                  <div className="space-y-2.5">
                     {awaitingReview.slice(0, 3).map((a) => (
                       <div
                         key={a.id}
-                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2"
+                        className="rounded-xl border border-amber-200/80 bg-amber-50/30 p-3 space-y-2.5"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div>
+                          <div className="min-w-0">
                             <p className="text-xs font-extrabold text-slate-900">
                               {a.countNo ?? a.title} · {a.warehouseName}
                             </p>
                             <p className="text-[11px] text-slate-600 tabular-nums mt-0.5">
-                              By {a.auditorName}
-                              {a.isManagerEscalated ? " (Manager Escalated)" : ""} ·{" "}
+                              By <strong>{a.auditorName}</strong>
+                              {a.isManagerEscalated ? " · Manager Count" : ""} ·{" "}
                               {a.savedBins}/{a.totalBins} Bins
-                              {a.missingUnits > 0 ? ` · -${a.missingUnits} Missing` : ""}
-                              {a.netVarianceInr !== null ? ` (${formatINR(a.netVarianceInr)})` : ""}
+                              {a.missingUnits > 0 ? ` · -${a.missingUnits} short` : ""}
+                              {a.netVarianceInr !== null && a.netVarianceInr !== 0
+                                ? ` (${formatINR(a.netVarianceInr)})`
+                                : ""}
                             </p>
                           </div>
                           {a.queuedMovesCount > 0 && (
@@ -912,37 +1228,42 @@ export default function StockAuditPage() {
                         </div>
                         <Link
                           href={`/stock-audit/${a.id}/review`}
-                          className="w-full min-h-[42px] rounded-xl bg-[#11633e] hover:bg-[#0d4f31] text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                          className="w-full min-h-[42px] rounded-xl bg-[#11633e] hover:bg-[#0d4f31] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
                         >
                           <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                           <span>Review &amp; Apply Stock →</span>
                         </Link>
                       </div>
                     ))}
+                  </div>
+                )}
 
-                    {topVariances.length > 0 && (
-                      <div className="pt-1 divide-y divide-slate-100">
-                        {topVariances.slice(0, 3).map((v) => (
-                          <div
-                            key={v.productId}
-                            className="py-1.5 flex items-center justify-between text-xs"
+                {topVariances.length > 0 && (
+                  <div className="pt-1 space-y-1">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      Recent High-Variance SKUs (30d)
+                    </p>
+                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/60 px-3">
+                      {topVariances.slice(0, 4).map((v) => (
+                        <div
+                          key={v.productId}
+                          className="py-2 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="font-medium text-slate-800 truncate">
+                            {v.name}
+                          </span>
+                          <span
+                            className={`font-bold tabular-nums shrink-0 ${
+                              v.netUnits < 0 ? "text-red-700" : "text-emerald-700"
+                            }`}
                           >
-                            <span className="font-medium text-slate-800 truncate pr-2">
-                              {v.name}
-                            </span>
-                            <span
-                              className={`font-bold tabular-nums shrink-0 ${
-                                v.netUnits < 0 ? "text-red-700" : "text-blue-700"
-                              }`}
-                            >
-                              {v.netUnits > 0 ? `+${v.netUnits}` : v.netUnits} u
-                              {v.netInr !== null ? ` / ${formatINR(v.netInr)}` : ""}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </>
+                            {v.netUnits > 0 ? `+${v.netUnits}` : v.netUnits} u
+                            {v.netInr !== null ? ` · ${formatINR(v.netInr)}` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </CardContent>
             </Card>
@@ -1050,7 +1371,16 @@ export default function StockAuditPage() {
                               : b.state === "MISPLACED"
                                 ? "bg-amber-500 text-slate-950"
                                 : "bg-slate-200 text-slate-700";
-                        return (
+                        return liveBinMap.auditId ? (
+                          <Link
+                            key={b.id}
+                            href={`/stock-audit/${liveBinMap.auditId}`}
+                            className={`min-h-[40px] rounded-lg px-2 py-1.5 text-center font-mono text-xs font-bold flex items-center justify-center hover:opacity-90 transition-opacity ${cls}`}
+                          >
+                            {b.code}
+                            {b.state === "SAVED" ? " ✓" : ""}
+                          </Link>
+                        ) : (
                           <div
                             key={b.id}
                             className={`min-h-[40px] rounded-lg px-2 py-1.5 text-center font-mono text-xs font-bold flex items-center justify-center ${cls}`}
@@ -1067,6 +1397,95 @@ export default function StockAuditPage() {
                       <span className="text-amber-700 font-semibold">● Amber = Misplaced</span>
                       <span>● Slate = Pending</span>
                     </p>
+
+                    {liveBinMap.auditId && (
+                      <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                        {liveBinMap.auditStatus === "COMPLETED" ? (
+                          <Link
+                            href={`/stock-audit/${liveBinMap.auditId}/review`}
+                            className="flex-1 min-h-[40px] px-3 rounded-xl bg-[#11633e] hover:bg-[#0d4f31] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Review &amp; Approve Audit →</span>
+                          </Link>
+                        ) : (
+                          <>
+                            {(liveBinMap.savedBins ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const saved = liveBinMap.savedBins ?? 0;
+                                  const tot = liveBinMap.totalBins ?? 0;
+                                  if (
+                                    saved < tot &&
+                                    !window.confirm(
+                                      `Submit the ${saved} saved bin(s) for approval? The other ${tot - saved} unsaved bin(s) will not be modified.`
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  const { error } = await apiTry(
+                                    `/api/stock-counts/${liveBinMap.auditId}`,
+                                    {
+                                      method: "PUT",
+                                      json: { status: "COMPLETED" },
+                                      timeoutMs: 60_000,
+                                    }
+                                  );
+                                  if (error) {
+                                    window.alert(error);
+                                    return;
+                                  }
+                                  void loadDashboard(warehouseFilter);
+                                }}
+                                className="flex-1 min-h-[40px] px-3 rounded-xl bg-[#11633e] hover:bg-[#0d4f31] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>
+                                  Submit Audit ({liveBinMap.savedBins}/{liveBinMap.totalBins} Saved)
+                                </span>
+                              </button>
+                            )}
+                            <Link
+                              href={`/stock-audit/${liveBinMap.auditId}`}
+                              className="min-h-[40px] px-3 rounded-xl bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                            >
+                              <span>Open Audit →</span>
+                            </Link>
+                            {liveBinMap.bins.some((b) => b.state !== "PENDING") && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (
+                                    !window.confirm(
+                                      `Clear all scanned/saved bin data in ${liveBinMap.auditRef ?? "this audit"} and reset all bins to Pending?`
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  const { error } = await apiTry(
+                                    `/api/stock-counts/${liveBinMap.auditId}/clear-bin`,
+                                    {
+                                      method: "POST",
+                                      json: { clearAll: true },
+                                    }
+                                  );
+                                  if (error) {
+                                    window.alert(error);
+                                    return;
+                                  }
+                                  void loadDashboard(warehouseFilter);
+                                }}
+                                className="min-h-[40px] px-3 rounded-xl border border-red-200 bg-white hover:bg-red-50 text-xs font-bold text-red-600 inline-flex items-center justify-center gap-1 cursor-pointer"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Clear Bin Data</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                   </>
                 )}
               </CardContent>
@@ -1077,112 +1496,259 @@ export default function StockAuditPage() {
 
       {/* Live Floor In-Progress & Recent Audits List */}
       <Card className="border-slate-200 rounded-2xl shadow-none bg-white">
-        <CardContent className="p-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-extrabold text-slate-900">
-              {isAdmin ? "All-Network Audits" : "Warehouse Audits"}
-            </h2>
+        <CardContent className="p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-900 [text-wrap:balance]">
+                {isAdmin ? "All-Network Audits" : "Warehouse Audits"}
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                Tap an audit to continue counting, review variances, or inspect receipt
+              </p>
+            </div>
             <button
               type="button"
               onClick={() => void loadDashboard(warehouseFilter)}
-              className="text-xs font-semibold text-[#185ad8] inline-flex items-center gap-1 cursor-pointer"
+              className="min-h-[42px] sm:min-h-[36px] px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-[#185ad8] inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
               <span>Refresh</span>
             </button>
           </div>
 
-          {allAudits.length === 0 ? (
-            <div className="py-8 text-center">
+          {/* Segmented Status Filter Pills */}
+          {allAudits.length > 0 && (
+            <div
+              role="tablist"
+              aria-label="Filter stock audits by status"
+              className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+            >
+              {(
+                [
+                  { key: "all", label: "All", count: allAudits.length },
+                  { key: "active", label: "In Progress", count: activeAuditsCount },
+                  { key: "review", label: "To Review", count: reviewAuditsCount },
+                  { key: "approved", label: "Approved", count: approvedAuditsCount },
+                ] as const
+              ).map((tabItem) => {
+                const selected = auditTab === tabItem.key;
+                return (
+                  <button
+                    key={tabItem.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => setAuditTab(tabItem.key)}
+                    className={`min-h-[42px] sm:min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap tabular-nums inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      selected
+                        ? "bg-slate-900 text-white shadow-2xs"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                    }`}
+                  >
+                    <span>{tabItem.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.2 text-[10px] ${
+                        selected ? "bg-white/20 text-white" : "bg-white text-slate-700"
+                      }`}
+                    >
+                      {tabItem.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredAudits.length === 0 ? (
+            <div className="py-8 text-center rounded-xl border border-dashed border-slate-200 bg-slate-50/40">
               <ClipboardCheck className="h-8 w-8 text-slate-300 mx-auto mb-1.5" aria-hidden="true" />
-              <p className="text-xs text-slate-500">No stock audits recorded yet.</p>
+              <p className="text-xs font-medium text-slate-600">
+                {allAudits.length === 0
+                  ? "No stock audits recorded yet."
+                  : "No audits match this filter."}
+              </p>
+              {allAudits.length > 0 && auditTab !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => setAuditTab("all")}
+                  className="mt-2 text-xs font-bold text-[#185ad8] hover:underline cursor-pointer"
+                >
+                  Show all {allAudits.length} audits
+                </button>
+              )}
             </div>
           ) : (
-            <div className="space-y-2">
-              {allAudits.map((a) => {
+            <div className="space-y-2.5">
+              {filteredAudits.map((a) => {
+                const scanningBins = a.scanningBins ?? 0;
+                const countedUnits = a.countedUnits ?? 0;
+                const isEmptyDraft =
+                  !a.isMultiBin && a.totalItems === 0 && a.countedItems === 0;
                 const progress = a.isMultiBin
                   ? a.totalBins > 0
                     ? Math.round((a.savedBins / a.totalBins) * 100)
                     : 0
                   : a.totalItems > 0
                     ? Math.round((a.countedItems / a.totalItems) * 100)
-                    : 0;
+                    : a.status === "APPROVED" || a.status === "COMPLETED"
+                      ? 100
+                      : 0;
+
                 const href =
                   a.status === "COMPLETED" ? `/stock-audit/${a.id}/review` : `/stock-audit/${a.id}`;
+
+                const accentClass =
+                  a.status === "APPROVED"
+                    ? "border-l-emerald-600"
+                    : a.status === "COMPLETED"
+                      ? "border-l-amber-500"
+                      : a.status === "REJECTED"
+                        ? "border-l-red-600"
+                        : a.status === "IN_PROGRESS"
+                          ? "border-l-[#185ad8]"
+                          : "border-l-slate-400";
+
+                const badgeVariant: "default" | "success" | "warning" | "danger" | "info" =
+                  a.status === "APPROVED"
+                    ? "success"
+                    : a.status === "COMPLETED"
+                      ? "warning"
+                      : a.status === "REJECTED"
+                        ? "danger"
+                        : a.status === "IN_PROGRESS"
+                          ? "info"
+                          : "default";
+
+                const displayTitle = cleanAuditTitle(a.title, a.warehouseName);
+
+                const progressText = a.isMultiBin
+                  ? `${a.savedBins}/${a.totalBins} Bins saved${
+                      scanningBins > 0 ? ` · ${scanningBins} scanning` : ""
+                    }${countedUnits > 0 ? ` · ${countedUnits} units` : ""}`
+                  : isEmptyDraft
+                    ? "Empty draft · 0 SKUs counted"
+                    : `${a.countedItems}/${a.totalItems} SKUs counted${
+                        countedUnits > 0 ? ` (${countedUnits} units)` : ""
+                      }`;
+
+                const actionLabel =
+                  a.status === "COMPLETED"
+                    ? "Review"
+                    : a.status === "APPROVED"
+                      ? "Details"
+                      : "Continue";
+
+                const mayDeleteHere =
+                  Boolean(payload.permissions.canDelete) &&
+                  a.status !== "APPROVED" &&
+                  (a.status !== "COMPLETED" || payload.permissions.canApprove);
+
                 return (
-                  <Link
+                  <article
                     key={a.id}
-                    href={href}
-                    className="block rounded-xl border border-slate-200 hover:border-slate-300 p-3 transition-colors"
+                    className={`relative rounded-xl border border-slate-200 border-l-4 ${accentClass} bg-white hover:border-slate-300 hover:bg-slate-50/40 has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-[#185ad8] p-3.5 transition-colors space-y-2.5`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {a.countNo && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-bold text-slate-700">
-                              {a.countNo}
-                            </span>
-                          )}
-                          <span className="text-sm font-bold text-slate-900 truncate">
-                            {a.title}
+                    {/* Top Row: Ref + Location Chip on left, Single-Line Status Pill on right */}
+                    <header className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        {a.countNo && (
+                          <span className="rounded-md bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] font-bold text-slate-700 whitespace-nowrap">
+                            {a.countNo}
                           </span>
-                          {a.isOverdue && <Badge variant="danger">Overdue</Badge>}
-                          {a.queuedMisplacedCount > 0 && (
-                            <Badge variant="warning">{a.queuedMisplacedCount} Moves Left</Badge>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                          {a.warehouseName} · Auditor: <strong>{a.auditorName}</strong>
-                          {a.netVarianceInr !== null && a.netVarianceInr !== 0 && (
-                            <span
-                              className={`ml-2 font-bold ${
-                                a.netVarianceInr < 0 ? "text-red-700" : "text-emerald-700"
-                              }`}
-                            >
-                              ({formatINR(a.netVarianceInr)})
-                            </span>
-                          )}
-                        </p>
+                        )}
+                        <span className="rounded-md bg-blue-50/80 border border-blue-100 px-2 py-0.5 text-[11px] font-bold text-slate-700 truncate max-w-[165px] sm:max-w-none">
+                          {a.warehouseName}
+                        </span>
+                        {a.isOverdue && <Badge variant="danger">Overdue</Badge>}
+                        {a.queuedMisplacedCount > 0 && (
+                          <Badge variant="warning">{a.queuedMisplacedCount} Moves Left</Badge>
+                        )}
                       </div>
-                      <Badge
-                        variant={
-                          a.status === "APPROVED" || a.status === "COMPLETED"
-                            ? "success"
-                            : a.status === "REJECTED"
-                              ? "danger"
-                              : a.status === "IN_PROGRESS"
-                                ? "info"
-                                : "warning"
-                        }
-                      >
-                        {a.status === "COMPLETED"
-                          ? "Ready to Review"
-                          : a.status === "IN_PROGRESS"
-                            ? "In Progress"
-                            : a.status}
-                      </Badge>
+
+                      <Badge variant={badgeVariant}>{formatStatusLabel(a.status)}</Badge>
+                    </header>
+
+                    {/* Middle Row: Full Readable Title (stretched primary link) + Auditor + Separate Variance Chip */}
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-extrabold text-slate-900 leading-snug">
+                        <Link
+                          href={href}
+                          className="focus:outline-none after:content-[''] after:absolute after:inset-0"
+                        >
+                          {displayTitle}
+                        </Link>
+                      </h3>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
+                        <span>
+                          Auditor: <strong className="text-slate-800">{a.auditorName}</strong>
+                        </span>
+                        {a.netVarianceInr !== null && a.netVarianceInr !== 0 && (
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 text-[11px] font-bold ${
+                              a.netVarianceInr < 0
+                                ? "bg-red-50 text-red-700 border border-red-200/70"
+                                : "bg-emerald-50 text-emerald-800 border border-emerald-200/70"
+                            }`}
+                          >
+                            {formatINR(a.netVarianceInr)}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5 mt-2">
-                      <div className="flex-1 bg-slate-100 rounded-full h-1.5">
-                        <div
-                          className={`h-1.5 rounded-full ${
-                            progress === 100
-                              ? "bg-emerald-600"
-                              : progress > 0
-                                ? "bg-[#185ad8]"
-                                : "bg-slate-300"
-                          }`}
-                          style={{ width: `${progress}%` }}
-                        />
+                    {/* Footer Row: Progress Bar + Human-Readable Count + Action Cue & Optional Delete Draft */}
+                    <footer className="pt-1 flex items-center justify-between gap-3">
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
+                          <div
+                            className={`h-1.5 rounded-full transition-all ${
+                              progress === 100
+                                ? "bg-emerald-600"
+                                : progress > 0 || scanningBins > 0
+                                  ? "bg-[#185ad8]"
+                                  : "bg-slate-300"
+                            }`}
+                            style={{
+                              width: `${
+                                progress === 0 && scanningBins > 0
+                                  ? Math.min(25, Math.round((scanningBins / Math.max(1, a.totalBins)) * 100))
+                                  : progress
+                              }%`,
+                            }}
+                          />
+                        </div>
+                        <p className="text-[11px] font-semibold text-slate-600 tabular-nums truncate">
+                          {progressText}
+                        </p>
                       </div>
-                      <span className="text-xs font-bold text-slate-800 tabular-nums shrink-0">
-                        {a.isMultiBin
-                          ? `${a.savedBins}/${a.totalBins} Bins`
-                          : `${a.countedItems}/${a.totalItems}`}
-                      </span>
-                    </div>
-                  </Link>
+
+                      <div className="shrink-0 flex items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-0.5 text-xs font-bold ${
+                            a.status === "COMPLETED" ? "text-[#11633e]" : "text-[#185ad8]"
+                          }`}
+                        >
+                          <span>{actionLabel}</span>
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </span>
+
+                        {mayDeleteHere && (
+                          <button
+                            type="button"
+                            disabled={deletingAuditId === a.id}
+                            onClick={() =>
+                              void handleDeleteDraft(a.id, a.countNo ?? displayTitle)
+                            }
+                            aria-label={`Delete unapproved audit ${a.countNo ?? displayTitle}`}
+                            className="relative z-10 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] rounded-lg border border-slate-200 bg-white hover:border-red-200 hover:bg-red-50 text-slate-400 hover:text-red-600 inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </footer>
+                  </article>
                 );
               })}
             </div>
@@ -1191,7 +1757,9 @@ export default function StockAuditPage() {
       </Card>
 
       {/* Bottom Collapsed Danger Zone — Strictly Tier 1 Admin Only */}
-      {payload.permissions.canResetWarehouse && <WarehouseResetCard />}
+      {payload.permissions.canResetWarehouse && (
+        <WarehouseResetCard onResetDone={() => void loadDashboard(warehouseFilter)} />
+      )}
 
       {showBinLabels && (
         <BinLabelSheet

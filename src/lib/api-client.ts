@@ -109,9 +109,58 @@ export type ApiInit = Omit<RequestInit, "body"> & {
   body?: BodyInit | null;
   /** Abort after this many milliseconds. Ignored if `signal` is supplied. */
   timeoutMs?: number;
+  /** Client-side GET cache TTL in ms (default 25s; pass 0 to bypass cache). */
+  cacheTtlMs?: number;
 };
 
 let requestSeq = 0;
+
+interface ClientCacheEntry {
+  envelope: ApiEnvelope<unknown>;
+  storedAt: number;
+  ttlMs: number;
+}
+
+const DEFAULT_CLIENT_TTL_MS = 25_000;
+const STALE_REVALIDATE_AFTER_MS = 8_000;
+const MAX_CLIENT_CACHE_ENTRIES = 120;
+
+const clientGetCache = new Map<string, ClientCacheEntry>();
+const clientInflight = new Map<string, Promise<ApiEnvelope<unknown>>>();
+
+function resourcePrefix(url: string): string {
+  const path = url.split("?")[0];
+  const parts = path.split("/").filter(Boolean); // ["api", "stock-counts", ...]
+  return parts.length >= 2 ? `/${parts[0]}/${parts[1]}` : path;
+}
+
+export function invalidateApiCache(prefix?: string): void {
+  if (!prefix) {
+    clientGetCache.clear();
+    return;
+  }
+  for (const key of clientGetCache.keys()) {
+    if (key.startsWith(prefix)) clientGetCache.delete(key);
+  }
+}
+
+function setClientCache(url: string, envelope: ApiEnvelope<unknown>, ttlMs: number): void {
+  if (clientGetCache.has(url)) clientGetCache.delete(url);
+  clientGetCache.set(url, { envelope, storedAt: Date.now(), ttlMs });
+  if (clientGetCache.size > MAX_CLIENT_CACHE_ENTRIES) {
+    const oldest = clientGetCache.keys().next().value;
+    if (oldest) clientGetCache.delete(oldest);
+  }
+}
+
+/** Silently warm the client GET cache in the background; never throws. */
+export function prefetchApi(url: string, ttlMs = DEFAULT_CLIENT_TTL_MS): void {
+  if (typeof window === "undefined") return;
+  const cached = clientGetCache.get(url);
+  if (cached && Date.now() - cached.storedAt < cached.ttlMs) return;
+  if (clientInflight.has(url)) return;
+  void apiFetchEnvelope(url, { cacheTtlMs: ttlMs }).catch(() => {});
+}
 
 /**
  * Call an internal API route and return `data` from the success envelope.
@@ -140,11 +189,76 @@ export async function apiFetchEnvelope<T = unknown>(
   url: string,
   init: ApiInit = {}
 ): Promise<ApiEnvelope<T>> {
-  const id = ++requestSeq;
   const method = (init.method || "GET").toUpperCase();
+  const ttlMs = init.cacheTtlMs ?? DEFAULT_CLIENT_TTL_MS;
+  const canUseClientCache =
+    typeof window !== "undefined" &&
+    method === "GET" &&
+    ttlMs > 0 &&
+    init.cache !== "no-store";
+
+  if (canUseClientCache) {
+    const cached = clientGetCache.get(url);
+    if (cached) {
+      const age = Date.now() - cached.storedAt;
+      if (age < cached.ttlMs) {
+        // Stale-while-revalidate: return cached immediately and refresh in background if older than 8s.
+        if (age > STALE_REVALIDATE_AFTER_MS && !clientInflight.has(url)) {
+          const refresh = fetchFreshEnvelope<T>(url, { ...init, cacheTtlMs: ttlMs }, method)
+            .then((env) => {
+              setClientCache(url, env as ApiEnvelope<unknown>, ttlMs);
+              return env;
+            })
+            .finally(() => {
+              clientInflight.delete(url);
+            });
+          clientInflight.set(url, refresh as Promise<ApiEnvelope<unknown>>);
+          void refresh.catch(() => {});
+        }
+        return cached.envelope as ApiEnvelope<T>;
+      }
+      clientGetCache.delete(url);
+    }
+
+    const existing = clientInflight.get(url);
+    if (existing) {
+      return existing as Promise<ApiEnvelope<T>>;
+    }
+  }
+
+  const promise = fetchFreshEnvelope<T>(url, init, method);
+
+  if (canUseClientCache) {
+    clientInflight.set(url, promise as Promise<ApiEnvelope<unknown>>);
+  }
+
+  try {
+    const envelope = await promise;
+    if (canUseClientCache) {
+      setClientCache(url, envelope as ApiEnvelope<unknown>, ttlMs);
+    } else if (method !== "GET") {
+      invalidateApiCache(resourcePrefix(url));
+      invalidateApiCache("/api/dashboard");
+      invalidateApiCache("/api/approvals");
+    }
+    return envelope;
+  } finally {
+    if (canUseClientCache) {
+      clientInflight.delete(url);
+    }
+  }
+}
+
+async function fetchFreshEnvelope<T = unknown>(
+  url: string,
+  init: ApiInit,
+  method: string
+): Promise<ApiEnvelope<T>> {
+  const id = ++requestSeq;
   const started = Date.now();
 
-  const { json, timeoutMs, ...rest } = init;
+  const { json, timeoutMs, cacheTtlMs: _ttl, ...rest } = init;
+  void _ttl;
   const options: RequestInit = { ...rest };
   if (json !== undefined) {
     options.method = method;

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { ArrowRight, CheckCircle2, MapPin, QrCode } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { apiTry } from "@/lib/api-client";
+import { playScanSound } from "@/lib/scan-sound";
 import { createLogger } from "@/lib/logger";
 import { LiveBarcodeCamera } from "./live-barcode-camera";
 import type { MisplacedItemRow } from "./types";
@@ -53,9 +54,12 @@ export function PostAuditMoves({
 
     if (err || !data) {
       log.warn("post-audit move refused", { itemId: activeMoveItem.id, message: err });
+      playScanSound("error");
       setError(err || "Could not confirm drop");
       return;
     }
+
+    playScanSound("success");
 
     const dropCode = activeMoveItem.homeBin?.code ?? scannedBinCode.toUpperCase();
     setSuccessBanner(

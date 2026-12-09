@@ -14,6 +14,7 @@ import { getWarehouseQty } from "@/lib/stock-location";
 import { nextSequence } from "@/lib/sequence";
 import { trfSeedSql, trfSequenceKey, currentTransferYm, TRF_SEQUENCE_PAD } from "@/lib/transfers/sequence";
 import { logActivity } from "@/lib/activity-log";
+import { notifyTransferDispatched } from "@/lib/approvals/actions/transfer";
 import { LIVE_UNIT_STATUSES, pickUnitsUpTo, markUnitsInTransit } from "@/lib/units";
 import { createLogger } from "@/lib/logger";
 
@@ -394,6 +395,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     if (!result.claimed) {
       return errorResponse("This transfer has already been sent.", 409);
+    }
+
+    if (destWh) {
+      notifyTransferDispatched({
+        orderId: order.id,
+        orderNo: order.orderNo,
+        actorId: user.id,
+        actorName: user.name,
+        fromName: sourceWh.name,
+        toWarehouseId: destWh.id,
+        toName: destWh.name,
+        units: result.totalSent,
+      });
     }
 
     const warnings: string[] = [];

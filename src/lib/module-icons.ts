@@ -46,6 +46,7 @@ import {
   HardDrive,
   Bell,
   Sparkles,
+  Lock,
   type LucideIcon,
 } from "lucide-react";
 
@@ -88,6 +89,7 @@ const ICONS: Record<string, LucideIcon> = {
   Bell,
   Boxes,
   Sparkles,
+  Lock,
 };
 
 export function moduleIcon(name: string | null | undefined): LucideIcon {

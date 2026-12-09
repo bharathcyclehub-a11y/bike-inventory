@@ -128,8 +128,9 @@ export default function AccountsPage() {
     { label: "Vendor Ledger", href: "/accounts/vendor-ledger", icon: BookOpen },
     { label: "GST Reconciliation & ITC Hub", href: "/accounts/gst", icon: FileSpreadsheet },
     { label: "TDS & Challan Register", href: "/accounts/tds", icon: Calculator },
-    { label: "Petpooja Attendance & Payroll", href: "/team/attendance", icon: FileText },
-    { label: "8 Oct Requirements Registry", href: "/more/requirements", icon: BookOpen },
+    ...(canView("attendance_payroll")
+      ? [{ label: "Petpooja Attendance & Payroll", href: "/team/attendance", icon: FileText }]
+      : []),
     { label: "Bank Statement", href: "/accounts/bank-upload", icon: FileSpreadsheet },
     { label: "Vendors", href: "/vendors", icon: Building2, count: s?.activeVendors },
     { label: "Bills", href: "/bills", icon: FileText, count: s?.pendingBills },

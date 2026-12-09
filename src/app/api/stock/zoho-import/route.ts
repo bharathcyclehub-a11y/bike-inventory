@@ -7,6 +7,7 @@ import { ProductStatus, ProductCondition } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { userCan } from "@/lib/rbac";
 import { logActivity } from "@/lib/activity-log";
 import { DEFAULT_BRAND, PLACEHOLDER_CATEGORY } from "@/lib/import-placeholders";
 import { createLogger } from "@/lib/logger";
@@ -44,6 +45,9 @@ export async function POST(req: NextRequest) {
     // R2). This was "zoho.fetch, or else stock.create": two grants either of which imported,
     // while the preview before it needed zoho.fetch, so the stock.create half never had a way in.
     const user = await requireFeature("stock", "fetch");
+    if (!(await userCan(user.id, "sku_management", "edit"))) {
+      return errorResponse("SKU is locked — only Admin can import or change SKUs from Zoho", 403);
+    }
 
     const raw = await req.json().catch(() => null);
     const parsed = bodySchema.safeParse(raw);

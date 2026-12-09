@@ -154,6 +154,7 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
   // Gates the Pricing card (Cost / Selling / MRP) and nothing else on this page.
   const isAdmin = canView("cost_price");
   const canEdit = canEditCheck("stock");
+  const canEditSku = canEditCheck("sku_management");
   const [product, setProduct] = useState<ProductDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
@@ -245,6 +246,7 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
 
   function startEdit() {
     setEditData({
+      sku: product!.sku || "",
       name: product!.name,
       color: (product as unknown as Record<string, string>).color || "",
       categoryId: product!.categoryId || "",
@@ -269,7 +271,12 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
       // form is reachable only by a stock.edit holder now.
       const payload: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(editData)) {
+        if (k === "sku") continue;
         if (v !== "" && v !== undefined) payload[k] = v;
+      }
+      if (canEditSku) {
+        const nextSku = String(editData.sku ?? "").trim();
+        if (nextSku && nextSku !== product!.sku) payload.sku = nextSku;
       }
       // reorderVendorId and hsnCode are fields where "" is a CHOICE — clearing the value.
       if (editData.reorderVendorId === "") payload.reorderVendorId = null;
@@ -350,6 +357,24 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
             {/* Full edit fields — admins / purchase manager only */}
             {canEdit && (
               <>
+                <div>
+                  <label className="text-[11px] text-slate-500">
+                    SKU {canEditSku ? "(Admin)" : "(Locked — Admin only)"}
+                  </label>
+                  {canEditSku ? (
+                    <Input
+                      value={(editData.sku as string) ?? ""}
+                      onChange={(e) => setEditData({ ...editData, sku: e.target.value })}
+                      className="font-mono"
+                    />
+                  ) : (
+                    <Input
+                      value={product.sku}
+                      disabled
+                      className="font-mono bg-slate-100 text-slate-500 cursor-not-allowed"
+                    />
+                  )}
+                </div>
                 <div>
                   <label className="text-[11px] text-slate-500">Name</label>
                   <Input value={editData.name as string} onChange={(e) => setEditData({ ...editData, name: e.target.value })} />

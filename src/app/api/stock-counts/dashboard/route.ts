@@ -5,6 +5,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAccess, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
+import { getUserSiteScope } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:dashboard");
@@ -26,13 +27,15 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const warehouseFilter = searchParams.get("warehouseId")?.trim() || undefined;
 
-    const [canApprove, canCorrectStock, canViewCost, canCreate, canEditBins] = await Promise.all([
-      userCan(user.id, "stock_audit", "approve"),
-      userCan(user.id, "stock_correction", "approve"),
-      userCan(user.id, "cost_price", "view"),
-      userCan(user.id, "stock_audit", "create"),
-      userCan(user.id, "bins", "edit"),
-    ]);
+    const [canApprove, canCorrectStock, canViewCost, canCreate, canEditBins, canDelete] =
+      await Promise.all([
+        userCan(user.id, "stock_audit", "approve"),
+        userCan(user.id, "stock_correction", "approve"),
+        userCan(user.id, "cost_price", "view"),
+        userCan(user.id, "stock_audit", "create"),
+        userCan(user.id, "bins", "edit"),
+        userCan(user.id, "stock_audit", "delete"),
+      ]);
 
     const hierarchyLevel = access.roleHierarchyLevel ?? 3;
     const tier: "admin" | "manager" | "auditor" =
@@ -43,27 +46,34 @@ export async function GET(req: NextRequest) {
           : "auditor";
 
     const pinnedWarehouseId = access.user?.warehouseId ?? null;
-    const managerUserRow =
-      tier === "manager" && !pinnedWarehouseId
-        ? await prisma.user.findUnique({
-            where: { id: user.id },
-            select: { storeId: true },
-          })
-        : null;
-    const pinnedStoreId = managerUserRow?.storeId ?? null;
+    const pinnedStoreId = tier === "manager" && !pinnedWarehouseId ? (access.user?.storeId ?? null) : null;
 
     const now = new Date();
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
+    const overdueCutoff = new Date(startOfToday.getTime() - 24 * 60 * 60 * 1000);
 
     // ── TIER 3: FLOOR AUDITOR / EXECUTOR VIEW ──
     if (tier === "auditor") {
+      const scope = getUserSiteScope(user);
+      const auditorScopeFilter = scope.warehouseId
+        ? { warehouseId: scope.warehouseId }
+        : scope.storeId
+          ? { storeId: scope.storeId }
+          : {};
+      const auditorVisibility = {
+        OR: [
+          { assignedToId: user.id },
+          { stockCountBins: { some: {} }, ...auditorScopeFilter },
+        ],
+      };
+
       const [myOpenAudits, myCompletedMoves, binsSavedTodayCount, recentSubmitted] =
         await Promise.all([
           prisma.stockCount.findMany({
             where: {
-              assignedToId: user.id,
+              ...auditorVisibility,
               status: { in: ["PENDING", "IN_PROGRESS", "REJECTED"] },
             },
             include: {
@@ -428,11 +438,12 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // Audits awaiting sign-off by THIS user (respecting no self-approval & hierarchyLevel)
+    // Audits awaiting sign-off by THIS user (Tier 1 Admin may also approve their own count;
+    // Tier 2 Managers cannot self-approve and can only approve Tier 3 Executor counts).
     const awaitingReview = recentAudits
       .filter((a) => {
         if (a.status !== "COMPLETED") return false;
-        if (a.assignedToId === user.id) return false;
+        if (a.assignedToId === user.id && hierarchyLevel > 1) return false;
         const creatorTier = a.assignedTo.role?.hierarchyLevel ?? 3;
         return hierarchyLevel <= 1 || hierarchyLevel < creatorTier;
       })
@@ -478,7 +489,7 @@ export async function GET(req: NextRequest) {
         title: a.title,
         status: a.status,
         dueDate: a.dueDate,
-        isOverdue: new Date(a.dueDate) < startOfToday,
+        isOverdue: new Date(a.dueDate) < overdueCutoff,
         auditorName: a.assignedTo.name,
         assignedToId: a.assignedToId,
         warehouseId: a.warehouseId,
@@ -508,7 +519,12 @@ export async function GET(req: NextRequest) {
       ? {
           warehouseId: mapWarehouse.id,
           warehouseName: mapWarehouse.name,
+          auditId: activeAuditForMap?.id ?? null,
           auditRef: activeAuditForMap?.countNo ?? null,
+          auditStatus: activeAuditForMap?.status ?? null,
+          savedBins:
+            activeAuditForMap?.stockCountBins.filter((sb) => sb.status === "SAVED").length ?? 0,
+          totalBins: activeAuditForMap?.stockCountBins.length ?? mapWarehouse.bins.length,
           bins: mapWarehouse.bins.map((b) => {
             const scBin = activeAuditForMap?.stockCountBins.find((sb) => sb.binId === b.id);
             const hasMisplaced = activeAuditForMap?.misplacedItems.some(
@@ -556,6 +572,7 @@ export async function GET(req: NextRequest) {
         canCorrectStock,
         canViewCost,
         canEditBins,
+        canDelete,
         canResetWarehouse: hierarchyLevel <= 1 && canApprove,
       },
       kpis: {
@@ -586,30 +603,37 @@ export async function GET(req: NextRequest) {
       allAudits: recentAudits.slice(0, 30).map((a) => {
         let netUnits = 0;
         let netInr = 0;
+        let countedUnits = 0;
         for (const i of a.items) {
           const v = i.variance ?? 0;
           netUnits += v;
           netInr += v * (i.product.costPrice ?? 0);
+          countedUnits += i.countedQty ?? 0;
         }
         const totalBins = a.stockCountBins.length;
         const savedBins = a.stockCountBins.filter((b) => b.status === "SAVED").length;
+        const scanningBins = a.stockCountBins.filter((b) => b.status === "IN_PROGRESS").length;
         return {
           id: a.id,
           countNo: a.countNo,
           title: a.title,
           status: a.status,
+          createdAt: a.createdAt,
           dueDate: a.dueDate,
           isOverdue:
             (a.status === "PENDING" || a.status === "IN_PROGRESS") &&
-            new Date(a.dueDate) < startOfToday,
+            new Date(a.dueDate) < overdueCutoff,
           auditorName: a.assignedTo.name,
           assignedToId: a.assignedToId,
+          warehouseId: a.warehouseId,
           warehouseName: a.warehouse?.name ?? a.store?.name ?? "Warehouse",
           isMultiBin: totalBins > 0,
           totalBins,
           savedBins,
+          scanningBins,
           countedItems: a.items.filter((i) => i.countedQty !== null).length,
           totalItems: a.items.length,
+          countedUnits,
           queuedMisplacedCount: a.misplacedItems.filter((m) => m.status === "QUEUED").length,
           netUnits,
           netVarianceInr: canViewCost ? Math.round(netInr) : null,

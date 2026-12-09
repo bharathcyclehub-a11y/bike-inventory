@@ -52,9 +52,9 @@ export const NOTIFICATION_EVENTS = {
   // Plan 1709-priority-build-and-stock-flow. Recipients are resolved from grants
   // (`usersWithPermission`), never from role names; the actor is always excluded.
   "stock.transfer_needed": {
-    label: "Stock transfer needed for an outward",
+    label: "Stock transfer assigned or arriving",
     description:
-      "An outward's floor is short, or Find stock raised a transfer request — goes to holders of transfers.create",
+      "A stock transfer was assigned to send, requested from your location, or dispatched towards your location",
     defaults: { push: true },
   },
   "approval.requested": {

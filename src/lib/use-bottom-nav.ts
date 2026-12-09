@@ -74,5 +74,7 @@ export function useBottomNav(): { tabs: BottomNavTab[]; loading: boolean; hasNav
     return resolved;
   }, [navTabs, modules]);
 
-  return { tabs, loading, hasNav: tabs.length > 0 && !loading };
+  // Bottom bar stays visible on mobile once permissions load so Dashboard + Menu
+  // are always reachable from the bottom even with zero pinned tabs.
+  return { tabs, loading, hasNav: !loading };
 }

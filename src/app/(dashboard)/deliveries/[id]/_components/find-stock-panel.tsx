@@ -137,15 +137,15 @@ export function FindStockPanel({ deliveryId, onRaised }: { deliveryId: string; o
     return (
       <button
         onClick={() => setOpen(true)}
-        className="w-full flex items-center justify-center gap-2 bg-white border border-red-300 text-red-700 py-2.5 min-h-[48px] rounded-lg text-sm font-medium"
+        className="w-full flex items-center justify-center gap-1.5 bg-white border border-red-300 text-red-700 py-2 min-h-[40px] rounded-lg text-xs font-semibold hover:bg-red-50 cursor-pointer"
       >
-        <Search className="h-4 w-4" /> Find stock
+        <Search className="h-3.5 w-3.5" /> Find stock
       </button>
     );
   }
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
+    <div className="col-span-2 rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <p className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
           <MapPinned className="h-4 w-4 text-slate-500" /> Find stock

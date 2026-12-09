@@ -217,12 +217,13 @@ export async function seedRbac(prisma: PrismaClient) {
   // ── 3. ADMIN role ──────────────────────────────────────────────────────────
   const adminRole = await prisma.role.upsert({
     where: { key: ADMIN_ROLE_KEY },
-    update: { isSystem: true, isActive: true },
+    update: { isSystem: true, isActive: true, hierarchyLevel: 1 },
     create: {
       key: ADMIN_ROLE_KEY,
       name: "Administrator",
       description: "Full access to every module and action. Cannot be deleted.",
       isSystem: true,
+      hierarchyLevel: 1,
     },
   });
 
@@ -287,6 +288,7 @@ export async function seedRbac(prisma: PrismaClient) {
         name: seed.name,
         description: seed.description,
         isSystem: false, // editable and deletable, unlike ADMIN
+        hierarchyLevel: seed.hierarchyLevel ?? 3,
         permissions: { create: ids.map((permissionId) => ({ permissionId })) },
       },
     });

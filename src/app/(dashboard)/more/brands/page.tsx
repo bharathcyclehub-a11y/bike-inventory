@@ -285,8 +285,8 @@ export default function BrandsPage() {
       <WorkbenchHeader
         eyebrow="Catalog Taxonomy"
         title="Brands"
-        backHref="/more"
-        backLabel="More"
+        backHref="/stock"
+        backLabel="Stock"
         subtitle={
           <span className="tabular-nums">
             {query ? `${visible.length} matching · ` : ""}

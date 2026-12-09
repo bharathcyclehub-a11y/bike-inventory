@@ -642,7 +642,7 @@ export function LegacyAuditDetail({ id }: { id: string }) {
           </div>
         }
         actions={
-          canDeleteAudit ? (
+          canDeleteAudit && summary.status !== "APPROVED" ? (
             <button
               type="button"
               onClick={() => setShowDeleteConfirm(true)}
@@ -667,8 +667,18 @@ export function LegacyAuditDetail({ id }: { id: string }) {
         <KpiTile
           label="Items w/ Variance"
           value={summary.itemsWithVariance.toLocaleString("en-IN")}
-          hint={summary.itemsWithVariance === 0 ? "Matches system" : "Require review"}
-          tone={summary.itemsWithVariance > 0 ? "danger" : "success"}
+          hint={
+            summary.itemsWithVariance === 0
+              ? "Matches system"
+              : summary.status === "APPROVED"
+                ? "Approved & recorded"
+                : "Require review"
+          }
+          tone={
+            summary.itemsWithVariance === 0 || summary.status === "APPROVED"
+              ? "success"
+              : "danger"
+          }
         />
         <KpiTile
           label="Net Variance"

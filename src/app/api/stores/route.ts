@@ -7,6 +7,7 @@ import { requireAuth, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { storeSchema } from "@/lib/validations";
 import { clearStoreCache } from "@/lib/stores";
 import { getUserSiteScope } from "@/lib/site-scope";
+import { serverCache } from "@/lib/server-cache";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("api:stores");
@@ -35,39 +36,40 @@ export async function GET() {
     const user = await requireAuth();
     const scope = getUserSiteScope(user);
 
-    const stores = await prisma.store.findMany({
-      where: {
-        isActive: true,
-        ...(scope.storeId ? { id: scope.storeId } : {}),
-      },
-      select: {
-        id: true,
-        code: true,
-        name: true,
-        address: true,
-        phone: true,
-        // Printed on every invoice and on P14's transfer documents — not sensitive, which is
-        // why this route stays requireAuth (see the comment above).
-        gstin: true,
-        stateCode: true,
-        zohoOrganizationId: true,
-        sortOrder: true,
-        warehouses: {
+    const stores = await serverCache.getOrSet(
+      `stores:${scope.storeId ?? "all"}:${scope.warehouseId ?? "all"}`,
+      30_000,
+      () =>
+        prisma.store.findMany({
           where: {
             isActive: true,
-            ...(scope.warehouseId ? { id: scope.warehouseId } : {}),
+            ...(scope.storeId ? { id: scope.storeId } : {}),
           },
-          // invoicePrefix + isPrimary live on the FLOOR warehouse since plan 1609 (R30, R33);
-          // /stores shows them on the warehouse rows.
           select: {
-            id: true, code: true, name: true, kind: true, sortOrder: true,
-            invoicePrefix: true, isPrimary: true,
+            id: true,
+            code: true,
+            name: true,
+            address: true,
+            phone: true,
+            gstin: true,
+            stateCode: true,
+            zohoOrganizationId: true,
+            sortOrder: true,
+            warehouses: {
+              where: {
+                isActive: true,
+                ...(scope.warehouseId ? { id: scope.warehouseId } : {}),
+              },
+              select: {
+                id: true, code: true, name: true, kind: true, sortOrder: true,
+                invoicePrefix: true, isPrimary: true,
+              },
+              orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+            },
           },
           orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
-        },
-      },
-      orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
-    });
+        })
+    );
 
     log.debug("stores listed", { count: stores.length });
     return successResponse(stores);

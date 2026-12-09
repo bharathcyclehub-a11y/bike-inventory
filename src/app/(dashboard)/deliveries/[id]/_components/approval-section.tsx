@@ -12,7 +12,7 @@
 // (Q15) — the grant is the authority. Every one of these checks is cosmetic; the route re-checks.
 
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, Loader2, Send, ThumbsUp, Undo2 } from "lucide-react";
+import { AlertTriangle, Clock, Loader2, Send, ThumbsUp, Undo2 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
@@ -43,7 +43,7 @@ export function ApprovalSection({ data, deliveryId, canApprove, canRequest, onCh
   // approve. A walk-out needs no approval at all — but the section still shows once one exists,
   // so the history does not vanish from the screen.
   const state = approvalState(data);
-  if (data.isDummy) return null;
+  if (data.isDummy || state === "approved") return null;
   if (["DELIVERED", "WALK_OUT"].includes(data.status) && state === "none") return null;
   if (WALKOUT_STATUSES.includes(data.status) && state === "none" && !canRequest) return null;
 
@@ -66,34 +66,17 @@ export function ApprovalSection({ data, deliveryId, canApprove, canRequest, onCh
     onChanged();
   };
 
-  const canAsk = canRequest && REQUEST_STATUSES.includes(data.status) && state !== "approved";
+  const canAsk = canRequest && REQUEST_STATUSES.includes(data.status);
 
   return (
     <Card className="mb-3 rounded-xl border-slate-200 bg-white">
       <CardContent className="p-3.5 space-y-2.5">
-        {state === "approved" && (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800">
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-              Dispatch Approved
-            </span>
-            {data.approvedAt && (
-              <span className="text-[11px] font-medium text-slate-500 tabular-nums">
-                {new Date(data.approvedAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}
-              </span>
-            )}
-          </div>
-        )}
-
         {state === "returned" && (
           <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-2.5">
             <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
             <div className="min-w-0">
               <p className="text-xs font-bold text-red-900">Returned for correction</p>
               {data.approvalNote && <p className="text-xs text-red-800 mt-0.5">{data.approvalNote}</p>}
-              <p className="text-[11px] text-red-700 mt-0.5">
-                Fix it and request approval again. Dispatch stays blocked until approved.
-              </p>
             </div>
           </div>
         )}
@@ -113,9 +96,10 @@ export function ApprovalSection({ data, deliveryId, canApprove, canRequest, onCh
         )}
 
         {state === "none" && (
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Not approved yet. Van Dispatch and Ship require approval; Gate Walk-Out does not.
-          </p>
+          <div className="flex items-center gap-1.5 text-xs font-medium text-amber-800">
+            <Clock className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+            <span>Approval needed for Van / Courier</span>
+          </div>
         )}
 
         {error && <p className="text-xs text-red-700 font-medium">{error}</p>}
@@ -132,7 +116,7 @@ export function ApprovalSection({ data, deliveryId, canApprove, canRequest, onCh
             </button>
           )}
 
-          {canApprove && state !== "approved" && !["DELIVERED", "WALK_OUT"].includes(data.status) && (
+          {canApprove && !["DELIVERED", "WALK_OUT"].includes(data.status) && (
             <div className="flex w-full sm:w-auto flex-1 gap-2">
               <button
                 onClick={() => post("approve")}

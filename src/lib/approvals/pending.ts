@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/db";
-import { userCan } from "@/lib/rbac";
+import { userCan, getAccess, canApproveByHierarchy } from "@/lib/rbac";
 import { createLogger } from "@/lib/logger";
 import type { ApprovalActivity } from "@prisma/client";
 
@@ -173,6 +173,8 @@ export async function listPendingApprovals(userId: string): Promise<PendingAppro
   // "apply the counts", and a whole-store audit also names the warehouse a surplus goes to.
   // A quick Approve here would have to pick one of those silently.
   if (canAudit) {
+    const viewerAccess = await getAccess(userId);
+    const viewerTier = viewerAccess.roleHierarchyLevel ?? 3;
     const counts = await prisma.stockCount.findMany({
       where: { status: "COMPLETED" },
       select: {
@@ -181,7 +183,8 @@ export async function listPendingApprovals(userId: string): Promise<PendingAppro
         title: true,
         completedAt: true,
         createdAt: true,
-        assignedTo: { select: { name: true } },
+        assignedToId: true,
+        assignedTo: { select: { name: true, role: { select: { hierarchyLevel: true } } } },
         warehouse: { select: { name: true } },
         store: { select: { name: true } },
         _count: { select: { items: true } },
@@ -190,6 +193,11 @@ export async function listPendingApprovals(userId: string): Promise<PendingAppro
       take: 200,
     });
     for (const c of counts) {
+      if (viewerTier > 1) {
+        if (c.assignedToId === userId) continue;
+        const creatorTier = c.assignedTo.role?.hierarchyLevel ?? 3;
+        if (!canApproveByHierarchy(viewerTier, creatorTier)) continue;
+      }
       const at = c.completedAt ?? c.createdAt;
       const where = c.warehouse?.name ?? c.store?.name ?? "no recorded location";
       requests.push({

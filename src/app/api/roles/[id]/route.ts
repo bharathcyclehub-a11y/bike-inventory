@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse, failure } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { roleUpdateSchema } from "@/lib/validations";
-import { reservedPermissionCount } from "@/lib/rbac";
+import { reservedPermissionCount, invalidateAccessCache } from "@/lib/rbac";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("roles:write");
@@ -106,6 +106,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       }
     });
 
+    invalidateAccessCache();
     return successResponse({ saved: true });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);

@@ -51,7 +51,7 @@ export function Sidebar() {
   // its children is the current page). Not persisted — this shell is a secondary surface.
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
   const isOpen = (key: string, children: { route: string | null }[]) =>
-    overrides[key] ?? children.some((c) => !!c.route && isActive(c.route));
+    key === "stock_management" ? true : (overrides[key] ?? children.some((c) => !!c.route && isActive(c.route)));
 
   // See src/lib/use-scroll-shadows.ts — the granted-module list runs well past the fold.
   const { ref: navRef, atTop, atBottom, onScroll } = useScrollShadows<HTMLElement>([
@@ -141,6 +141,11 @@ export function Sidebar() {
                             <ChevronRight className={cn("h-4 w-4 transition-transform", open && "rotate-90")} />
                           </button>
                         )}
+                      </div>
+                    ) : item.key === "stock_management" ? (
+                      <div className="flex items-center gap-3 px-3 py-2.5 text-sm font-semibold text-[#d5dfed]">
+                        <Icon className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{item.label}</span>
                       </div>
                     ) : (
                       // Routeless parent (R28): nowhere to go, so the whole row only toggles.

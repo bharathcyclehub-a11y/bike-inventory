@@ -2,13 +2,13 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 // nodejs, explicitly: bwip-js renders Code128 PNG barcodes into a Node Buffer.
 
+import bwipjs from "bwip-js";
 import { NextRequest } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { generateBarcodePng } from "@/lib/barcode";
 import {
   formatBinBarcode,
   loadDetailedWarehouseBinRules,
@@ -17,6 +17,21 @@ import {
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("bins:labels");
+
+const bwipSvg = (
+  bwipjs as unknown as {
+    toSVG: (opts: {
+      bcid: string;
+      text: string;
+      scale?: number;
+      height?: number;
+      includetext?: boolean;
+      barcolor?: string;
+      paddingwidth?: number;
+      paddingheight?: number;
+    }) => string;
+  }
+).toSVG;
 
 const MAX_BIN_LABELS = 300;
 
@@ -87,12 +102,29 @@ export async function GET(req: NextRequest) {
       bins.map(async (bin) => {
         const barcodeText = formatBinBarcode(bin.code);
         let barcodePng: string | null = null;
+        let barcodeSvg: string | null = null;
         try {
-          barcodePng = await generateBarcodePng({
+          const png = await bwipjs.toBuffer({
+            bcid: "code128",
             text: barcodeText,
-            type: "code128",
+            scale: 6,
+            height: 24,
+            includetext: false,
+            barcolor: "000000",
+            backgroundcolor: "ffffff",
+            paddingwidth: 4,
+            paddingheight: 0,
+          });
+          barcodePng = `data:image/png;base64,${png.toString("base64")}`;
+          barcodeSvg = bwipSvg({
+            bcid: "code128",
+            text: barcodeText,
             scale: 3,
-            height: 12,
+            height: 24,
+            includetext: false,
+            barcolor: "000000",
+            paddingwidth: 4,
+            paddingheight: 0,
           });
         } catch (err) {
           log.warn("bin barcode render failed", {
@@ -114,6 +146,7 @@ export async function GET(req: NextRequest) {
           nonAssemblable: bin.nonAssemblable,
           ruleSummary: summarizeBinRules(whRules, bin.id, bin.nonAssemblable),
           barcode: barcodePng,
+          barcodeSvg,
         };
       })
     );

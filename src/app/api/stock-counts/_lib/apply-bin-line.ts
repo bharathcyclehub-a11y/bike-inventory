@@ -17,6 +17,8 @@ export interface BinCountLine {
   /** The counter's split, when an assemblable bin was counted with it. */
   assembledQty: number | null;
   unassembledQty: number | null;
+  /** Exact unit IDs scanned on this line so RESET / LOST stickers are reactivated before minting new codes. */
+  scannedUnitIds?: string[];
 }
 
 export interface BinCountLineResult {
@@ -46,6 +48,7 @@ export async function applyBinCountLine(tx: Tx, line: BinCountLine): Promise<Bin
     productId: line.productId,
     warehouseId: line.warehouseId,
     binId: line.binId,
+    scannedUnitIds: line.scannedUnitIds,
     ...(line.nonAssemblable
       ? { assembled: 0, unassembled: line.counted }
       : hasSplit

@@ -1,14 +1,21 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useCallback } from "react";
 import Link from "next/link";
-import { Search, QrCode, Camera, X, Package, AlertCircle, CheckCircle2 } from "lucide-react";
+import { Search, QrCode, Camera, Package, AlertCircle, CheckCircle2 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { SkeletonList } from "@/components/ui/skeleton";
+import dynamic from "next/dynamic";
 import { apiTry } from "@/lib/api-client";
+import { playScanSound, unlockScanAudio } from "@/lib/scan-sound";
 import { createLogger } from "@/lib/logger";
+
+const FastVideoScanner = dynamic(
+  () => import("@/components/scanner/fast-video-scanner").then((m) => m.FastVideoScanner),
+  { ssr: false }
+);
 
 const log = createLogger("scanner:panel");
 
@@ -52,9 +59,7 @@ export function ScannerPanel() {
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState("");
   const [lastScanned, setLastScanned] = useState("");
-  const scannerRef = useRef<HTMLDivElement>(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const html5ScannerRef = useRef<any>(null);
+  const lastScanRef = useRef<{ code: string; at: number }>({ code: "", at: 0 });
 
   const handleSearch = useCallback(async (code: string) => {
     if (code.length < 2) return;
@@ -67,81 +72,34 @@ export function ScannerPanel() {
     setLoading(false);
     if (error || !data) {
       log.error("search failed", { status, length: code.length });
+      playScanSound("error");
       setSearchError(error || "Search failed");
       return;
     }
+    const foundCount = (data.serials?.length ?? 0) + (data.products?.length ?? 0);
+    playScanSound(foundCount > 0 ? "success" : "error");
     setSerials(data.serials || []);
     setProducts(data.products || []);
   }, []);
 
-  const stopCamera = useCallback(async () => {
-    if (html5ScannerRef.current) {
-      try {
-        await html5ScannerRef.current.stop();
-      } catch (err) {
-        // Already stopped — nothing to undo.
-        log.debug("camera stop ignored", { message: err instanceof Error ? err.message : String(err) });
+  const handleDetected = useCallback(
+    (decodedText: string) => {
+      const clean = decodedText.trim();
+      if (!clean) return;
+      const now = Date.now();
+      if (
+        lastScanRef.current.code.toUpperCase() === clean.toUpperCase() &&
+        now - lastScanRef.current.at < 1400
+      ) {
+        return;
       }
-      html5ScannerRef.current = null;
-    }
-    setCameraActive(false);
-  }, []);
-
-  // Cleanup on unmount — a tab switch unmounts this too, and the camera must not stay on.
-  useEffect(() => {
-    return () => {
-      if (html5ScannerRef.current) {
-        html5ScannerRef.current.stop().catch((err: unknown) => {
-          log.debug("camera stop on unmount ignored", { message: err instanceof Error ? err.message : String(err) });
-        });
-      }
-    };
-  }, []);
-
-  const startCamera = async () => {
-    try {
-      setCameraError("");
-      setCameraActive(true);
-
-      // Dynamic import to avoid SSR issues
-      const { Html5Qrcode } = await import("html5-qrcode");
-
-      // Wait for DOM element to be ready
-      await new Promise((r) => setTimeout(r, 100));
-
-      const scannerId = "barcode-scanner-region";
-      const scanner = new Html5Qrcode(scannerId);
-      html5ScannerRef.current = scanner;
-
-      await scanner.start(
-        { facingMode: "environment" },
-        {
-          fps: 10,
-          qrbox: { width: 250, height: 120 },
-          aspectRatio: 1.5,
-        },
-        (decodedText) => {
-          // Barcode successfully decoded
-          setLastScanned(decodedText);
-          setSearch(decodedText);
-          handleSearch(decodedText);
-          // Brief vibration feedback if available
-          if (navigator.vibrate) navigator.vibrate(100);
-        },
-        () => {
-          // Scanning in progress — no match yet (expected, not an error)
-        }
-      );
-    } catch (err) {
-      setCameraActive(false);
-      log.warn("camera start failed", { message: err instanceof Error ? err.message : String(err) });
-      if (err instanceof Error && err.message.includes("NotAllowed")) {
-        setCameraError("Camera access denied. Please allow camera permissions in your browser settings.");
-      } else {
-        setCameraError("Camera could not be started. Make sure no other app is using the camera.");
-      }
-    }
-  };
+      lastScanRef.current = { code: clean, at: now };
+      setLastScanned(clean);
+      setSearch(clean);
+      void handleSearch(clean);
+    },
+    [handleSearch]
+  );
 
   const totalResults = serials.length + products.length;
 
@@ -150,11 +108,16 @@ export function ScannerPanel() {
       {/* Camera View */}
       {cameraActive ? (
         <div className="relative mb-4">
-          <div id="barcode-scanner-region" ref={scannerRef} className="rounded-xl overflow-hidden" />
-          <button onClick={stopCamera} aria-label="Stop camera"
-            className="absolute top-2 right-2 z-10 bg-black/50 text-white p-2 rounded-full focus-ring">
-            <X className="h-5 w-5" />
-          </button>
+          <FastVideoScanner
+            paused={loading}
+            onDetected={handleDetected}
+            onClose={() => setCameraActive(false)}
+            onError={(msg) => {
+              setCameraActive(false);
+              setCameraError(msg);
+            }}
+            className="rounded-xl"
+          />
           {lastScanned && (
             <div className="flex items-center gap-3 mt-2 bg-green-50 border border-green-200 rounded-xl p-3">
               <CheckCircle2 className="h-7 w-7 text-green-600 shrink-0" />
@@ -166,8 +129,14 @@ export function ScannerPanel() {
           )}
         </div>
       ) : (
-        <button onClick={startCamera}
-          className="w-full min-h-[56px] flex items-center justify-center gap-2 bg-slate-100 rounded-xl py-6 mb-4 font-medium hover:bg-slate-200 transition-colors focus-ring">
+        <button
+          onClick={() => {
+            unlockScanAudio();
+            setCameraError("");
+            setCameraActive(true);
+          }}
+          className="w-full min-h-[56px] flex items-center justify-center gap-2 bg-slate-100 rounded-xl py-6 mb-4 font-medium hover:bg-slate-200 transition-colors focus-ring cursor-pointer"
+        >
           <Camera className="h-6 w-6 text-slate-500" />
           <span className="text-sm font-medium text-slate-600">Tap to scan barcode</span>
         </button>

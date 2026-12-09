@@ -7,7 +7,6 @@ import { getStatusColor, getStatusLabel } from "@/lib/status-colors";
 import { zoneLabel } from "@/lib/deliveries/zone";
 import {
   DeliveryData,
-  formatINR,
   isOutstationDelivery,
   BANGALORE_STEPS,
   OUTSTATION_STEPS,
@@ -54,14 +53,9 @@ export function DetailHeader({ data, backHref }: DetailHeaderProps) {
           >
             <ArrowLeft className="h-5 w-5" />
           </Link>
-          <div className="min-w-0">
-            <h1 className="font-mono text-base font-bold tracking-tight text-slate-900 truncate tabular-nums">
-              {data.invoiceNo}
-            </h1>
-            <p className="text-[11px] font-medium text-slate-500 truncate tabular-nums sm:hidden">
-              {data.warehouse?.name || (data.isDummy ? "Unmatched" : "Order")} · {formatINR(data.invoiceAmount)}
-            </p>
-          </div>
+          <h1 className="font-mono text-base font-bold tracking-tight text-slate-900 truncate tabular-nums">
+            {data.invoiceNo}
+          </h1>
         </div>
 
         <Badge

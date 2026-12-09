@@ -5,7 +5,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { userCan } from "@/lib/rbac";
+import { userCan, usersWithPermission } from "@/lib/rbac";
 import { listWarehouses } from "@/lib/warehouses";
 import { getUserSiteScope } from "@/lib/site-scope";
 import { getWarehouseQtyMap } from "@/lib/stock-location";
@@ -32,11 +32,12 @@ export async function GET(req: NextRequest) {
     const user = await requireFeature("transfers", "view");
     const askedWarehouseId = req.nextUrl.searchParams.get("warehouseId") || null;
 
-    const [canApprove, canEdit, canCreate, allWarehouses] = await Promise.all([
+    const [canApprove, canEdit, canCreate, allWarehouses, editorIds] = await Promise.all([
       userCan(user.id, "transfers", "approve"),
       userCan(user.id, "transfers", "edit"),
       userCan(user.id, "transfers", "create"),
       listWarehouses(),
+      usersWithPermission("transfers", "edit"),
     ]);
 
     const scope = getUserSiteScope(user);
@@ -55,6 +56,7 @@ export async function GET(req: NextRequest) {
 
     const includeShape = {
       createdBy: { select: { name: true } },
+      assignedTo: { select: { id: true, name: true } },
       delivery: { select: { id: true, invoiceNo: true, customerName: true } },
       fromWarehouse: { select: { id: true, name: true, kind: true } },
       toWarehouse: { select: { id: true, name: true, kind: true } },
@@ -79,7 +81,17 @@ export async function GET(req: NextRequest) {
     const OPEN = ["PENDING", "APPROVED", "RETURNED"] as const;
     const whereNone = { id: "__none__" };
 
-    const [toSend, takeIn, myRequests, history, managerOpen, managerAlerts] = await Promise.all([
+    const [
+      toSend,
+      takeIn,
+      outboundInTransit,
+      myRequests,
+      history,
+      managerOpen,
+      managerAlerts,
+      rawSenderStaff,
+      rawSourceUnits,
+    ] = await Promise.all([
       prisma.transferOrder.findMany({
         where: effectiveWarehouseId
           ? { status: { in: [...OPEN] }, fromWarehouseId: effectiveWarehouseId }
@@ -93,6 +105,12 @@ export async function GET(req: NextRequest) {
         include: includeShape,
         orderBy: [{ dispatchedAt: "desc" }],
         take: 50,
+      }),
+      prisma.transferOrder.findMany({
+        where: effectiveWarehouseId ? { status: "IN_TRANSIT", fromWarehouseId: effectiveWarehouseId } : whereNone,
+        include: includeShape,
+        orderBy: [{ dispatchedAt: "desc" }],
+        take: 30,
       }),
       prisma.transferOrder.findMany({
         where: effectiveWarehouseId
@@ -144,7 +162,59 @@ export async function GET(req: NextRequest) {
             take: 20,
           })
         : Promise.resolve([]),
+      editorIds.length > 0
+        ? prisma.user.findMany({
+            where: {
+              isActive: true,
+              id: { in: editorIds },
+              ...(scope.storeId ? { OR: [{ storeId: scope.storeId }, { storeId: null }] } : {}),
+            },
+            select: {
+              id: true,
+              name: true,
+              warehouseId: true,
+              role: { select: { name: true } },
+            },
+            orderBy: { name: "asc" },
+          })
+        : Promise.resolve([]),
+      effectiveWarehouseId
+        ? prisma.inventoryUnit.findMany({
+            where: {
+              warehouseId: effectiveWarehouseId,
+              status: {
+                in: ["RECEIVED", "PUT_AWAY", "ASSIGNED", "IN_ASSEMBLY", "ASSEMBLED", "RESERVED", "RETURNED"],
+              },
+              reservedForDeliveryId: null,
+            },
+            orderBy: [{ unitCode: "asc" }],
+            take: 300,
+            select: {
+              id: true,
+              unitCode: true,
+              productId: true,
+              product: { select: { name: true, sku: true } },
+              bin: { select: { code: true } },
+            },
+          })
+        : Promise.resolve([]),
     ]);
+
+    const senderStaff = rawSenderStaff.map((u) => ({
+      id: u.id,
+      name: u.name,
+      warehouseId: u.warehouseId,
+      roleLabel: u.role.name,
+    }));
+
+    const availableSourceUnits = rawSourceUnits.map((u) => ({
+      id: u.id,
+      unitCode: u.unitCode,
+      productId: u.productId,
+      productName: u.product.name,
+      productSku: u.product.sku,
+      binCode: u.bin?.code ?? null,
+    }));
 
     return successResponse({
       pinnedWarehouseId: user.warehouseId,
@@ -155,10 +225,13 @@ export async function GET(req: NextRequest) {
       permissions: { canApprove, canEdit, canCreate },
       toSend,
       takeIn,
+      outboundInTransit,
       myRequests,
       history,
       managerOpen,
       managerAlerts,
+      senderStaff,
+      availableSourceUnits,
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);

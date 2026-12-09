@@ -33,10 +33,10 @@ export function parseBinBarcode(raw: string): string {
 }
 
 /**
- * Canonical barcode text printed on physical Bin rack labels (`BIN:A-01-L01`).
+ * Canonical barcode text printed on physical Bin rack labels (`A-MID` — no `BIN:` prefix).
  */
 export function formatBinBarcode(code: string): string {
-  return `BIN:${code.trim().toUpperCase()}`;
+  return code.trim().toUpperCase();
 }
 
 /**
@@ -128,6 +128,7 @@ export interface AuditRuleValidationInput {
   unit?: {
     id: string;
     unitCode: string;
+    status?: string;
     warehouseId: string;
     warehouseName?: string | null;
     binId: string | null;
@@ -216,8 +217,14 @@ export function validateScanAgainstBinRule(
     };
   }
 
-  // Case D: Unit is recorded in a DIFFERENT warehouse
-  if (unit && unit.warehouseId !== activeBin.warehouseId) {
+  // Case D: Live unit is recorded in a DIFFERENT warehouse (RESET / LOST stickers hold 0 live
+  // stock anywhere and are re-inducted wherever physically found during an audit).
+  if (
+    unit &&
+    unit.status !== "RESET" &&
+    unit.status !== "LOST" &&
+    unit.warehouseId !== activeBin.warehouseId
+  ) {
     const targetInThisWh = matched ? warehouseBinsById.get(matched.bin.id) ?? null : fallbackHomeBin;
     return {
       allowed: false,

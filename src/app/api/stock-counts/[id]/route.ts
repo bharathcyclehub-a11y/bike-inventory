@@ -5,7 +5,8 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { stockCountUpdateSchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { userCan, assertApprovalHierarchy } from "@/lib/rbac";
+import { userCan, getAccess, canApproveByHierarchy, assertApprovalHierarchy } from "@/lib/rbac";
+import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { logActivity } from "@/lib/activity-log";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { syncBinStock } from "@/lib/units";
@@ -61,6 +62,8 @@ interface AppliedSummary {
     created: number;
     /** The units created by this approval — "Print labels" on the receipt prints exactly these (R31). */
     createdUnitIds: string[];
+    reactivated: number;
+    reactivatedUnitIds: string[];
     markedAssembled: number;
     markedUnassembled: number;
     /** Codes retired as LOST — their labels are on real items, so they are listed (P9). */
@@ -73,17 +76,31 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
   try {
     const user = await requireFeature("stock_audit", "view");
 
-    // Clerks/Mechanic can only view their assigned stock counts
+    // Floor staff can view counts assigned to them OR parallel multi-bin audits in their warehouse
     if (!(await userCan(user.id, "stock_audit", "approve"))) {
-      const check = await prisma.stockCount.findUnique({ where: { id }, select: { assignedToId: true } });
+      const check = await prisma.stockCount.findUnique({
+        where: { id },
+        select: {
+          assignedToId: true,
+          storeId: true,
+          warehouseId: true,
+          _count: { select: { stockCountBins: true } },
+        },
+      });
       if (!check) return errorResponse("Stock count not found", 404);
-      if (check.assignedToId !== user.id) return errorResponse("You can only access stock counts assigned to you", 403);
+      const allowed = canParticipateInStockCount(user, {
+        assignedToId: check.assignedToId,
+        storeId: check.storeId,
+        warehouseId: check.warehouseId,
+        isMultiBin: check._count.stockCountBins > 0,
+      });
+      if (!allowed) return errorResponse("You can only access stock counts in your warehouse", 403);
     }
 
     const stockCount = await prisma.stockCount.findUnique({
       where: { id },
       include: {
-        assignedTo: { select: { name: true } },
+        assignedTo: { select: { name: true, role: { select: { hierarchyLevel: true } } } },
         approvedBy: { select: { name: true } },
         store: { select: { id: true, name: true } },
         warehouse: { select: { id: true, name: true } },
@@ -166,8 +183,27 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       };
     });
 
+    const canParticipate = canParticipateInStockCount(user, {
+      assignedToId: stockCount.assignedToId,
+      storeId: stockCount.storeId,
+      warehouseId: stockCount.warehouseId,
+      isMultiBin,
+    });
+
+    const viewerAccess = await getAccess(user.id);
+    const viewerCanApprove = await userCan(user.id, "stock_audit", "approve");
+    const creatorTier = stockCount.assignedTo?.role?.hierarchyLevel ?? 3;
+    const canReviewThisAudit =
+      stockCount.status === "COMPLETED" &&
+      viewerCanApprove &&
+      (viewerAccess.roleHierarchyLevel <= 1 ||
+        (stockCount.assignedToId !== user.id &&
+          canApproveByHierarchy(viewerAccess.roleHierarchyLevel, creatorTier)));
+
     return successResponse({
       ...stockCount,
+      canParticipate,
+      canReviewThisAudit,
       stockCountBins: enrichedBins,
       isMultiBin,
       totalBins,
@@ -247,11 +283,18 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     //
     // Holding `approve` no longer takes anything away. The only thing it still cannot do is
     // approve YOUR OWN count, which is the separation of duties that matters.
+    const multiBinCount = await prisma.stockCountBin.count({ where: { stockCountId: id } });
     const isAssignee = existing.assignedToId === user.id;
+    const isParticipant = canParticipateInStockCount(user, {
+      assignedToId: existing.assignedToId,
+      storeId: existing.storeId,
+      warehouseId: existing.warehouseId,
+      isMultiBin: multiBinCount > 0,
+    });
     const canApprove = await userCan(user.id, "stock_audit", "approve");
 
-    if (!isAssignee && !canApprove) {
-      return errorResponse("You can only update stock counts assigned to you", 403);
+    if (!isParticipant && !canApprove) {
+      return errorResponse("You can only update stock counts in your warehouse", 403);
     }
 
     // Counts are written while the audit is IN PROGRESS and at no other time. The items
@@ -271,22 +314,20 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       if (!canApprove) {
         return errorResponse("You do not have permission to approve or reject stock counts", 403);
       }
-      if (isAssignee) {
-        log.warn("stock audit self-approval blocked", { stockCountId: id, userId: user.id });
-        return errorResponse(
-          "Self-approval is blocked: you cannot approve or reject a stock audit assigned to you.",
-          403
-        );
-      }
-      const tierCheck = await assertApprovalHierarchy(user.id, existing.assignedToId);
+      const tierCheck = await assertApprovalHierarchy(user.id, existing.assignedToId, {
+        allowTier1Self: true,
+      });
       if (!tierCheck.ok) {
+        log.warn("stock audit approval blocked by hierarchy/self rule", {
+          stockCountId: id,
+          userId: user.id,
+          isAssignee,
+        });
         return errorResponse(tierCheck.error, 403);
       }
-    } else if (!isAssignee) {
-      // Starting, counting and completing belong to the person doing the counting — an
-      // approver reaching in would overwrite the counter's numbers under their name.
+    } else if (!isParticipant) {
       return errorResponse(
-        "Only the person this audit is assigned to can start, count or complete it",
+        "Only auditors in this warehouse can start, count or complete this audit",
         403
       );
     }
@@ -476,20 +517,47 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       if (data.status === "COMPLETED") {
         updateData.completedAt = new Date();
 
-        // Plan 0212 (R1, R6, Q2): Whole-Warehouse Multi-Bin Audit requires EVERY active bin
-        // in the warehouse to be scanned and saved before the whole audit can be submitted!
+        // Multi-bin audit: require at least 1 saved bin. Any untouched / unsaved bins are pruned
+        // from this audit on submission so partial bin counts (e.g. auditing 1 or 2 racks today)
+        // can be submitted and applied cleanly without touching or zeroing unvisited bins.
         if (isMultiBin) {
-          const unsavedBins = await tx.stockCountBin.count({
-            where: { stockCountId: id, status: { not: "SAVED" } },
+          const allBins = await tx.stockCountBin.findMany({
+            where: { stockCountId: id },
+            select: { id: true, binId: true, status: true },
           });
-          if (unsavedBins > 0) {
+          const savedBinRows = allBins.filter((b) => b.status === "SAVED");
+          if (savedBinRows.length === 0) {
             throw new Error(
-              `${unsavedBins} of ${existing.stockCountBins.length} bin${existing.stockCountBins.length === 1 ? "" : "s"} in this warehouse have not been scanned & saved yet. Complete every bin before submitting the whole audit.`
+              "Save at least 1 bin before submitting this audit for approval."
             );
+          }
+          const unsavedBinIds = allBins
+            .filter((b) => b.status !== "SAVED")
+            .map((b) => b.binId);
+          if (unsavedBinIds.length > 0) {
+            await tx.stockCountMisplacedItem.deleteMany({
+              where: {
+                stockCountId: id,
+                foundInBinId: { in: unsavedBinIds },
+                status: { not: "MOVED" },
+              },
+            });
+            await tx.stockCountItem.deleteMany({
+              where: {
+                stockCountId: id,
+                binId: { in: unsavedBinIds },
+              },
+            });
+            await tx.stockCountBin.deleteMany({
+              where: {
+                stockCountId: id,
+                binId: { in: unsavedBinIds },
+              },
+            });
           }
         }
 
-        // Every line must carry a number before the count can be signed off.
+        // Every line in the submitted scope must carry a number before sign-off.
         const uncountedItems = await tx.stockCountItem.count({
           where: { stockCountId: id, countedQty: null },
         });
@@ -526,6 +594,8 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
           units: {
             created: 0,
             createdUnitIds: [],
+            reactivated: 0,
+            reactivatedUnitIds: [],
             markedAssembled: 0,
             markedUnassembled: 0,
             retiredCodes: [],
@@ -579,10 +649,13 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
               live,
               assembledQty: item.assembledQty,
               unassembledQty: item.unassembledQty,
+              scannedUnitIds: item.scannedUnitIds,
             });
             const { synced, warehouseBefore, warehouseAfter } = lineResult;
             summary.units.created += synced.createdAssembled + synced.createdUnassembled;
             summary.units.createdUnitIds.push(...synced.createdUnitIds);
+            summary.units.reactivated += synced.reactivated;
+            summary.units.reactivatedUnitIds.push(...synced.reactivatedUnitIds);
             summary.units.markedAssembled += synced.markedAssembled;
             summary.units.markedUnassembled += synced.markedUnassembled;
             summary.units.retiredCodes.push(...synced.retired.map((r) => r.unitCode));
@@ -705,7 +778,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         where: { id },
         data: updateData,
         include: {
-          assignedTo: { select: { name: true } },
+          assignedTo: { select: { name: true, role: { select: { hierarchyLevel: true } } } },
           store: { select: { id: true, name: true } },
           warehouse: { select: { id: true, name: true } },
           _count: { select: { items: true } },
@@ -776,7 +849,10 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     if (!stockCount) return errorResponse("Stock count not found", 404);
 
     if (stockCount.status === "APPROVED") {
-      return errorResponse("Cannot delete an approved stock count", 403);
+      return errorResponse(
+        "Approved stock counts are locked as audit history. To wipe test audit history and reset warehouse stock to 0, use Reset Warehouse Stock on the Stock Audit dashboard.",
+        403
+      );
     }
 
     // Only ADMIN can delete completed stock counts

@@ -185,6 +185,19 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     inheritGrantsFrom: { fetch: ["zoho.fetch"] }, // R3: copied once, on creation
   },
   {
+    key: "sku_management",
+    label: "SKU Lock & Editing",
+    description: "Create new SKUs and change existing product SKU codes (Admin only)",
+    icon: "Lock",
+    route: null,
+    parentKey: "stock_management",
+    group: "Operations",
+    sortOrder: 102,
+    // Intentionally NO inheritGrantsFrom — only ADMIN gets create/edit on SKUs by default;
+    // all other roles are locked out from changing or minting SKU codes.
+    actions: ["create", "edit"],
+  },
+  {
     // The four controlled activities, numbered in flow order (R28). Each has a doer
     // (`create`/`edit`) and an approver (`approve`) by role permission only (R22).
     key: "inbound",
@@ -1108,6 +1121,7 @@ export interface RoleSeed {
   key: string;
   name: string;
   description: string;
+  hierarchyLevel?: number;
   /** module key -> actions granted on that module */
   grants: Record<string, ActionKey[]>;
 }
