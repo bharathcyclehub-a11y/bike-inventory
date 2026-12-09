@@ -7,12 +7,10 @@ import { requireFeature, AuthError } from "@/lib/auth-helpers";
 const DEFAULT_TEMPLATES = {
   scheduled: `Hello {{customerName}},
 
-Your order from Bharath Cycle Hub has been scheduled for delivery.
+Your order from Bharath Cycle Hub has been confirmed and scheduled for delivery.
 
 Product: {{productName}}
 Delivery Date: {{deliveryDate}}
-
-Please share your delivery location on WhatsApp so our rider can reach you.
 
 Thank you!
 - Bharath Cycle Hub`,

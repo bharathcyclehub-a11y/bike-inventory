@@ -118,7 +118,7 @@ export function ScheduleForm({ data, deliveryId, templates, onScheduled, onCance
         const productName = getProductName();
         const msg = templates.scheduled
           ? renderTemplate(templates.scheduled, { customerName: data.customerName, productName, deliveryDate: date })
-          : `Hello ${data.customerName},\n\nYour order from Bharath Cycle Hub has been scheduled for delivery.\n\nProduct: ${productName}\nDelivery Date: ${date}\n\nPlease share your delivery location on WhatsApp so our rider can reach you.\n\nThank you!\n- Bharath Cycle Hub`;
+          : `Hello ${data.customerName}, your order ${data.invoiceNo} (${productName}) is confirmed & scheduled for delivery on ${date}. Thank you! - Bharath Cycle Hub`;
         if (openWhatsApp(data.customerPhone, msg)) {
           // Mark WhatsApp as sent
           const sent = await apiTry(`/api/deliveries/${deliveryId}`, {

@@ -74,6 +74,8 @@ interface StockCountData {
   misplacedItems?: MisplacedReviewItem[];
   /** True for both single-bin and whole-warehouse multi-bin audits. */
   canCorrectStock: boolean;
+  /** Server-resolved RBAC + hierarchy check (Tier 1 Admin may approve own count; Managers cannot). */
+  canReviewThisAudit?: boolean;
   bin: { id: string; code: string; name: string; location: string | null; directions: string | null; floor: string | null; zone: string | null; nonAssemblable?: boolean } | null;
   totalItems: number;
   countedItems: number;
@@ -96,6 +98,8 @@ interface AppliedSummary {
     created: number;
     /** Exactly the units this approval coded — what "Print labels" prints (R31). */
     createdUnitIds: string[];
+    reactivated?: number;
+    reactivatedUnitIds?: string[];
     markedAssembled: number;
     markedUnassembled: number;
     retiredCodes: string[];
@@ -216,8 +220,10 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
       ? `bin ${data.bin.code} at ${data.scopeLabel}`
       : data.scopeLabel;
   const queuedMisplaced = data.queuedMisplacedCount ?? 0;
-  // Self-approval is strictly blocked (Q3): an assignee cannot sign off their own audit.
-  const mayApproveHere = data.status === "COMPLETED" && canApprove && !isAssignee;
+  // Tier 1 Admin may approve their own count; Managers & Staff remain blocked from self-approval.
+  const mayApproveHere =
+    data.status === "COMPLETED" &&
+    (data.canReviewThisAudit !== undefined ? data.canReviewThisAudit : canApprove && !isAssignee);
 
   // What stock in the scope is NOW, per line. The items route sends `liveQty`; a response
   // without it (an older server) falls back to the snapshot so nothing renders undefined.
@@ -498,9 +504,11 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
       </div>
 
       {/* The approver's choice, then Approve / Reject */}
-      {data.status === "COMPLETED" && canApprove && isAssignee && (
+      {data.status === "COMPLETED" && canApprove && !mayApproveHere && (
         <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
-          You counted this audit, so self-approval is blocked. Another manager or administrator must review and approve it.
+          {isAssignee
+            ? "You counted this audit, so self-approval is blocked for your role. An administrator must review and approve it."
+            : "This audit was counted by a manager or administrator, so it requires administrator sign-off."}
         </p>
       )}
       {mayApproveHere && (
@@ -770,6 +778,14 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
                         ? `${approved.applied.units.created} across ${approved.applied.bin}`
                         : `${approved.applied.units.created} in bin ${approved.applied.bin}`,
                   },
+                  ...((approved.applied.units.reactivated ?? 0) > 0
+                    ? [
+                        {
+                          label: "Existing stickers reactivated",
+                          value: `${approved.applied.units.reactivated} sticker${approved.applied.units.reactivated === 1 ? "" : "s"} turned back ON`,
+                        },
+                      ]
+                    : []),
                   ...(approved.applied.units.retiredCodes.length > 0
                     ? [{ label: "Codes written off (LOST)", value: approved.applied.units.retiredCodes.join(", ") }]
                     : []),
@@ -790,7 +806,7 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
                 href={`/units/labels?unitIds=${approved.applied.units.createdUnitIds.join(",")}`}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] py-2.5 text-sm font-medium text-white transition-colors"
               >
-                <Printer className="h-4 w-4" /> Print {approved.applied.units.createdUnitIds.length} label{approved.applied.units.createdUnitIds.length === 1 ? "" : "s"}
+                <Printer className="h-4 w-4" /> Print {approved.applied.units.createdUnitIds.length} new label{approved.applied.units.createdUnitIds.length === 1 ? "" : "s"}
               </Link>
             ) : (
               <Link
@@ -801,6 +817,18 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
               </Link>
             )
           )}
+          {approved.applied &&
+            (approved.applied.units.reactivatedUnitIds?.length ?? 0) > 0 &&
+            (approved.applied.units.reactivatedUnitIds?.length ?? 0) <= MAX_LABELS_PER_SHEET && (
+              <Link
+                href={`/units/labels?unitIds=${approved.applied.units.reactivatedUnitIds!.join(",")}`}
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 py-2 text-xs font-semibold text-slate-700 transition-colors"
+              >
+                <Printer className="h-3.5 w-3.5" /> Reprint{" "}
+                {approved.applied.units.reactivatedUnitIds!.length} reactivated sticker
+                {approved.applied.units.reactivatedUnitIds!.length === 1 ? "" : "s"} (if needed)
+              </Link>
+            )}
         </ActionConfirmation>
       )}
 

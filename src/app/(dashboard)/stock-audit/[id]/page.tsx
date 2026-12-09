@@ -32,7 +32,9 @@ export default function StockAuditDetailPage({
   const [loadError, setLoadError] = useState("");
 
   const loadSummary = useCallback(async () => {
-    const { data, error } = await apiTry<AuditDetailSummary>(`/api/stock-counts/${id}`);
+    const { data, error } = await apiTry<AuditDetailSummary>(`/api/stock-counts/${id}`, {
+      cacheTtlMs: 0,
+    });
     if (error || !data) {
       log.error("audit detail load failed", { countId: id, message: error ?? "empty" });
       setLoadError(error ?? "Could not load stock audit");

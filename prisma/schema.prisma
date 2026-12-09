@@ -434,6 +434,7 @@ model User {
   // Transfer orders
   createdTransfers  TransferOrder[] @relation("TransferCreatedBy")
   reviewedTransfers TransferOrder[] @relation("TransferReviewedBy")
+  assignedTransfers TransferOrder[] @relation("TransferAssignedTo")
 
   // Second-hand cycles
   createdSecondHand  SecondHandCycle[] @relation("SecondHandCreatedBy")
@@ -879,6 +880,8 @@ model InventoryUnit {
   // unscoped list on a sequential scan, and [warehouseId, status] above already covers the
   // warehouse-scoped reads. The boolean is never indexed on its own.
   @@index([nonAssemblable, status, warehouseId])
+  @@index([frameNumber])
+  @@index([binId, status])
   @@map("inventory_units")
 }
 
@@ -1098,6 +1101,9 @@ model StockCount {
   // one read that runs on every page load. A lone index on a five-value `status` across a
   // few hundred rows would not earn its keep; the pair does.
   @@index([assignedToId, status])
+  @@index([status, completedAt])
+  @@index([createdAt])
+  @@index([binId])
   @@index([storeId])
   @@index([warehouseId])
 }
@@ -1164,6 +1170,8 @@ model StockCountBin {
 
   @@unique([stockCountId, binId])
   @@index([binId])
+  @@index([savedById, status, savedAt])
+  @@index([binId, status, savedAt])
   @@map("stock_count_bins")
 }
 
@@ -1432,7 +1440,9 @@ model VendorBill {
   @@unique([zohoOrganizationId, zohoBillId])
   @@index([vendorId])
   @@index([status])
+  @@index([status, dueDate])
   @@index([dueDate])
+  @@index([billDate])
 }
 
 model VendorPayment {
@@ -1997,6 +2007,7 @@ model CustomerInvoice {
   payments CustomerPayment[]
 
   @@index([customerId])
+  @@index([customerId, status])
   @@index([status])
   @@index([dueDate])
 }
@@ -2254,6 +2265,11 @@ model Delivery {
   // range scan, and the column also orders the starred group.
   @@index([priorityAt])
   @@index([hasBoxPiece])
+  @@index([invoiceType])
+  @@index([createdAt])
+  @@index([deliveryZone])
+  @@index([status, deliveredAt])
+  @@index([status, warehouseId, stockReservedAt])
 }
 
 model DeliveryUnitScan {
@@ -2444,6 +2460,8 @@ model TransferOrder {
 
   createdById   String
   createdBy     User      @relation("TransferCreatedBy", fields: [createdById], references: [id])
+  assignedToId  String?   @map("assigned_to_id")
+  assignedTo    User?     @relation("TransferAssignedTo", fields: [assignedToId], references: [id], onDelete: SetNull)
   reviewedById  String?
   reviewedBy    User?     @relation("TransferReviewedBy", fields: [reviewedById], references: [id])
   reviewedAt    DateTime?
@@ -2522,6 +2540,7 @@ model TransferOrder {
 
   @@index([status])
   @@index([createdById])
+  @@index([assignedToId])
   @@index([createdAt])
   // Both FK columns are indexed: Restrict makes every warehouse delete check this table, and
   // P14 adds a `?toWarehouseId=` filter to the list route for the receiving clerk. No
@@ -2653,6 +2672,8 @@ model InboundShipment {
   // shipment, so an index on `rejectedAt` by itself would never be chosen. The only other
   // `rejectedAt` read (the resubmit route) is already by primary key.
   @@index([approvedAt, rejectedAt])
+  @@index([status, deliveredAt])
+  @@index([zohoPushStatus])
 }
 
 model InboundLineItem {

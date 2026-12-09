@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Menu, X, LayoutDashboard, MoreHorizontal, ChevronRight, ChevronDown } from "lucide-react";
+import { Menu, X, LayoutDashboard, ChevronRight, ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { usePermissions } from "@/lib/use-permissions";
 import { moduleIcon } from "@/lib/module-icons";
@@ -147,14 +147,16 @@ export function HeaderMenu({ className }: { className?: string }) {
             </div>
 
             <nav className="flex-1 overflow-y-auto scrollbar-navy px-2.5 py-3 pb-safe">
-              <Link
-                href="/"
-                onClick={() => setOpen(false)}
-                className={rowClass(isActive("/"))}
-              >
-                <LayoutDashboard className="h-4 w-4 shrink-0" />
-                <span className="flex-1 text-sm">Home</span>
-              </Link>
+              {!loading && !modules.some((m) => m.route === "/") && (
+                <Link
+                  href="/"
+                  onClick={() => setOpen(false)}
+                  className={rowClass(isActive("/"))}
+                >
+                  <LayoutDashboard className="h-4 w-4 shrink-0" />
+                  <span className="flex-1 text-sm">Dashboard</span>
+                </Link>
+              )}
 
               {loading && groups.length === 0 && (
                 <p className="px-3 py-3 text-sm text-[#92a5bf]">Loading menu...</p>
@@ -167,7 +169,7 @@ export function HeaderMenu({ className }: { className?: string }) {
               )}
 
               {groups.map((group) => (
-                <div key={group.title} className="mt-4">
+                <div key={group.title} className="mt-4 first:mt-0">
                   <div className="flex items-center justify-between px-3 mb-1">
                     <span className="text-[11px] font-bold uppercase tracking-wide text-[#92a5bf]">
                       {group.title}
@@ -178,11 +180,17 @@ export function HeaderMenu({ className }: { className?: string }) {
                   </div>
                   {group.items.map((item) => {
                     const Icon = moduleIcon(item.icon);
+                    const alwaysOpen = item.key === "stock_management";
                     const expander = !item.route;
-                    const showChildren = !expander || isExpanded(item.key, item.children);
+                    const showChildren = alwaysOpen || !expander || isExpanded(item.key, item.children);
                     return (
                       <div key={item.key}>
-                        {expander ? (
+                        {alwaysOpen ? (
+                          <div className="flex items-center gap-3 px-3 py-2 min-h-[40px] text-[#d5dfed] font-semibold">
+                            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span className="flex-1 text-sm truncate">{item.label}</span>
+                          </div>
+                        ) : expander ? (
                           <button
                             type="button"
                             onClick={() =>
@@ -240,18 +248,6 @@ export function HeaderMenu({ className }: { className?: string }) {
                   })}
                 </div>
               ))}
-
-              <div className="mt-4 pt-3 border-t border-[#2d4668]">
-                <Link
-                  href="/more"
-                  onClick={() => setOpen(false)}
-                  className={rowClass(isActive("/more"))}
-                >
-                  <MoreHorizontal className="h-4 w-4 shrink-0" />
-                  <span className="flex-1 text-sm">More, settings and sign out</span>
-                  <ChevronRight className="h-4 w-4 opacity-50 shrink-0" />
-                </Link>
-              </div>
             </nav>
           </div>
         </div>

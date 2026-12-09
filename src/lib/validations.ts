@@ -187,9 +187,9 @@ export const binSchema = z.object({
  * scope is the bug being fixed, so the API refuses to create another one.
  */
 export const stockCountSchema = z.object({
-  title: z.string().min(1, "Title is required"),
+  title: z.string().trim().optional(),
   assignedToId: z.string().optional(),
-  dueDate: z.string().min(1, "Due date is required"),
+  dueDate: z.string().optional(),
   notes: z.string().optional(),
   productIds: z.array(z.string()).optional(),
   // `error` on the base type as well as on `.min`: `.min`'s message only covers an EMPTY
@@ -217,6 +217,7 @@ export const stockCountScanItemSchema = z.object({
   binId: z.string({ error: "Lock an active bin first" }).min(1, "Lock an active bin first"),
   barcode: z.string({ error: "Scan or enter a product barcode" }).trim().min(1, "Scan or enter a product barcode"),
   quantity: z.number().int().min(1).max(5000).optional(),
+  setQuantity: z.number().int().min(0).max(5000).optional(),
 });
 
 export const stockCountUndoMisplacedSchema = z.object({

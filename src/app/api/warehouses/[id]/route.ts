@@ -151,6 +151,9 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
         _count: {
           select: {
             stockLevels: true,
+            deliveries: true,
+            inventoryUnits: true,
+            assemblyTasks: true,
             users: true,
             transfersFrom: true,
             transfersTo: true,
@@ -172,16 +175,26 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       warehouse._count.orderTransfersFrom + warehouse._count.orderTransfersTo;
     const blockers: string[] = [];
 
-    if (warehouse._count.stockLevels) {
-      // Products, not rows, is the number a person can act on — they have to move that many
-      // lines somewhere before this warehouse can go.
-      const products = await prisma.stockLevel.count({
-        where: { warehouseId: id, quantity: { gt: 0 } },
-      });
-      blockers.push(
-        `${warehouse._count.stockLevels} stock row(s)` +
-          (products ? `, ${products} of them still holding stock` : ", all at zero quantity")
-      );
+    const nonZeroProducts = warehouse._count.stockLevels
+      ? await prisma.stockLevel.count({
+          where: {
+            warehouseId: id,
+            OR: [{ quantity: { not: 0 } }, { reservedQuantity: { not: 0 } }],
+          },
+        })
+      : 0;
+
+    if (nonZeroProducts > 0) {
+      blockers.push(`${nonZeroProducts} product(s) still holding stock or holds`);
+    }
+    if (warehouse._count.inventoryUnits) {
+      blockers.push(`${warehouse._count.inventoryUnits} unit sticker record(s)`);
+    }
+    if (warehouse._count.deliveries) {
+      blockers.push(`${warehouse._count.deliveries} outward delivery record(s)`);
+    }
+    if (warehouse._count.assemblyTasks) {
+      blockers.push(`${warehouse._count.assemblyTasks} build-line assembly task(s)`);
     }
     if (transfers) blockers.push(`${transfers} transfer line(s)`);
     if (transferOrders) blockers.push(`${transferOrders} transfer order(s)`);
@@ -193,12 +206,19 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
         deleted: false,
         name: warehouse.name,
         message:
-          `${warehouse.name} still has ${blockers.join(" and ")}. ` +
-          `Move the stock to another warehouse first, or deactivate this one to hide it from pickers while keeping its history.`,
+          `${warehouse.name} cannot be deleted because it has history (${blockers.join(", ")}). ` +
+          `To clear its stock to 0, use "Reset Warehouse Stock" on /stock-audit. To hide this warehouse from pickers while keeping history, deactivate it instead.`,
       });
     }
 
-    await prisma.warehouse.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+      // Remove any 0-qty / 0-hold StockLevel rows before deleting the warehouse so an unused
+      // warehouse with empty zeroed rows does not trip `StockLevel_warehouseId_fkey`.
+      await tx.stockLevel.deleteMany({
+        where: { warehouseId: id, quantity: 0, reservedQuantity: 0 },
+      });
+      await tx.warehouse.delete({ where: { id } });
+    });
     log.info("warehouse deleted", { warehouseId: id, unassignedUsers: warehouse._count.users });
     // The deleted warehouse is still in the cached set.
     // The cached array would otherwise outlive the change for the life of the process —

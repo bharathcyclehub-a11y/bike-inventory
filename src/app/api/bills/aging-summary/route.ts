@@ -10,11 +10,17 @@ export async function GET() {
 
     const now = new Date();
 
-    // Aging buckets for unpaid bills
-    const unpaidBills = await prisma.vendorBill.findMany({
-      where: { status: { in: ["PENDING", "PARTIALLY_PAID"] } },
-      select: { id: true, amount: true, paidAmount: true, dueDate: true, billDate: true, vendorId: true },
-    });
+    // Aging buckets for unpaid bills & CD deadline vendors in parallel
+    const [unpaidBills, vendorsWithCD] = await Promise.all([
+      prisma.vendorBill.findMany({
+        where: { status: { in: ["PENDING", "PARTIALLY_PAID"] } },
+        select: { id: true, amount: true, paidAmount: true, dueDate: true, billDate: true, vendorId: true },
+      }),
+      prisma.vendor.findMany({
+        where: { cdTermsDays: { not: null }, cdPercentage: { gt: 0 } },
+        select: { id: true, name: true, cdTermsDays: true, cdPercentage: true },
+      }),
+    ]);
 
     const buckets = { current: { count: 0, amount: 0 }, days30: { count: 0, amount: 0 }, days60: { count: 0, amount: 0 }, days90plus: { count: 0, amount: 0 } };
 
@@ -38,12 +44,6 @@ export async function GET() {
         buckets.days90plus.amount += balance;
       }
     }
-
-    // CD (Cash Discount) deadline warnings — bills where CD is still claimable
-    const vendorsWithCD = await prisma.vendor.findMany({
-      where: { cdTermsDays: { not: null }, cdPercentage: { gt: 0 } },
-      select: { id: true, name: true, cdTermsDays: true, cdPercentage: true },
-    });
 
     const cdVendorMap = new Map(vendorsWithCD.map((v) => [v.id, v]));
     const cdWarnings: Array<{ billId: string; vendorName: string; cdDeadline: string; cdPercentage: number; balance: number; daysLeft: number }> = [];

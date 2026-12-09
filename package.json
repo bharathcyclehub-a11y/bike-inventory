@@ -40,6 +40,7 @@
     "@supabase/supabase-js": "^2.104.0",
     "@types/nodemailer": "^8.0.1",
     "aws4fetch": "^1.0.20",
+    "barcode-detector": "^3.2.5",
     "bcryptjs": "^3.0.3",
     "bwip-js": "^4.9.0",
     "class-variance-authority": "^0.7.1",

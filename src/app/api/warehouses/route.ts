@@ -6,6 +6,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { clearWarehouseCache } from "@/lib/warehouses";
 import { getUserSiteScope } from "@/lib/site-scope";
+import { serverCache } from "@/lib/server-cache";
 import { warehouseSchema } from "@/lib/validations";
 import {
   FLOOR_NEEDS_PREFIX, WarehouseRuleError, assertPrefixFree, assertStoreHasPrimary,
@@ -34,28 +35,30 @@ export async function GET(req: NextRequest) {
     const requestedStoreId = new URL(req.url).searchParams.get("storeId") || undefined;
     const effectiveStoreId = scope.storeId ?? requestedStoreId;
 
-    const warehouses = await prisma.warehouse.findMany({
-      where: {
-        isActive: true,
-        ...(effectiveStoreId ? { storeId: effectiveStoreId } : {}),
-        ...(scope.warehouseId ? { id: scope.warehouseId } : {}),
-      },
-      select: {
-        id: true,
-        code: true,
-        name: true,
-        kind: true,
-        sortOrder: true,
-        storeId: true,
-        // FLOOR-only (plan 1609, R30/R33). Printed on the invoice itself; not sensitive.
-        invoicePrefix: true,
-        isPrimary: true,
-        // gstin/stateCode ride along for P14's transfer-document derivation. Printed on the
-        // document itself, so not sensitive — which is why this route stays requireAuth.
-        store: { select: { id: true, code: true, name: true, gstin: true, stateCode: true } },
-      },
-      orderBy: [{ store: { sortOrder: "asc" } }, { sortOrder: "asc" }, { name: "asc" }],
-    });
+    const warehouses = await serverCache.getOrSet(
+      `warehouses:${effectiveStoreId ?? "all"}:${scope.warehouseId ?? "all"}`,
+      30_000,
+      () =>
+        prisma.warehouse.findMany({
+          where: {
+            isActive: true,
+            ...(effectiveStoreId ? { storeId: effectiveStoreId } : {}),
+            ...(scope.warehouseId ? { id: scope.warehouseId } : {}),
+          },
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            kind: true,
+            sortOrder: true,
+            storeId: true,
+            invoicePrefix: true,
+            isPrimary: true,
+            store: { select: { id: true, code: true, name: true, gstin: true, stateCode: true } },
+          },
+          orderBy: [{ store: { sortOrder: "asc" } }, { sortOrder: "asc" }, { name: "asc" }],
+        })
+    );
 
     log.debug("warehouses listed", { count: warehouses.length, filtered: Boolean(effectiveStoreId) });
     return successResponse(warehouses);

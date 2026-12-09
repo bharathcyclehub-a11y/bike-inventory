@@ -1,10 +1,14 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, useId } from "react";
+import { useState, useRef, useCallback } from "react";
+import dynamic from "next/dynamic";
 import { ScanBarcode, Camera, X, Loader2 } from "lucide-react";
-import { createLogger } from "@/lib/logger";
+import { playScanSound, unlockScanAudio } from "@/lib/scan-sound";
 
-const log = createLogger("scanner:inline-input");
+const FastVideoScanner = dynamic(
+  () => import("@/components/scanner/fast-video-scanner").then((m) => m.FastVideoScanner),
+  { ssr: false }
+);
 
 interface InlineBarcodeInputProps {
   placeholder?: string;
@@ -17,20 +21,10 @@ interface InlineBarcodeInputProps {
   onScan: (barcode: string) => boolean | void | Promise<boolean | void>;
 }
 
-function triggerHaptic(pattern: number | number[]) {
-  if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-    try {
-      navigator.vibrate(pattern);
-    } catch {
-      // Ignore on unsupported devices
-    }
-  }
-}
-
 /**
  * Mobile-first PWA Camera + Handheld Gun Barcode Scanner Bar.
  * Supports USB/Bluetooth keyboard-wedge guns (Enter submits & refocuses), mobile rear camera,
- * 48px-52px thumb targets, and instant colour + haptic scan feedback.
+ * 48px-52px thumb targets, and instant colour + audio + haptic scan feedback.
  */
 export function InlineBarcodeInput({
   placeholder = "Scan cycle barcode",
@@ -47,32 +41,6 @@ export function InlineBarcodeInput({
   const [cameraError, setCameraError] = useState("");
   const [flash, setFlash] = useState<"success" | "error" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const scannerInstanceRef = useRef<any>(null);
-  const rawId = useId();
-  const regionId = `inline-scanner-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
-
-  const stopCamera = useCallback(async () => {
-    if (scannerInstanceRef.current) {
-      try {
-        await scannerInstanceRef.current.stop();
-      } catch (err) {
-        log.debug("camera stop ignored", { message: err instanceof Error ? err.message : String(err) });
-      }
-      scannerInstanceRef.current = null;
-    }
-    setCameraActive(false);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (scannerInstanceRef.current) {
-        scannerInstanceRef.current.stop().catch((err: unknown) => {
-          log.debug("camera unmount stop ignored", { message: err instanceof Error ? err.message : String(err) });
-        });
-      }
-    };
-  }, []);
 
   const submitCode = useCallback(
     async (raw: string) => {
@@ -82,10 +50,10 @@ export function InlineBarcodeInput({
       const outcome = await onScan(cleaned);
       if (outcome === false) {
         setFlash("error");
-        triggerHaptic([50, 40, 50]);
+        playScanSound("error");
       } else {
         setFlash("success");
-        triggerHaptic(25);
+        playScanSound("success");
       }
       setTimeout(() => setFlash(null), 650);
       requestAnimationFrame(() => {
@@ -94,30 +62,6 @@ export function InlineBarcodeInput({
     },
     [disabled, loading, onScan]
   );
-
-  const startCamera = async () => {
-    try {
-      setCameraError("");
-      setCameraActive(true);
-      const { Html5Qrcode } = await import("html5-qrcode");
-      await new Promise((r) => setTimeout(r, 100));
-      const scanner = new Html5Qrcode(regionId);
-      scannerInstanceRef.current = scanner;
-      await scanner.start(
-        { facingMode: "environment" },
-        { fps: 10, qrbox: { width: 250, height: 110 } },
-        (decodedText: string) => {
-          void stopCamera();
-          void submitCode(decodedText);
-        },
-        () => {}
-      );
-    } catch (err) {
-      log.warn("camera scanner start failed", { message: err instanceof Error ? err.message : String(err) });
-      setCameraError("Camera unavailable — type or use handheld barcode scanner.");
-      setCameraActive(false);
-    }
-  };
 
   const activeTone = feedback ?? flash;
   const ringClass =
@@ -132,6 +76,7 @@ export function InlineBarcodeInput({
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          unlockScanAudio();
           void submitCode(value);
         }}
         className="flex items-center gap-2"
@@ -172,8 +117,13 @@ export function InlineBarcodeInput({
           disabled={disabled || loading}
           aria-label={cameraActive ? "Stop camera scanner" : "Open camera barcode scanner"}
           onClick={() => {
-            if (cameraActive) void stopCamera();
-            else void startCamera();
+            unlockScanAudio();
+            if (cameraActive) {
+              setCameraActive(false);
+            } else {
+              setCameraError("");
+              setCameraActive(true);
+            }
           }}
           className="h-12 w-12 sm:h-11 sm:w-11 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 cursor-pointer"
         >
@@ -188,8 +138,20 @@ export function InlineBarcodeInput({
       {cameraError && <p className="text-xs text-amber-700">{cameraError}</p>}
 
       {cameraActive && (
-        <div className="rounded-lg border border-slate-300 bg-slate-950 p-2.5 overflow-hidden">
-          <div id={regionId} className="w-full max-w-sm mx-auto rounded overflow-hidden" />
+        <div className="rounded-lg border border-slate-300 bg-slate-950 p-2 overflow-hidden">
+          <FastVideoScanner
+            minHeight={180}
+            onDetected={(decodedText) => {
+              setCameraActive(false);
+              void submitCode(decodedText);
+            }}
+            onClose={() => setCameraActive(false)}
+            onError={(msg) => {
+              setCameraActive(false);
+              setCameraError(msg);
+            }}
+            className="w-full max-w-sm mx-auto rounded"
+          />
           <p className="text-[11px] text-slate-300 text-center mt-1.5">
             Align camera with cycle barcode
           </p>

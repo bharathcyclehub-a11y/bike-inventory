@@ -61,11 +61,8 @@ export function StockHoldCard({ data, deliveryId, knownShort, onReserved }: Stoc
         <div className="flex items-start gap-2">
           <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-semibold text-red-900">
-              Stock not reserved — {floorName} is short
-            </p>
-            <p className="text-xs text-red-700">
-              Nothing is held for this delivery. Transfer from the godown if needed, then reserve.
+            <p className="text-xs font-semibold text-red-900">
+              Stock short on {floorName}
             </p>
           </div>
         </div>
@@ -101,18 +98,20 @@ export function StockHoldCard({ data, deliveryId, knownShort, onReserved }: Stoc
 
         {error && <p className="text-xs text-red-700 font-medium">{error}</p>}
 
-        <button
-          onClick={reserve}
-          disabled={loading}
-          className="w-full flex items-center justify-center gap-2 bg-[#185ad8] hover:bg-[#1047b3] text-white py-2.5 min-h-[48px] rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
-        >
-          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <PackageCheck className="h-4 w-4" />}
-          {loading ? "Reserving..." : "Reserve stock now"}
-        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            onClick={reserve}
+            disabled={loading}
+            className="w-full flex items-center justify-center gap-1.5 bg-[#185ad8] hover:bg-[#1047b3] text-white py-2 min-h-[40px] rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PackageCheck className="h-3.5 w-3.5" />}
+            {loading ? "Reserving..." : "Reserve"}
+          </button>
 
-        {/* R45: when the floor and its godown cannot cover it, look further — every store's
-            floors and godowns — and raise the transfer from what is found. */}
-        <FindStockPanel deliveryId={deliveryId} onRaised={onReserved} />
+          {/* R45: when the floor and its godown cannot cover it, look further — every store's
+              floors and godowns — and raise the transfer from what is found. */}
+          <FindStockPanel deliveryId={deliveryId} onRaised={onReserved} />
+        </div>
       </CardContent>
     </Card>
   );

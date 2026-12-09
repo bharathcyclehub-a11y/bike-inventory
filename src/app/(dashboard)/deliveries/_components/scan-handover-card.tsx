@@ -264,17 +264,12 @@ export function ScanHandoverCard({
 
       {/* 2. Sealed Box-Piece Switch Card (Screen 2) */}
       {!effectiveReadOnly && (
-        <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <Box className="h-4 w-4 text-slate-600 mt-0.5 shrink-0" aria-hidden="true" />
-            <div className="min-w-0">
-              <p className="text-[13px] font-semibold text-slate-900">
-                Deliver as Sealed Box-Piece
-              </p>
-              <p className="text-[11px] text-slate-500">
-                Unassembled Carton · recorded permanently on unit
-              </p>
-            </div>
+        <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <Box className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />
+            <p className="text-[13px] font-semibold text-slate-900 truncate">
+              Box-Piece (Unassembled)
+            </p>
           </div>
           <button
             type="button"
@@ -439,44 +434,62 @@ export function ScanHandoverCard({
         </div>
       )}
 
-      {/* 5. Mobile Line Item Cards */}
-      <div className="space-y-2.5">
-        {manifest.lines.map((line) => (
+      {/* 5. Mobile Line Item Cards (only items needing scan, stock action, or already scanned) */}
+      <div className="space-y-2">
+        {manifest.lines
+          .filter(
+            (line) =>
+              line.requiresBarcodeScan ||
+              !line.isComplete ||
+              line.scans.length > 0 ||
+              line.floorUnits.length > 0 ||
+              line.godowns.length > 0
+          )
+          .map((line) => {
+          const leftBorder = line.isComplete
+            ? "border-l-emerald-600"
+            : !line.isComplete && line.floorUnits.length === 0 && line.godowns.length > 0
+              ? "border-l-rose-600"
+              : "border-l-amber-500";
+          return (
           <div
             key={`${line.sku}-${line.index}`}
-            className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5"
+            className={`rounded-xl border border-slate-300 border-l-4 ${leftBorder} bg-white p-2.5 space-y-2 shadow-xs`}
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <p className="text-[14px] font-semibold text-slate-900">{line.name}</p>
-                {line.sku && (
-                  <p className="font-mono text-xs text-slate-500 mt-0.5">{line.sku}</p>
+                <p className="text-[13px] font-semibold text-slate-900 leading-snug">{line.name}</p>
+                {(line.sku || line.defaultBinCode) && (
+                  <p className="font-mono text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                    {line.defaultBinCode && (
+                      <span className="rounded bg-slate-900 text-white px-1.5 py-0.5 text-[10px] font-semibold tabular-nums">
+                        {line.defaultBinCode}
+                      </span>
+                    )}
+                    {line.sku && <span className="truncate">{line.sku}</span>}
+                  </p>
                 )}
               </div>
               {line.isComplete ? (
-                <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#047857] shrink-0 tabular-nums">
-                  {line.verifiedQty}/{line.quantity} Verified
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#047857] shrink-0 tabular-nums">
+                  <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>{line.verifiedQty}/{line.quantity}</span>
                 </span>
               ) : (
-                <span className="rounded border border-slate-300 bg-[#F1F5F9] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 shrink-0 tabular-nums">
-                  {line.verifiedQty}/{line.quantity} Pending
+                <span className="rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 shrink-0 tabular-nums">
+                  {line.verifiedQty}/{line.quantity}
                 </span>
               )}
             </div>
 
-            {(line.defaultBinCode || line.billedSerials.length > 0) && (
+            {line.billedSerials.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
-                {line.defaultBinCode && (
-                  <span className="rounded bg-slate-900 text-white font-mono text-[11px] font-medium px-2 py-0.5 tabular-nums">
-                    BIN {line.defaultBinCode}
-                  </span>
-                )}
                 {line.billedSerials.map((sn) => (
                   <span
                     key={sn}
                     className="rounded border border-[#BFDBFE] bg-[#EFF6FF] font-mono text-[11px] font-semibold text-[#1D4ED8] px-2 py-0.5 tabular-nums"
                   >
-                    BILLED: {sn}
+                    {sn}
                   </span>
                 ))}
               </div>
@@ -491,14 +504,14 @@ export function ScanHandoverCard({
                     type="button"
                     disabled={busy}
                     onClick={() => void submitScan(u.unitCode)}
-                    className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-[#F8FAFC] hover:border-slate-900 px-2.5 py-1 text-xs font-mono font-medium text-slate-900 cursor-pointer"
+                    className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-[#F8FAFC] hover:border-slate-900 px-2 py-1 text-[11px] font-mono font-medium text-slate-900 cursor-pointer"
                   >
                     <span>+ {u.unitCode}</span>
-                    {u.binCode && (
-                      <span className="text-[10px] font-semibold text-slate-500">BIN {u.binCode}</span>
+                    {u.binCode && u.binCode !== line.defaultBinCode && (
+                      <span className="text-[10px] font-semibold text-slate-500">{u.binCode}</span>
                     )}
                     <span className="font-sans text-[10px] uppercase text-slate-500">
-                      {u.assembled ? "Built" : "Carton"}
+                      {u.assembled ? "Built" : "Box"}
                     </span>
                   </button>
                 ))}
@@ -612,7 +625,8 @@ export function ScanHandoverCard({
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

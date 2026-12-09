@@ -7,7 +7,6 @@ import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { createInwardShipmentWithSerials } from "@/lib/inward/create-inward-shipment";
 import { inboundShipmentSchema } from "@/lib/validations";
 import {
-  INBOUND_QUICK_FILTERS,
   inboundQuickFilterWhere,
   inboundWeekEnd,
   isInboundQuickFilter,
@@ -136,8 +135,7 @@ export async function GET(req: NextRequest) {
     // range: a chip reading "Not approved · 4" is the approver's to-do number, and it must not
     // drop to 0 because someone typed a bill number. Seven `count`s in the same Promise.all as
     // the list — never one request per chip.
-    const countFilters = INBOUND_QUICK_FILTERS;
-    const [shipments, total, allCount, ...chipCounts] = await Promise.all([
+    const [shipments, total, [chipRow], labelsReadyCount] = await Promise.all([
       prisma.inboundShipment.findMany({
         where,
         include: {
@@ -168,14 +166,40 @@ export async function GET(req: NextRequest) {
         take: limit,
       }),
       prisma.inboundShipment.count({ where }),
-      prisma.inboundShipment.count(),
-      ...countFilters.map((f) => prisma.inboundShipment.count({ where: inboundQuickFilterWhere(f, now) })),
+      prisma.$queryRaw<
+        Array<{
+          all: number;
+          not_approved: number;
+          returned: number;
+          approved_not_received: number;
+          partial: number;
+          completed: number;
+          this_week: number;
+        }>
+      >`
+        SELECT
+          COUNT(*)::int AS "all",
+          COUNT(*) FILTER (WHERE "approvedAt" IS NULL AND "rejectedAt" IS NULL AND "status" <> 'DELIVERED')::int AS "not_approved",
+          COUNT(*) FILTER (WHERE "rejectedAt" IS NOT NULL AND "approvedAt" IS NULL)::int AS "returned",
+          COUNT(*) FILTER (WHERE "approvedAt" IS NOT NULL AND "status" = 'IN_TRANSIT')::int AS "approved_not_received",
+          COUNT(*) FILTER (WHERE "status" = 'PARTIALLY_DELIVERED')::int AS "partial",
+          COUNT(*) FILTER (WHERE "status" = 'DELIVERED')::int AS "completed",
+          COUNT(*) FILTER (WHERE "status" = 'IN_TRANSIT' AND "expectedDeliveryDate" <= ${weekEnd})::int AS "this_week"
+        FROM "InboundShipment"
+      `,
+      prisma.inboundShipment.count({ where: inboundQuickFilterWhere("labels_ready", now) }),
     ]);
 
-    const counts = Object.fromEntries([
-      ["all", allCount],
-      ...countFilters.map((f, i) => [f, chipCounts[i]] as const),
-    ]) as Record<InboundQuickFilter | "all", number>;
+    const counts: Record<InboundQuickFilter | "all", number> = {
+      all: chipRow?.all ?? 0,
+      not_approved: chipRow?.not_approved ?? 0,
+      labels_ready: labelsReadyCount,
+      returned: chipRow?.returned ?? 0,
+      approved_not_received: chipRow?.approved_not_received ?? 0,
+      partial: chipRow?.partial ?? 0,
+      completed: chipRow?.completed ?? 0,
+      this_week: chipRow?.this_week ?? 0,
+    };
 
     log.debug("inbound list", { filter, status: status ?? null, total, returned: shipments.length });
     return successResponse({ shipments, total, counts });

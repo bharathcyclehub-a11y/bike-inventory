@@ -9,7 +9,7 @@ function Badge({ className, variant = "default", ...props }: BadgeProps) {
   return (
     <span
       className={cn(
-        "inline-flex min-h-[22px] items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tracking-wide",
+        "inline-flex min-h-[22px] shrink-0 items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide",
         {
           "border-[#dce3ed] bg-[#f0f3f7] text-[#526178]": variant === "default",
           "border-[#bedfcd] bg-[#e9f6ef] text-[#11633e]": variant === "success",

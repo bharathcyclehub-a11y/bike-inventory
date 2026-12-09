@@ -14,8 +14,8 @@ export default function ScannerPage() {
         eyebrow="Warehouse Operations · Barcode & QR"
         title="Search & Scanner"
         subtitle="Scan unit serials, frame labels, or search inventory by SKU and bin"
-        backHref="/more"
-        backLabel="More"
+        backHref="/stock"
+        backLabel="Stock"
       />
       <ScannerPanel />
     </div>

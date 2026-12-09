@@ -3,8 +3,7 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
-import { Loader2, Lock, QrCode, UserCheck } from "lucide-react";
-import { Input } from "@/components/ui/input";
+import { Loader2, QrCode, UserCheck } from "lucide-react";
 import { ActionConfirmation } from "@/components/ui/action-confirmation";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 import { LocationIconBox } from "@/components/ui/location-badge";
@@ -32,14 +31,6 @@ interface User {
   role: { id: string; key: string; name: string } | null;
 }
 
-function todayISO(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
 export default function NewStockAuditPage() {
   const { stores, loading: storesLoading } = useStores();
   const router = useRouter();
@@ -48,13 +39,12 @@ export default function NewStockAuditPage() {
 
   const [storeId, setStoreId] = useState("");
   const [warehouseId, setWarehouseId] = useState("");
-  const [title, setTitle] = useState("");
-  const [dueDate, setDueDate] = useState(todayISO);
   const [notes, setNotes] = useState("");
   const [assignMode, setAssignMode] = useState<"self" | "team">("self");
   const [assignedTo, setAssignedTo] = useState("");
 
   const [bins, setBins] = useState<Bin[]>([]);
+  const [binsLoading, setBinsLoading] = useState(true);
   const [users, setUsers] = useState<User[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -69,18 +59,28 @@ export default function NewStockAuditPage() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [binsRes, usersRes] = await Promise.all([
-        apiTry<Bin[]>("/api/bins"),
-        apiTry<User[]>("/api/users"),
-      ]);
+      const binsRes = await apiTry<Bin[]>("/api/bins");
       if (cancelled) return;
       if (binsRes.error) {
         log.warn("bins load failed", { message: binsRes.error });
       } else {
         setBins(binsRes.data ?? []);
       }
+      setBinsLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (assignMode !== "team" || users.length > 0) return;
+    let cancelled = false;
+    (async () => {
+      const usersRes = await apiTry<User[]>("/api/users");
+      if (cancelled) return;
       if (usersRes.error) {
-        log.warn("users load failed", { message: usersRes.error });
+        log.warn("users load skipped", { message: usersRes.error });
       } else {
         setUsers(usersRes.data ?? []);
       }
@@ -88,14 +88,13 @@ export default function NewStockAuditPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [assignMode, users.length]);
 
   const effectiveStoreId = storeId || (stores.length === 1 ? stores[0].id : "");
   const selectedStore = stores.find((s) => s.id === effectiveStoreId) ?? null;
   const effectiveWarehouseId =
     warehouseId || (selectedStore?.warehouses.length === 1 ? selectedStore.warehouses[0].id : "");
   const selectedWarehouse = selectedStore?.warehouses.find((w) => w.id === effectiveWarehouseId) ?? null;
-  const effectiveTitle = title || (selectedWarehouse ? `Warehouse Audit - ${selectedWarehouse.name}` : "");
 
   const warehouseBins = bins
     .filter((b) => b.warehouse?.id === effectiveWarehouseId)
@@ -110,10 +109,6 @@ export default function NewStockAuditPage() {
   const selectWarehouse = (id: string) => {
     setWarehouseId(id);
     setError("");
-    const w = selectedStore?.warehouses.find((x) => x.id === id);
-    if (w) {
-      setTitle(`Warehouse Audit - ${w.name}`);
-    }
   };
 
   const handleSubmit = async () => {
@@ -134,10 +129,6 @@ export default function NewStockAuditPage() {
       setError("Select who will scan this audit");
       return;
     }
-    if (!effectiveTitle.trim() || !dueDate) {
-      setError("Title and due date are required");
-      return;
-    }
 
     setSubmitting(true);
     setError("");
@@ -149,8 +140,6 @@ export default function NewStockAuditPage() {
     }>("/api/stock-counts", {
       method: "POST",
       json: {
-        title: effectiveTitle.trim(),
-        dueDate,
         notes: notes.trim() || undefined,
         storeId: effectiveStoreId,
         warehouseId: effectiveWarehouseId,
@@ -178,10 +167,8 @@ export default function NewStockAuditPage() {
       title: "Whole-Warehouse Audit Created",
       referenceId: data.countNo || data.id,
       items: [
-        { label: "Title", value: effectiveTitle.trim() },
         { label: "Warehouse", value: `${selectedWarehouse?.name ?? "—"} (${warehouseBins.length} Bins)` },
         { label: "Assigned To", value: assignedUser?.name || "—" },
-        { label: "Due Date", value: new Date(dueDate).toLocaleDateString("en-IN") },
       ],
       redirectTo: `/stock-audit/${data.id}`,
     });
@@ -190,33 +177,29 @@ export default function NewStockAuditPage() {
   const missing: string[] = [];
   if (!effectiveStoreId) missing.push("store");
   if (!effectiveWarehouseId) missing.push("warehouse");
-  else if (warehouseBins.length === 0) missing.push("active bins in warehouse");
-  if (!effectiveTitle.trim()) missing.push("title");
-  if (!dueDate) missing.push("due date");
+  else if (!binsLoading && warehouseBins.length === 0) missing.push("active bins in warehouse");
   if (assignMode === "team" && !assignedTo) missing.push("team member");
 
   return (
     <div className="space-y-4 pb-12">
       <WorkbenchHeader
-        eyebrow="Stock Audit · Scan-First Setup"
         title="Start Whole-Warehouse Audit"
-        subtitle="Includes every active bin in the chosen warehouse — scan each bin rack, verify items against bin rules, then submit the whole audit"
         backHref="/stock-audit"
         backLabel="Back to audits"
       />
 
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
-        {/* 1. Store */}
-        <div>
-          <label className="block text-xs font-bold uppercase tracking-[0.04em] text-slate-600 mb-2">
-            1 · Store *
-          </label>
-          {storesLoading && stores.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-4 text-xs text-slate-400">
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Loading stores…
-            </div>
-          ) : (
-            <div className={stores.length === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
+        {/* 1. Store (only shown when user has access to multiple stores) */}
+        {storesLoading && stores.length === 0 ? (
+          <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-400">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Loading site…
+          </div>
+        ) : stores.length > 1 ? (
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-[0.04em] text-slate-600 mb-2">
+              1 · Store *
+            </label>
+            <div className="grid grid-cols-2 gap-2">
               {stores.map((s) => (
                 <button
                   key={s.id}
@@ -232,16 +215,16 @@ export default function NewStockAuditPage() {
                 </button>
               ))}
             </div>
-          )}
-        </div>
+          </div>
+        ) : null}
 
-        {/* 2. Warehouse */}
-        {selectedStore && (
+        {/* 2. Warehouse (only shown when store has multiple warehouses) */}
+        {selectedStore && selectedStore.warehouses.length > 1 && (
           <div>
             <label className="block text-xs font-bold uppercase tracking-[0.04em] text-slate-600 mb-2">
-              2 · Warehouse (All Active Bins Included) *
+              Warehouse *
             </label>
-            <div className={selectedStore.warehouses.length === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
+            <div className="grid grid-cols-2 gap-2">
               {selectedStore.warehouses.map((w) => {
                 const isSelected = effectiveWarehouseId === w.id;
                 return (
@@ -277,51 +260,17 @@ export default function NewStockAuditPage() {
           </div>
         )}
 
-        {/* Included Bins Banner */}
-        {selectedWarehouse && (
-          <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 space-y-2.5">
-            <div className="flex items-start gap-2">
-              <Lock className="h-4 w-4 text-[#185ad8] shrink-0 mt-0.5" aria-hidden="true" />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-bold text-slate-900">
-                  Strictly all {warehouseBins.length} active bin{warehouseBins.length === 1 ? "" : "s"} in{" "}
-                  {selectedWarehouse.name}
-                </p>
-                <p className="text-[11px] text-slate-600 mt-0.5 text-pretty">
-                  Every bin below must be scanned &amp; saved before the Whole Audit can be submitted.
-                  Scanning any box validates its configured Bin Rule automatically.
-                </p>
-              </div>
-            </div>
-
-            {warehouseBins.length === 0 ? (
-              <p className="text-xs font-semibold text-red-700">
-                No active bins exist in {selectedWarehouse.name}. Create bins on /bins first.
-              </p>
-            ) : (
-              <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pt-1">
-                {warehouseBins.map((b) => (
-                  <span
-                    key={b.id}
-                    className="inline-flex items-center gap-1 rounded-md bg-white border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700"
-                  >
-                    <span className="font-mono font-bold text-slate-900">{b.code}</span>
-                    <span className="text-slate-400">·</span>
-                    <span className="tabular-nums text-slate-500">
-                      {b.unitCounts?.total ?? b._count?.units ?? 0}
-                    </span>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
+        {!binsLoading && selectedWarehouse && warehouseBins.length === 0 && (
+          <p className="text-xs font-semibold text-red-700">
+            No active bins exist in {selectedWarehouse.name}. Create bins on /bins first.
+          </p>
         )}
 
-        {/* 3. Who is scanning */}
-        <div className="pt-2 border-t border-slate-100 space-y-3">
+        {/* Lead & Parallel Scanning */}
+        <div className="space-y-3">
           <div>
             <label className="block text-xs font-bold uppercase tracking-[0.04em] text-slate-600 mb-2">
-              3 · Who Will Scan? *
+              Audit Lead *
             </label>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -346,9 +295,12 @@ export default function NewStockAuditPage() {
                 }`}
               >
                 <UserCheck className="h-4 w-4" aria-hidden="true" />
-                <span>Assign Team Member</span>
+                <span>Assign Team Lead</span>
               </button>
             </div>
+            <p className="text-[11px] text-slate-500 mt-1.5">
+              2 or more warehouse staff can scan different bins at the same time in parallel.
+            </p>
           </div>
 
           {assignMode === "team" && (
@@ -374,34 +326,6 @@ export default function NewStockAuditPage() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="audit-title" className="block text-xs font-semibold text-slate-700 mb-1">
-                Audit Title *
-              </label>
-              <Input
-                id="audit-title"
-                placeholder="e.g. Warehouse Audit - BCH Warehouse"
-                value={effectiveTitle}
-                onChange={(e) => setTitle(e.target.value)}
-                className="min-h-[44px]"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="audit-due" className="block text-xs font-semibold text-slate-700 mb-1">
-                Due Date *
-              </label>
-              <Input
-                id="audit-due"
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="min-h-[44px]"
-              />
-            </div>
-          </div>
-
           <div>
             <label htmlFor="audit-notes" className="block text-xs font-semibold text-slate-700 mb-1">
               Notes (Optional)
@@ -409,7 +333,7 @@ export default function NewStockAuditPage() {
             <textarea
               id="audit-notes"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900 min-h-[68px]"
-              placeholder="Any instructions for the auditor…"
+              placeholder="Any instructions for the team…"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />

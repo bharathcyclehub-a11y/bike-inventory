@@ -1,28 +1,32 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
-  ArrowRight,
   Box,
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   Loader2,
   Lock,
+  Minus,
   Plus,
   Printer,
   QrCode,
   RotateCcw,
+  Search,
   ShieldCheck,
   Trash2,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 import { SupervisorHelpButton } from "@/components/ui/supervisor-help-button";
 import { BinLabelSheet } from "@/components/bins/bin-label-sheet";
 import { apiTry } from "@/lib/api-client";
+import { playScanSound, unlockScanAudio } from "@/lib/scan-sound";
 import { createLogger } from "@/lib/logger";
 import { LiveBarcodeCamera } from "./live-barcode-camera";
 import { PostAuditMoves } from "./post-audit-moves";
@@ -31,6 +35,7 @@ import type {
   ActiveScannedBin,
   AuditDetailSummary,
   AuditLineItem,
+  AuditSkuSearchResult,
   MisplacedItemRow,
   ScanBinApiResponse,
   ScanItemApiResponse,
@@ -57,8 +62,9 @@ export function ScanFirstAuditFlow({
 }: ScanFirstAuditFlowProps) {
   const router = useRouter();
   const isAssignee = Boolean(currentUserId && summary.assignedToId === currentUserId);
+  const canCount = Boolean(summary.canParticipate) || isAssignee;
   const isEditable =
-    isAssignee &&
+    canCount &&
     (summary.status === "PENDING" ||
       summary.status === "IN_PROGRESS" ||
       summary.status === "REJECTED");
@@ -74,8 +80,6 @@ export function ScanFirstAuditFlow({
     isEditable && savedBins === 0 ? "scan_bin" : "hub"
   );
 
-  // Step 1 — Scanned Bin preview before locking into Step 2
-  const [previewBinData, setPreviewBinData] = useState<ScanBinApiResponse | null>(null);
   const [scanBinBusy, setScanBinBusy] = useState(false);
   const [scanBinError, setScanBinError] = useState("");
 
@@ -93,6 +97,37 @@ export function ScanFirstAuditFlow({
   const [bulkMultiplier, setBulkMultiplier] = useState<number>(1);
   const [confirmZeroToggle, setConfirmZeroToggle] = useState(false);
   const [savingBin, setSavingBin] = useState(false);
+  const [showItemCamera, setShowItemCamera] = useState(false);
+
+  // Typing-first SKU / Name search + quantity state
+  const [skuQuery, setSkuQuery] = useState("");
+  const [typedQty, setTypedQty] = useState("1");
+  const [skuResults, setSkuResults] = useState<AuditSkuSearchResult[]>([]);
+  const [skuSearching, setSkuSearching] = useState(false);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const skuInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const q = skuQuery.trim();
+    if (step !== "scan_boxes" || q.length < 2) {
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const { data } = await apiTry<AuditSkuSearchResult[]>(
+        `/api/stock-counts/${summary.id}/scan-item?q=${encodeURIComponent(q)}`
+      );
+      if (!cancelled) {
+        setSkuResults(data ?? []);
+        setHighlightIdx(0);
+        setSkuSearching(false);
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [skuQuery, step, summary.id]);
 
   // Step 3 — Wrong-Bin Dialog state
   const [wrongBinAlert, setWrongBinAlert] = useState<
@@ -100,8 +135,9 @@ export function ScanFirstAuditFlow({
   >(null);
   const [undoing, setUndoing] = useState(false);
 
-  // Step 4 — Whole-Audit Submit & Delete
+  // Step 4 — Whole-Audit Submit, Clear Bin & Delete
   const [submittingWhole, setSubmittingWhole] = useState(false);
+  const [clearingBin, setClearingBin] = useState(false);
   const [wholeError, setWholeError] = useState("");
   const [showBinStickerSheet, setShowBinStickerSheet] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -121,32 +157,48 @@ export function ScanFirstAuditFlow({
 
     if (error || !data) {
       log.warn("scan-bin rejected", { barcode: rawBarcode, message: error });
+      playScanSound("error");
       setScanBinError(error || "Could not scan bin");
       return;
     }
 
-    setPreviewBinData(data);
+    playScanSound("success");
+    // Auto-select scanned bin directly into box/cycle scanning
+    enterBinBoxScanning(data);
   }
 
   function enterBinBoxScanning(data: ScanBinApiResponse) {
+    const hasExpected = data.items.some(
+      (i) => i.countedQty === null || (i.countedQty ?? 0) < i.systemQty
+    );
     setActiveBin(data.bin);
     setBinItems(data.items);
     setBinMisplaced(data.misplacedItems);
     setBinProgress(data.binProgress);
-    setItemTab("remaining");
+    setItemTab(hasExpected ? "remaining" : "found");
     setScanBanner(null);
     setConfirmZeroToggle(false);
     setBulkMultiplier(1);
-    setPreviewBinData(null);
+    setSkuQuery("");
+    setTypedQty("1");
+    setSkuResults([]);
+    setShowItemCamera(false);
     setStep("scan_boxes");
   }
 
-  async function handleScanProductBarcode(rawBarcode: string, overrideQty?: number) {
+  async function handleScanProductBarcode(
+    rawBarcode: string,
+    overrideQty?: number,
+    exactSetQty?: number
+  ) {
     if (!activeBin || scanItemBusy) return;
     setScanItemBusy(true);
     setScanBanner(null);
 
-    const qtyToSend = overrideQty ?? (bulkMultiplier > 1 ? bulkMultiplier : undefined);
+    const isExact = typeof exactSetQty === "number";
+    const qtyToSend = isExact
+      ? undefined
+      : overrideQty ?? (bulkMultiplier > 1 ? bulkMultiplier : undefined);
     const { data, error } = await apiTry<ScanItemApiResponse>(
       `/api/stock-counts/${summary.id}/scan-item`,
       {
@@ -154,23 +206,26 @@ export function ScanFirstAuditFlow({
         json: {
           binId: activeBin.id,
           barcode: rawBarcode,
-          ...(qtyToSend ? { quantity: qtyToSend } : {}),
+          ...(isExact ? { setQuantity: exactSetQty } : qtyToSend ? { quantity: qtyToSend } : {}),
         },
       }
     );
     setScanItemBusy(false);
 
     if (error || !data) {
+      playScanSound("error");
       setScanBanner({ tone: "red", text: error || "Scan failed" });
       return;
     }
 
     if (data.outcome === "ALREADY_SCANNED") {
+      playScanSound("warning");
       setScanBanner({ tone: "amber", text: data.message });
       return;
     }
 
     if (data.outcome === "WRONG_BIN") {
+      playScanSound("error");
       setBinMisplaced((prev) => {
         const exists = prev.some((m) => m.id === data.misplacedItem.id);
         return exists ? prev : [data.misplacedItem, ...prev];
@@ -180,18 +235,36 @@ export function ScanFirstAuditFlow({
     }
 
     // MATCHED
+    playScanSound("success");
     setBinItems((prev) => {
       const idx = prev.findIndex((i) => i.id === data.item.id);
-      if (idx === -1) return [data.item, ...prev];
-      const copy = [...prev];
-      copy[idx] = data.item;
-      return copy;
+      const next = idx === -1 ? [data.item, ...prev] : prev.map((it, k) => (k === idx ? data.item : it));
+      const stillRemaining = next.some(
+        (i) => i.countedQty === null || (i.countedQty ?? 0) < i.systemQty
+      );
+      if (!stillRemaining) {
+        setItemTab("found");
+      }
+      return next;
     });
     setBulkMultiplier(1);
+    setSkuQuery("");
+    setTypedQty("1");
+    setSkuResults([]);
     setScanBanner({
       tone: "green",
-      text: `✓ Matched: ${data.item.product.name} · ${data.scannedCode}${data.addedQty > 1 ? ` (+${data.addedQty})` : ""}`,
+      text: isExact
+        ? `✓ Set ${data.item.product.sku} (${data.item.product.name}) → Qty ${data.item.countedQty ?? 0}`
+        : `✓ Counted: ${data.item.product.sku} · ${data.item.product.name}${data.addedQty > 1 ? ` (+${data.addedQty})` : ""} (Total: ${data.item.countedQty ?? 0})`,
     });
+  }
+
+  function submitTypedSku(skuOrCode: string) {
+    unlockScanAudio();
+    const parsedQty = parseInt(typedQty, 10);
+    const qty = !isNaN(parsedQty) && parsedQty > 0 ? parsedQty : 1;
+    void handleScanProductBarcode(skuOrCode, qty);
+    skuInputRef.current?.focus();
   }
 
   async function handleUndoWrongBin(misplacedItemId: string) {
@@ -226,7 +299,7 @@ export function ScanFirstAuditFlow({
     }
   }
 
-  async function handleSaveBinAndNext() {
+  async function handleSaveBinAndNext(goToHubAfterSave = false) {
     if (!activeBin || savingBin) return;
     const uncountedLines = binItems.filter((i) => i.countedQty === null).length;
     if (uncountedLines > 0 && !confirmZeroToggle) {
@@ -258,14 +331,56 @@ export function ScanFirstAuditFlow({
 
     await onReload();
     setActiveBin(null);
-    setPreviewBinData(null);
-    // If all bins in the warehouse are now saved, land on Step 4 Whole-Audit Submit!
-    // Otherwise open Step 1 to scan the next bin immediately!
-    setStep(data.allBinsSaved ? "hub" : "scan_bin");
+    setStep(goToHubAfterSave || data.allBinsSaved ? "hub" : "scan_bin");
+  }
+
+  async function handleClearBin(binIdToClear?: string, binCodeLabel?: string, clearAll = false) {
+    if (clearingBin) return;
+    const msg = clearAll
+      ? "Clear all scanned/saved bin counts in this audit and reset every bin back to Pending?"
+      : `Clear all scanned counts in Bin ${binCodeLabel ?? ""} and reset it to Pending?`;
+    if (!confirm(msg)) return;
+
+    setClearingBin(true);
+    setWholeError("");
+    const { error } = await apiTry(`/api/stock-counts/${summary.id}/clear-bin`, {
+      method: "POST",
+      json: clearAll ? { clearAll: true } : { binId: binIdToClear },
+    });
+    setClearingBin(false);
+
+    if (error) {
+      if (step === "scan_boxes") {
+        setScanBanner({ tone: "red", text: error });
+      } else {
+        setWholeError(error);
+      }
+      return;
+    }
+
+    await onReload();
+    if (step === "scan_boxes" && (clearAll || activeBin?.id === binIdToClear)) {
+      if (!clearAll && binCodeLabel) {
+        await handleScanBinBarcode(binCodeLabel);
+        setScanBanner({ tone: "green", text: `Cleared Bin ${binCodeLabel} back to 0.` });
+      } else {
+        setActiveBin(null);
+        setStep("hub");
+      }
+    }
   }
 
   async function handleSubmitWholeAudit() {
     if (submittingWhole) return;
+    if (
+      savedBins > 0 &&
+      savedBins < totalBins &&
+      !confirm(
+        `Submit the ${savedBins} saved bin(s) for supervisor approval? The remaining ${totalBins - savedBins} unsaved bin(s) will not be modified.`
+      )
+    ) {
+      return;
+    }
     setSubmittingWhole(true);
     setWholeError("");
     const { error } = await apiTry(`/api/stock-counts/${summary.id}`, {
@@ -306,7 +421,7 @@ export function ScanFirstAuditFlow({
     return (
       <PostAuditMoves
         auditId={summary.id}
-        canAct={isAssignee || canApprove}
+        canAct={canCount || canApprove}
         misplacedItems={summary.misplacedItems ?? []}
         onBack={() => setStep("hub")}
         onMoved={() => {
@@ -335,7 +450,6 @@ export function ScanFirstAuditFlow({
           <button
             type="button"
             onClick={() => {
-              setPreviewBinData(null);
               setScanBinError("");
               setStep("hub");
             }}
@@ -346,10 +460,9 @@ export function ScanFirstAuditFlow({
         </div>
 
         <LiveBarcodeCamera
-          placeholder="Scan rack barcode (e.g. BIN:A-01-L01)…"
+          placeholder="Type or scan rack code (e.g. A_BIN)…"
           busy={scanBinBusy}
-          paused={Boolean(previewBinData)}
-          autoStartCamera
+          autoStartCamera={false}
           onScan={(code) => void handleScanBinBarcode(code)}
         />
 
@@ -359,69 +472,40 @@ export function ScanFirstAuditFlow({
           </div>
         )}
 
-        {/* Rule-Locked Scanned Bin Card matching V3 Screen 1 */}
-        {previewBinData ? (
-          <div className="rounded-2xl border-2 border-[#185ad8] bg-white p-4 shadow-md space-y-3">
-            <div>
-              <h2 className="text-base font-extrabold text-slate-900">
-                Bin {previewBinData.bin.code} · {previewBinData.bin.warehouseName}
-                {previewBinData.bin.floor ? ` (${previewBinData.bin.floor})` : ""}
-              </h2>
-              {previewBinData.bin.name && previewBinData.bin.name !== previewBinData.bin.code && (
-                <p className="text-xs text-slate-500 mt-0.5">{previewBinData.bin.name}</p>
-              )}
-            </div>
+        {savedBins > 0 && (
+          <button
+            type="button"
+            disabled={submittingWhole}
+            onClick={() => void handleSubmitWholeAudit()}
+            className="w-full min-h-[46px] rounded-xl bg-[#11633e] hover:bg-[#0d4f31] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+          >
+            <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {submittingWhole
+                ? "Submitting…"
+                : `Done Counting? Submit Audit (${savedBins} Saved Bin${savedBins === 1 ? "" : "s"}) →`}
+            </span>
+          </button>
+        )}
 
-            <div className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-800">
-              <Lock className="h-3.5 w-3.5 text-[#185ad8] shrink-0" aria-hidden="true" />
-              <span>Bin Rule: {previewBinData.bin.ruleSummary}</span>
-            </div>
-
-            <p className="text-xs font-medium text-slate-600 tabular-nums">
-              {previewBinData.items.reduce((s, i) => s + i.systemQty, 0)} Expected Units across{" "}
-              {previewBinData.items.length} SKU{previewBinData.items.length === 1 ? "" : "s"} · Whole
-              Audit Progress: Bin {previewBinData.binProgress.binIndex} of{" "}
-              {previewBinData.binProgress.totalBins}
+        {pendingBins.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Bins Remaining to Scan ({pendingBins.length})
             </p>
-
-            <div className="flex flex-col gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => enterBinBoxScanning(previewBinData)}
-                className="w-full min-h-[48px] rounded-xl bg-[#185ad8] hover:bg-[#1047b3] text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <span>Start Scanning Bin {previewBinData.bin.code}</span>
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreviewBinData(null)}
-                className="w-full min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-              >
-                Scan a Different Bin
-              </button>
+            <div className="flex flex-wrap gap-1.5">
+              {pendingBins.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => void handleScanBinBarcode(b.bin.code)}
+                  className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-xs font-mono font-bold text-slate-800 cursor-pointer"
+                >
+                  {b.bin.code}
+                </button>
+              ))}
             </div>
           </div>
-        ) : (
-          pendingBins.length > 0 && (
-            <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Bins Remaining to Scan ({pendingBins.length})
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {pendingBins.map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => void handleScanBinBarcode(b.bin.code)}
-                    className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-xs font-mono font-bold text-slate-800 cursor-pointer"
-                  >
-                    {b.bin.code}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )
         )}
       </div>
     );
@@ -455,34 +539,201 @@ export function ScanFirstAuditFlow({
             }}
             className="min-h-[40px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 cursor-pointer"
           >
-            ← Overview
+            ← All Bins
           </button>
           <div className="flex items-center gap-1.5">
-            <span className="text-[11px] font-semibold text-slate-500">SKU Qty:</span>
-            {[1, 5, 10].map((mult) => (
-              <button
-                key={mult}
-                type="button"
-                onClick={() => setBulkMultiplier(mult)}
-                className={`min-h-[36px] min-w-[38px] px-2 rounded-lg text-xs font-bold tabular-nums cursor-pointer ${
-                  bulkMultiplier === mult
-                    ? "bg-[#185ad8] text-white"
-                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                }`}
-              >
-                +{mult}
-              </button>
-            ))}
+            <button
+              type="button"
+              disabled={clearingBin || scanItemBusy}
+              onClick={() => void handleClearBin(activeBin.id, activeBin.code, false)}
+              className="min-h-[40px] px-2.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-xs font-bold text-red-600 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Clear Bin</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                unlockScanAudio();
+                setShowItemCamera((v) => !v);
+              }}
+              className={`min-h-[40px] px-3 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
+                showItemCamera
+                  ? "border-[#185ad8] bg-[#185ad8] text-white"
+                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{showItemCamera ? "Hide Camera" : "Camera"}</span>
+            </button>
           </div>
         </div>
 
-        <LiveBarcodeCamera
-          placeholder={`Scan U-* box or SKU in ${activeBin.code}…`}
-          busy={scanItemBusy}
-          paused={Boolean(wrongBinAlert)}
-          autoStartCamera
-          onScan={(code) => void handleScanProductBarcode(code)}
-        />
+        {/* Typing-First SKU / Number / Name Search + Qty Box */}
+        <div className="rounded-2xl border-2 border-[#185ad8]/30 bg-white p-3 space-y-2 shadow-xs">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const q = skuQuery.trim();
+              if (!q || scanItemBusy) return;
+              if (skuResults.length === 1) {
+                submitTypedSku(skuResults[0].sku);
+                return;
+              }
+              if (skuResults.length > 1 && highlightIdx >= 0 && highlightIdx < skuResults.length) {
+                const picked = skuResults[highlightIdx];
+                if (picked) {
+                  submitTypedSku(picked.sku);
+                  return;
+                }
+              }
+              submitTypedSku(q);
+            }}
+            className="flex items-center gap-2"
+          >
+            <div className="relative flex-1 min-w-0">
+              <Search
+                className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                ref={skuInputRef}
+                type="text"
+                value={skuQuery}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSkuQuery(val);
+                  if (val.trim().length < 2) {
+                    setSkuResults([]);
+                    setSkuSearching(false);
+                  } else {
+                    setSkuSearching(true);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (skuResults.length === 0) return;
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setHighlightIdx((i) => (i + 1) % skuResults.length);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setHighlightIdx((i) => (i - 1 + skuResults.length) % skuResults.length);
+                  }
+                }}
+                placeholder={`Type SKU / number (e.g. 4005) or name in ${activeBin.code}…`}
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                autoFocus
+                disabled={scanItemBusy}
+                className="w-full min-h-[46px] pl-9 pr-8 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white focus:border-[#185ad8] focus:outline-none text-sm font-medium text-slate-900 placeholder:text-slate-400"
+              />
+              {skuQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSkuQuery("");
+                    setSkuResults([]);
+                    skuInputRef.current?.focus();
+                  }}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-500 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="shrink-0 flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={5000}
+                inputMode="numeric"
+                aria-label="Quantity to add"
+                value={typedQty}
+                onChange={(e) => setTypedQty(e.target.value)}
+                disabled={scanItemBusy}
+                className="w-16 min-h-[46px] px-2 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white focus:border-[#185ad8] focus:outline-none text-center font-mono text-sm font-extrabold text-slate-900 tabular-nums"
+              />
+              <button
+                type="submit"
+                disabled={scanItemBusy || !skuQuery.trim()}
+                className="min-h-[46px] px-4 rounded-xl bg-[#185ad8] hover:bg-[#1047b3] disabled:opacity-50 text-xs font-extrabold text-white cursor-pointer"
+              >
+                {scanItemBusy ? "…" : "Add"}
+              </button>
+            </div>
+          </form>
+
+          {/* Live SKU Autocomplete Dropdown */}
+          {skuQuery.trim().length >= 2 && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80 max-h-72 overflow-y-auto">
+              {skuSearching && skuResults.length === 0 ? (
+                <div className="px-3 py-2.5 text-xs text-slate-500 flex items-center gap-2">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#185ad8]" />
+                  <span>Searching SKUs…</span>
+                </div>
+              ) : skuResults.length === 0 ? (
+                <div className="px-3 py-2.5 text-xs text-slate-500">
+                  No active SKU or product matched &ldquo;{skuQuery.trim()}&rdquo;
+                </div>
+              ) : (
+                skuResults.map((p, idx) => {
+                  const existingInBin = binItems.find(
+                    (b) => b.product.sku.toUpperCase() === p.sku.toUpperCase()
+                  );
+                  const addN = Math.max(1, parseInt(typedQty, 10) || 1);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={scanItemBusy}
+                      onClick={() => submitTypedSku(p.sku)}
+                      className={`w-full px-3 py-2.5 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        idx === highlightIdx ? "bg-blue-50/90" : "bg-white hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-[#185ad8]/10 border border-[#185ad8]/25 px-1.5 py-0.5 font-mono text-xs font-extrabold text-[#185ad8]">
+                            {p.sku}
+                          </span>
+                          {p.brandName && (
+                            <span className="text-[10px] font-semibold text-slate-500">
+                              {p.brandName}
+                            </span>
+                          )}
+                          {existingInBin && (existingInBin.countedQty ?? 0) > 0 && (
+                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 tabular-nums">
+                              Counted: {existingInBin.countedQty}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs font-semibold text-slate-900 truncate mt-0.5">
+                          {p.name}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-lg bg-[#185ad8] px-2.5 py-1.5 text-xs font-extrabold text-white tabular-nums">
+                        +{addN}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+
+        {showItemCamera && (
+          <LiveBarcodeCamera
+            placeholder={`Scan U-* box or SKU in ${activeBin.code}…`}
+            busy={scanItemBusy}
+            paused={Boolean(wrongBinAlert)}
+            autoStartCamera
+            onScan={(code) => void handleScanProductBarcode(code)}
+          />
+        )}
 
         {scanBanner && (
           <div
@@ -613,8 +864,8 @@ export function ScanFirstAuditFlow({
             {(itemTab === "remaining" ? remainingLines : foundLines).length === 0 ? (
               <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-500">
                 {itemTab === "remaining"
-                  ? "All expected items in this bin have been scanned!"
-                  : "Scan a box or product barcode above to begin."}
+                  ? "No remaining expected items — type a SKU above or check Found."
+                  : "Type a SKU or product name above to add items to this bin."}
               </div>
             ) : (
               (itemTab === "remaining" ? remainingLines : foundLines).map((line) => {
@@ -646,36 +897,48 @@ export function ScanFirstAuditFlow({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       {counted > 0 && (
                         <button
                           type="button"
+                          disabled={scanItemBusy}
                           onClick={() => void handleUndoMatchedLine(line)}
-                          aria-label={`Undo 1 scan of ${line.product.name}`}
-                          className="min-h-[38px] min-w-[38px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-center justify-center text-slate-600 cursor-pointer"
+                          aria-label={`Subtract 1 from ${line.product.name}`}
+                          className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-center justify-center text-slate-700 cursor-pointer"
                         >
-                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Minus className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       )}
                       <button
                         type="button"
+                        disabled={scanItemBusy}
                         onClick={() => {
                           const typed = prompt(
-                            `Add quantity for ${line.product.name} (${line.product.sku}):`,
-                            "1"
+                            `Set exact total quantity in ${activeBin.code} for ${line.product.sku} (${line.product.name}):`,
+                            String(counted)
                           );
-                          if (!typed) return;
-                          const n = parseInt(typed, 10);
-                          if (!isNaN(n) && n > 0) {
-                            void handleScanProductBarcode(line.product.sku, n);
+                          if (typed === null) return;
+                          const n = parseInt(typed.trim(), 10);
+                          if (!isNaN(n) && n >= 0) {
+                            void handleScanProductBarcode(line.product.sku, undefined, n);
                           }
                         }}
-                        aria-label={`Add quantity for ${line.product.name}`}
-                        className="min-h-[38px] px-2.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-blue-50 text-xs font-extrabold tabular-nums text-slate-900 cursor-pointer"
+                        aria-label={`Edit exact quantity for ${line.product.name}`}
+                        title="Tap to type exact total quantity"
+                        className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-blue-50 text-xs font-extrabold tabular-nums text-slate-900 cursor-pointer"
                       >
                         <span className={matched ? "text-emerald-700" : ""}>
-                          {counted}/{line.systemQty}
+                          {line.systemQty > 0 ? `${counted}/${line.systemQty}` : `Qty ${counted}`}
                         </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanItemBusy}
+                        onClick={() => void handleScanProductBarcode(line.product.sku, 1)}
+                        aria-label={`Add 1 to ${line.product.name}`}
+                        className="min-h-[36px] min-w-[36px] rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 flex items-center justify-center text-[#185ad8] cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   </div>
@@ -706,25 +969,32 @@ export function ScanFirstAuditFlow({
           </label>
         )}
 
-        {/* Sticky Save Bin & Scan Next Bin Bar */}
+        {/* Sticky Save Bin Bar */}
         <div className="fixed inset-x-0 bottom-14 md:bottom-0 md:left-64 z-30 bg-white/95 backdrop-blur border-t border-slate-200 px-4 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom,0px))]">
-          <div className="max-w-2xl mx-auto">
+          <div className="max-w-2xl mx-auto flex items-center gap-2">
             <button
               type="button"
               disabled={savingBin}
-              onClick={() => void handleSaveBinAndNext()}
-              className="w-full min-h-[48px] rounded-xl bg-[#185ad8] hover:bg-[#1047b3] disabled:opacity-50 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+              onClick={() => void handleSaveBinAndNext(false)}
+              className="flex-1 min-h-[48px] rounded-xl bg-[#185ad8] hover:bg-[#1047b3] disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer px-3"
             >
               {savingBin ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Saving Bin {activeBin.code}…</span>
+                  <span>Saving…</span>
                 </>
               ) : (
-                <>
-                  <span>Save Bin &amp; Scan Next Bin →</span>
-                </>
+                <span>Save &amp; Next Bin →</span>
               )}
+            </button>
+            <button
+              type="button"
+              disabled={savingBin}
+              onClick={() => void handleSaveBinAndNext(true)}
+              className="min-h-[48px] rounded-xl bg-[#11633e] hover:bg-[#0d4f31] disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer px-3.5 shrink-0"
+            >
+              <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+              <span>Save &amp; Submit</span>
             </button>
           </div>
         </div>
@@ -832,11 +1102,40 @@ export function ScanFirstAuditFlow({
 
       {/* Primary Action Card */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+        {isEditable && savedBins > 0 && (
+          <button
+            type="button"
+            disabled={submittingWhole}
+            onClick={() => void handleSubmitWholeAudit()}
+            className="w-full min-h-[50px] rounded-xl bg-[#11633e] hover:bg-[#0d4f31] disabled:opacity-50 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+          >
+            {submittingWhole ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <span>Submitting Audit…</span>
+              </>
+            ) : (
+              <>
+                <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+                <span>
+                  {allBinsSaved
+                    ? "Submit Whole Audit for Supervisor Review →"
+                    : `Submit Audit (${savedBins} of ${totalBins} Bins Saved) →`}
+                </span>
+              </>
+            )}
+          </button>
+        )}
+
         {isEditable && !allBinsSaved && (
           <button
             type="button"
             onClick={() => setStep("scan_bin")}
-            className="w-full min-h-[50px] rounded-xl bg-[#185ad8] hover:bg-[#1047b3] text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+            className={`w-full min-h-[48px] rounded-xl text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
+              savedBins > 0
+                ? "border border-[#185ad8] bg-blue-50/70 hover:bg-blue-100/70 text-[#185ad8]"
+                : "bg-[#185ad8] hover:bg-[#1047b3] text-white shadow-sm"
+            }`}
           >
             <QrCode className="h-4 w-4" aria-hidden="true" />
             <span>
@@ -846,34 +1145,26 @@ export function ScanFirstAuditFlow({
         )}
 
         {isEditable && allBinsSaved && (
-          <>
-            <button
-              type="button"
-              disabled={submittingWhole}
-              onClick={() => void handleSubmitWholeAudit()}
-              className="w-full min-h-[50px] rounded-xl bg-[#11633e] hover:bg-[#0d4f31] disabled:opacity-50 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
-            >
-              {submittingWhole ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Submitting Whole Audit…</span>
-                </>
-              ) : (
-                <>
-                  <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
-                  <span>Submit Whole Audit for Supervisor Review →</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setStep("scan_bin")}
-              className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Re-Scan a Bin Before Submitting</span>
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={() => setStep("scan_bin")}
+            className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Re-Scan a Bin Before Submitting</span>
+          </button>
+        )}
+
+        {isEditable && binsList.some((b) => b.status !== "PENDING" || b.foundUnits > 0) && (
+          <button
+            type="button"
+            disabled={clearingBin}
+            onClick={() => void handleClearBin(undefined, undefined, true)}
+            className="w-full min-h-[42px] rounded-xl border border-red-200 bg-white hover:bg-red-50 text-xs font-bold text-red-600 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{clearingBin ? "Clearing…" : "Clear All Bin Data in This Audit"}</span>
+          </button>
         )}
 
         {isSubmittedOrApproved && misplacedAll.length > 0 && (
@@ -952,14 +1243,25 @@ export function ScanFirstAuditFlow({
                   </div>
                 </div>
 
-                <div className="shrink-0 flex items-center gap-2">
+                <div className="shrink-0 flex items-center gap-1.5">
                   <span className="text-xs font-bold text-slate-700 tabular-nums">
                     {row.foundUnits} found · {row.countedLines}/{row.totalLines} SKUs
                   </span>
+                  {isEditable && (row.status !== "PENDING" || row.foundUnits > 0) && (
+                    <button
+                      type="button"
+                      disabled={clearingBin}
+                      onClick={() => void handleClearBin(row.binId, row.bin.code, false)}
+                      title={`Clear Bin ${row.bin.code}`}
+                      className="min-h-[34px] px-2 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-[11px] font-bold text-red-600 cursor-pointer disabled:opacity-50"
+                    >
+                      Clear
+                    </button>
+                  )}
                   {isEditable ? (
                     <button
                       type="button"
-                      onClick={() => void handleScanBinBarcode(row.bin.code).then(() => setStep("scan_bin"))}
+                      onClick={() => void handleScanBinBarcode(row.bin.code)}
                       className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold cursor-pointer ${
                         done
                           ? "bg-emerald-50 text-emerald-800 border border-emerald-200"

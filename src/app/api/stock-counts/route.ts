@@ -38,11 +38,21 @@ export async function GET(req: NextRequest) {
     // Non-admins only see their own assigned stock counts
     const isAdmin = await userCan(user.id, "stock_audit", "approve");
     const scope = getUserSiteScope(user);
+    const scopeFilter = scope.warehouseId
+      ? { warehouseId: scope.warehouseId }
+      : scope.storeId
+        ? { storeId: scope.storeId }
+        : {};
 
     const where = {
       ...(statuses && statuses.length > 0 && { status: { in: statuses } }),
-      ...((mine || !isAdmin) && { assignedToId: user.id }),
-      ...(scope.warehouseId ? { warehouseId: scope.warehouseId } : scope.storeId ? { storeId: scope.storeId } : {}),
+      ...((mine || !isAdmin) && {
+        OR: [
+          { assignedToId: user.id },
+          { stockCountBins: { some: {} }, ...scopeFilter },
+        ],
+      }),
+      ...(isAdmin && !mine && scopeFilter),
     };
 
     const [counts, total] = await Promise.all([
@@ -59,7 +69,6 @@ export async function GET(req: NextRequest) {
             select: { id: true },
           },
           _count: { select: { items: true } },
-          items: { select: { countedQty: true } },
         },
         orderBy: { createdAt: "desc" },
         skip,
@@ -68,8 +77,18 @@ export async function GET(req: NextRequest) {
       prisma.stockCount.count({ where }),
     ]);
 
+    const countedByAudit = new Map<string, number>();
+    if (counts.length > 0) {
+      const countedGroups = await prisma.stockCountItem.groupBy({
+        by: ["stockCountId"],
+        where: { stockCountId: { in: counts.map((c) => c.id) }, countedQty: { not: null } },
+        _count: { _all: true },
+      });
+      for (const g of countedGroups) countedByAudit.set(g.stockCountId, g._count._all);
+    }
+
     const data = counts.map((c) => {
-      const countedItems = c.items.filter((i) => i.countedQty !== null).length;
+      const countedItems = countedByAudit.get(c.id) ?? 0;
       const totalBins = c.stockCountBins.length;
       const savedBins = c.stockCountBins.filter((b) => b.status === "SAVED").length;
       const isMultiBin = totalBins > 0;
@@ -177,12 +196,39 @@ export async function POST(req: NextRequest) {
       return errorResponse("You can only create audits inside your assigned store or warehouse", 403);
     }
 
+    const auditDate = new Date();
+    const formattedDate = auditDate.toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+    const resolvedTitle = data.title?.trim() || `${scopedWarehouse.name} · ${formattedDate}`;
+    const resolvedDueDate = data.dueDate ? new Date(data.dueDate) : auditDate;
+
     // ─── WHOLE-WAREHOUSE MULTI-BIN AUDIT (plan 0212, R1, Q2) ─────────────────────────────
     //
     // When `binId` is omitted (and no custom `productIds` brand list is passed), the audit
     // strictly includes EVERY active bin in `scopedWarehouse`. Submitting the whole audit is
     // blocked until every one of those bins is scanned & saved.
     if (!binId && (!productIds || productIds.length === 0)) {
+      // If a whole-warehouse multi-bin audit is already open in this warehouse, join it so
+      // 2+ staff can audit different bins in parallel instead of creating a duplicate audit.
+      const existingOpen = await prisma.stockCount.findFirst({
+        where: {
+          warehouseId: scopedWarehouse.id,
+          status: { in: ["PENDING", "IN_PROGRESS"] },
+          stockCountBins: { some: {} },
+        },
+        include: {
+          assignedTo: { select: { name: true } },
+          store: { select: { name: true } },
+          warehouse: { select: { name: true } },
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      if (existingOpen) {
+        return successResponse({ ...existingOpen, joinedExisting: true }, 200);
+      }
       const activeBins = await prisma.bin.findMany({
         where: { warehouseId: scopedWarehouse.id, isActive: true },
         select: { id: true, code: true, name: true, nonAssemblable: true },
@@ -255,12 +301,12 @@ export async function POST(req: NextRequest) {
         const created = await tx.stockCount.create({
           data: {
             countNo,
-            title: data.title,
+            title: resolvedTitle,
             assignedToId: data.assignedToId || user.id,
             binId: null,
             storeId: store.id,
             warehouseId: scopedWarehouse.id,
-            dueDate: new Date(data.dueDate),
+            dueDate: resolvedDueDate,
             notes: data.notes,
           },
           include: {
@@ -357,12 +403,12 @@ export async function POST(req: NextRequest) {
         const created = await tx.stockCount.create({
           data: {
             countNo,
-            title: data.title,
+            title: resolvedTitle,
             assignedToId: data.assignedToId || user.id,
             binId: null,
             storeId: store.id,
             warehouseId: scopedWarehouse.id,
-            dueDate: new Date(data.dueDate),
+            dueDate: resolvedDueDate,
             notes: data.notes,
             items: {
               create: products.map((p) => ({
@@ -459,12 +505,12 @@ export async function POST(req: NextRequest) {
       const created = await tx.stockCount.create({
         data: {
           countNo,
-          title: data.title,
+          title: resolvedTitle,
           assignedToId: data.assignedToId || user.id,
           binId: scopedBin.id,
           storeId: store.id,
           warehouseId: scopedWarehouse.id,
-          dueDate: new Date(data.dueDate),
+          dueDate: resolvedDueDate,
           notes: data.notes,
           items: {
             create: itemsToCreate,

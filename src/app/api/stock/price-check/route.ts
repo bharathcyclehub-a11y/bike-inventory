@@ -47,20 +47,21 @@ export async function GET(req: NextRequest) {
     // Then look up VendorBill by billNo to find line-item level pricing via PurchaseOrderItem
     const productIds = products.map((p) => p.id);
 
-    // Get last inward transaction per product (with bill reference)
-    const lastInwards = await prisma.inventoryTransaction.findMany({
-      where: {
-        productId: { in: productIds },
-        type: "INWARD",
-        referenceNo: { not: null },
-      },
-      orderBy: { createdAt: "desc" },
-      select: {
-        productId: true,
-        referenceNo: true,
-        createdAt: true,
-      },
-    });
+    // Get latest inward transaction per product (with bill reference) via DISTINCT ON
+    const lastInwards =
+      productIds.length > 0
+        ? await prisma.$queryRaw<
+            Array<{ productId: string; referenceNo: string; createdAt: Date }>
+          >`
+            SELECT DISTINCT ON ("productId")
+              "productId", "referenceNo", "createdAt"
+            FROM "InventoryTransaction"
+            WHERE "productId" = ANY(${productIds})
+              AND "type" = 'INWARD'::"TransactionType"
+              AND "referenceNo" IS NOT NULL
+            ORDER BY "productId", "createdAt" DESC
+          `
+        : [];
 
     // Build map: productId -> last inward reference
     const lastInwardMap = new Map<
@@ -68,12 +69,10 @@ export async function GET(req: NextRequest) {
       { referenceNo: string; createdAt: Date }
     >();
     for (const txn of lastInwards) {
-      if (!lastInwardMap.has(txn.productId) && txn.referenceNo) {
-        lastInwardMap.set(txn.productId, {
-          referenceNo: txn.referenceNo,
-          createdAt: txn.createdAt,
-        });
-      }
+      lastInwardMap.set(txn.productId, {
+        referenceNo: txn.referenceNo,
+        createdAt: txn.createdAt,
+      });
     }
 
     // Collect unique bill numbers from inward references

@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { createLogger } from "@/lib/logger";
+import { serverCache } from "@/lib/server-cache";
 
 const log = createLogger("stores-lib");
 
@@ -117,4 +118,5 @@ export async function resolveStoreParam(value: string): Promise<StoreRef | null>
 
 export function clearStoreCache() {
   cache = null;
+  serverCache.invalidatePrefix("stores:");
 }

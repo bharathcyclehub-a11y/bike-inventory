@@ -198,67 +198,55 @@ export function OutwardComplianceCard({
   const rp = ops?.reversePickup;
 
   return (
-    <Card className="mb-3 border-slate-200">
-      <CardContent className="p-3 space-y-3">
-        {/* Top Header */}
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div>
-            <p className="text-xs font-bold text-slate-900">
-              Outward Compliance, Returns & Reverse Pickup
-            </p>
-            <p className="text-[11px] text-slate-500">
-              E-Way Bill tracking, customer sales returns, and reverse-pickup lifecycle
-            </p>
-          </div>
-        </div>
-
+    <Card className="mb-1 border-slate-300 shadow-xs">
+      <CardContent className="p-3 space-y-2.5">
         {/* 3-Tab Segmented Switcher */}
         <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg text-xs font-semibold">
           <button
             type="button"
             onClick={() => setActivePanel("eway")}
-            className={`py-1.5 px-2 rounded-md flex items-center justify-center gap-1 transition-colors ${
+            className={`py-1.5 px-2 rounded-md flex items-center justify-center gap-1 whitespace-nowrap transition-colors ${
               activePanel === "eway"
                 ? "bg-white text-slate-900 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <FileText className="h-3.5 w-3.5" />
-            <span>E-Way Bill</span>
+            <FileText className="h-3.5 w-3.5 shrink-0" />
+            <span>E-Way</span>
             {ewb?.status === "RESOLVED" ? (
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
             ) : ewb?.status === "REQUIRED_UNRESOLVED" ? (
-              <span className="h-2 w-2 rounded-full bg-amber-500" />
+              <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />
             ) : null}
           </button>
 
           <button
             type="button"
             onClick={() => setActivePanel("returns")}
-            className={`py-1.5 px-2 rounded-md flex items-center justify-center gap-1 transition-colors ${
+            className={`py-1.5 px-2 rounded-md flex items-center justify-center gap-1 whitespace-nowrap transition-colors ${
               activePanel === "returns"
                 ? "bg-white text-slate-900 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
             <span>Returns ({returns.length})</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActivePanel("reverse")}
-            className={`py-1.5 px-2 rounded-md flex items-center justify-center gap-1 transition-colors ${
+            className={`py-1.5 px-2 rounded-md flex items-center justify-center gap-1 whitespace-nowrap transition-colors ${
               activePanel === "reverse"
                 ? "bg-white text-slate-900 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Truck className="h-3.5 w-3.5" />
-            <span>
-              Reverse Pickup{" "}
-              {rp?.stage && rp.stage !== "NONE" ? `(${rp.stage.replace(/_/g, " ")})` : ""}
-            </span>
+            <Truck className="h-3.5 w-3.5 shrink-0" />
+            <span>Pickup</span>
+            {rp?.stage && rp.stage !== "NONE" ? (
+              <span className="h-2 w-2 rounded-full bg-blue-500 shrink-0" />
+            ) : null}
           </button>
         </div>
 
@@ -275,47 +263,46 @@ export function OutwardComplianceCard({
 
         {/* PANEL 1: E-WAY BILL (INV-071) */}
         {activePanel === "eway" && (
-          <div className="space-y-2.5 pt-1">
-            <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
-              <div className="text-xs">
-                <span className="font-semibold text-slate-800">Movement E-Way Bill Status: </span>
+          <div className="space-y-2.5 pt-0.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+              <div className="min-w-0">
                 {ewb?.status === "RESOLVED" ? (
-                  <Badge variant="success" className="text-[10px] ml-1">
-                    EWB Linked ({ewb.eWayBillNo})
+                  <Badge variant="success" className="text-[10px]">
+                    Linked · {ewb.eWayBillNo}
                   </Badge>
                 ) : ewb?.status === "REQUIRED_UNRESOLVED" || ewbRequired ? (
-                  <Badge variant="warning" className="text-[10px] ml-1">
-                    Required — Unresolved Document
+                  <Badge variant="warning" className="text-[10px]">
+                    Required (Pending)
                   </Badge>
                 ) : (
-                  <Badge variant="default" className="text-[10px] ml-1">
-                    Optional (&lt; ₹50,000 Local)
+                  <Badge variant="default" className="text-[10px]">
+                    Optional (&lt; ₹50k)
                   </Badge>
                 )}
               </div>
-              <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer shrink-0 whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={ewbRequired}
                   onChange={(e) => setEwbRequired(e.target.checked)}
                   className="rounded border-slate-300"
                 />
-                E-Way Bill Required
+                Required
               </label>
             </div>
 
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="text-[11px] text-slate-500">12-Digit E-Way Bill No.</label>
+                <label className="text-[11px] text-slate-500">E-Way Bill No.</label>
                 <Input
                   value={ewbNo}
                   onChange={(e) => setEwbNo(e.target.value)}
-                  placeholder="e.g. 181002394812"
+                  placeholder="12-digit number"
                   className="font-mono text-xs tabular-nums"
                 />
               </div>
               <div>
-                <label className="text-[11px] text-slate-500">E-Way Bill Date</label>
+                <label className="text-[11px] text-slate-500">Date</label>
                 <Input
                   type="date"
                   value={ewbDate}
@@ -324,11 +311,11 @@ export function OutwardComplianceCard({
                 />
               </div>
               <div>
-                <label className="text-[11px] text-slate-500">Transporter / Courier</label>
+                <label className="text-[11px] text-slate-500">Transporter</label>
                 <Input
                   value={ewbTransporter}
                   onChange={(e) => setEwbTransporter(e.target.value)}
-                  placeholder="e.g. VRL Logistics / BCH Tempo"
+                  placeholder="VRL / BCH Tempo"
                   className="text-xs"
                 />
               </div>
@@ -337,7 +324,7 @@ export function OutwardComplianceCard({
                 <Input
                   value={ewbVehicle}
                   onChange={(e) => setEwbVehicle(e.target.value.toUpperCase())}
-                  placeholder="e.g. KA-01-AB-4421"
+                  placeholder="KA-01-AB-4421"
                   className="font-mono text-xs uppercase"
                 />
               </div>
@@ -347,10 +334,10 @@ export function OutwardComplianceCard({
               size="sm"
               onClick={handleSaveEwb}
               disabled={busy}
-              className="w-full bg-[#11633e] hover:bg-[#0d4f31] text-white text-xs"
+              className="w-full h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
             >
               <Save className="h-3.5 w-3.5 mr-1.5" />
-              Save Dispatch E-Way Bill Reference
+              Save E-Way Bill
             </Button>
           </div>
         )}

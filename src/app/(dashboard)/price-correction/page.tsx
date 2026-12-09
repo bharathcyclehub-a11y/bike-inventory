@@ -69,7 +69,7 @@ export default function PriceCorrectionPage() {
     // every user off the page on first paint, including those who may open it.
     if (permsLoading) return;
     if (!canView("stock") || !canView("cost_price")) {
-      router.replace("/more");
+      router.replace("/stock");
       return;
     }
     fetchData();

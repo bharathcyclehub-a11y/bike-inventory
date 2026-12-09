@@ -25,6 +25,7 @@ const SAMPLE_PRODUCT = {
 };
 
 const LABEL_SIZES = [
+  { label: "40 x 30mm", w: 40, h: 30 },
   { label: "50 x 25mm", w: 50, h: 25 },
   { label: "50 x 38mm", w: 50, h: 38 },
   { label: "38 x 25mm", w: 38, h: 25 },
@@ -138,7 +139,7 @@ export default function LabelDesignerPage() {
     <div className="pb-20">
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-3">
-          <Link href="/more" aria-label="Back" className="p-2 -ml-2 rounded-lg hover:bg-slate-100 focus-ring"><ArrowLeft className="h-5 w-5 text-slate-600" /></Link>
+          <Link href="/assembly" aria-label="Back" className="p-2 -ml-2 rounded-lg hover:bg-slate-100 focus-ring"><ArrowLeft className="h-5 w-5 text-slate-600" /></Link>
           <h1 className="text-lg font-bold text-slate-900">Label Designer</h1>
         </div>
         <div className="flex gap-1.5">

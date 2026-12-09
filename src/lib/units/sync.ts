@@ -1,5 +1,6 @@
 import { createLogger } from "@/lib/logger";
 import { AVAILABLE_UNIT_STATUSES, IN_TASK_UNIT_STATUSES, LIVE_UNIT_STATUSES, type Tx } from "./constants";
+import { syncBinStock } from "./bin-stock";
 import { createUnits } from "./create";
 import { retireUnits } from "./lifecycle";
 import { pickUnitsUpTo } from "./pick";
@@ -13,6 +14,9 @@ export interface WarehouseUnitsSyncResult {
   createdUnassembled: number;
   /** The units this sync created, in code order — the receipt prints labels for exactly these (R31). */
   createdUnitIds: string[];
+  /** Existing RESET / LOST stickers reactivated back into this bin instead of minting duplicate codes. */
+  reactivated: number;
+  reactivatedUnitIds: string[];
   /** Retired as LOST — listed with their codes, because those labels are on real items (P9). */
   retired: Array<{ id: string; unitCode: string }>;
   markedAssembled: number;
@@ -34,6 +38,8 @@ export type WarehouseUnitsSyncInput = {
    * the older whole-warehouse behaviour, which no new audit reaches (R36).
    */
   binId?: string | null;
+  /** Exact unit IDs scanned on this count line — RESET / LOST stickers here are reactivated first. */
+  scannedUnitIds?: string[];
 } & ({ assembled: number; unassembled: number } | { total: number });
 
 type Unit = {
@@ -75,11 +81,64 @@ export async function syncWarehouseUnits(tx: Tx, input: WarehouseUnitsSyncInput)
     createdAssembled: 0,
     createdUnassembled: 0,
     createdUnitIds: [],
+    reactivated: 0,
+    reactivatedUnitIds: [],
     retired: [],
     markedAssembled: 0,
     markedUnassembled: 0,
   };
   const binId = input.binId ?? null;
+  let binNonAssemblable = false;
+  if (binId) {
+    const binRow = await tx.bin.findUnique({
+      where: { id: binId },
+      select: { nonAssemblable: true },
+    });
+    binNonAssemblable = Boolean(binRow?.nonAssemblable);
+  }
+
+  const totalTarget =
+    "total" in input
+      ? Math.max(0, input.total)
+      : Math.max(0, input.assembled) + Math.max(0, input.unassembled);
+
+  // Step 0: If the counter scanned specific RESET or LOST unit stickers on the physical cycles,
+  // reactivate those exact stickers into this bin first (up to totalTarget) so existing physical
+  // stickers on bikes stay valid and never get duplicated.
+  const scannedIds = [...new Set(input.scannedUnitIds ?? [])];
+  if (scannedIds.length > 0 && totalTarget > 0) {
+    const dormantScanned = await tx.inventoryUnit.findMany({
+      where: {
+        id: { in: scannedIds },
+        productId: input.productId,
+        status: { in: ["RESET", "LOST"] },
+      },
+      select: { id: true, assembledAt: true, nonAssemblable: true },
+      orderBy: { createdAt: "asc" },
+    });
+    const toRevive = dormantScanned.slice(0, totalTarget);
+    for (const u of toRevive) {
+      const keepBuilt = !binNonAssemblable && u.assembledAt !== null;
+      await tx.inventoryUnit.update({
+        where: { id: u.id },
+        data: {
+          warehouseId: input.warehouseId,
+          binId,
+          status: keepBuilt ? "ASSEMBLED" : binId ? "PUT_AWAY" : "RECEIVED",
+          ...(binNonAssemblable
+            ? { nonAssemblable: true, assembledAt: null, assembledById: null }
+            : {}),
+          reservedForDeliveryId: null,
+          reservedAt: null,
+        },
+      });
+      result.reactivated += 1;
+      result.reactivatedUnitIds.push(u.id);
+    }
+    if (toRevive.length > 0 && binId) {
+      await syncBinStock(tx, [binId]);
+    }
+  }
 
   // R33: a bin count sees that bin's units only. Before plan 2109 this `where` had no bin
   // filter, so counting bin A retired bin B's units as LOST.
@@ -121,8 +180,66 @@ export async function syncWarehouseUnits(tx: Tx, input: WarehouseUnitsSyncInput)
     await retireUnits(tx, chosen.map((u) => u.id), "LOST");
     result.retired = chosen.map((u) => ({ id: u.id, unitCode: u.unitCode }));
   } else if (diff > 0) {
-    const createA = Math.min(Math.max(0, targetA - built.length), diff);
-    const createU = diff - createA;
+    let createA = Math.min(Math.max(0, targetA - built.length), diff);
+    let createU = diff - createA;
+
+    // Before minting brand-new `{SKU}-{N}` codes (which would bloat serials after a warehouse
+    // reset when the counter counted by typing SKU), reuse any remaining RESET stickers of this
+    // product in this warehouse first.
+    const reusableReset = await tx.inventoryUnit.findMany({
+      where: {
+        productId: input.productId,
+        warehouseId: input.warehouseId,
+        status: "RESET",
+      },
+      select: { id: true },
+      orderBy: [{ createdAt: "asc" }, { unitCode: "asc" }],
+      take: diff,
+    });
+    if (reusableReset.length > 0) {
+      const now = new Date();
+      const reviveA = reusableReset.splice(0, createA);
+      const reviveU = reusableReset.splice(0, createU);
+      if (reviveA.length > 0) {
+        await tx.inventoryUnit.updateMany({
+          where: { id: { in: reviveA.map((u) => u.id) } },
+          data: {
+            warehouseId: input.warehouseId,
+            binId,
+            status: "ASSEMBLED",
+            assembledAt: now,
+            nonAssemblable: binNonAssemblable,
+            reservedForDeliveryId: null,
+            reservedAt: null,
+          },
+        });
+        createA -= reviveA.length;
+        result.reactivated += reviveA.length;
+        result.reactivatedUnitIds.push(...reviveA.map((u) => u.id));
+      }
+      if (reviveU.length > 0) {
+        await tx.inventoryUnit.updateMany({
+          where: { id: { in: reviveU.map((u) => u.id) } },
+          data: {
+            warehouseId: input.warehouseId,
+            binId,
+            status: binId ? "PUT_AWAY" : "RECEIVED",
+            assembledAt: null,
+            assembledById: null,
+            nonAssemblable: binNonAssemblable,
+            reservedForDeliveryId: null,
+            reservedAt: null,
+          },
+        });
+        createU -= reviveU.length;
+        result.reactivated += reviveU.length;
+        result.reactivatedUnitIds.push(...reviveU.map((u) => u.id));
+      }
+      if (binId) {
+        await syncBinStock(tx, [binId]);
+      }
+    }
+
     const common = { productId: input.productId, warehouseId: input.warehouseId, binId };
     if (createA > 0) result.createdUnitIds.push(...(await createUnits(tx, { ...common, qty: createA, assembled: true })));
     if (createU > 0) result.createdUnitIds.push(...(await createUnits(tx, { ...common, qty: createU, assembled: false })));
@@ -178,6 +295,7 @@ export async function syncWarehouseUnits(tx: Tx, input: WarehouseUnitsSyncInput)
     unassembled: targetU,
     createdAssembled: result.createdAssembled,
     createdUnassembled: result.createdUnassembled,
+    reactivated: result.reactivated,
     retired: result.retired.length,
     markedAssembled: result.markedAssembled,
     markedUnassembled: result.markedUnassembled,

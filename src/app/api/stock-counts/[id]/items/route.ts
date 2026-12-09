@@ -65,11 +65,18 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     const user = await requireFeature("stock_audit", "view");
     const { id } = await params;
 
+    const [canApprove, scope] = await Promise.all([
+      userCan(user.id, "stock_audit", "approve"),
+      prisma.stockCount.findUnique({
+        where: { id },
+        select: { assignedToId: true, storeId: true, warehouseId: true, binId: true },
+      }),
+    ]);
+
     // Clerks/Mechanic can only access their assigned stock counts
-    if (!(await userCan(user.id, "stock_audit", "approve"))) {
-      const sc = await prisma.stockCount.findUnique({ where: { id }, select: { assignedToId: true } });
-      if (!sc) return errorResponse("Stock count not found", 404);
-      if (sc.assignedToId !== user.id) return errorResponse("You can only access stock counts assigned to you", 403);
+    if (!canApprove) {
+      if (!scope) return errorResponse("Stock count not found", 404);
+      if (scope.assignedToId !== user.id) return errorResponse("You can only access stock counts assigned to you", 403);
     }
     const { searchParams } = new URL(req.url);
     const filter = searchParams.get("filter") || "all";
@@ -108,38 +115,52 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       }
     }
 
-    const items = await prisma.stockCountItem.findMany({
-      where: {
-        stockCountId: id,
-        ...(binIdFilter && { binId: binIdFilter }),
-        ...(filter === "counted" && { countedQty: { not: null, gt: 0 } }),
-        ...(filter === "zero" && { countedQty: 0 }),
-        ...(filter === "uncounted" && { countedQty: null }),
-        ...(filter === "variance" && { variance: { not: null }, AND: { variance: { not: 0 } } }),
-        ...searchCondition,
-      },
-      include: {
-        bin: { select: { id: true, code: true, name: true, nonAssemblable: true } },
-        product: {
-          select: {
-            name: true, sku: true, currentStock: true,
-            category: { select: { name: true } },
-            brand: { select: { name: true } },
-            bin: { select: { code: true, location: true } },
+    const [items, [tabCounts]] = await Promise.all([
+      prisma.stockCountItem.findMany({
+        where: {
+          stockCountId: id,
+          ...(binIdFilter && { binId: binIdFilter }),
+          ...(filter === "counted" && { countedQty: { not: null, gt: 0 } }),
+          ...(filter === "zero" && { countedQty: 0 }),
+          ...(filter === "uncounted" && { countedQty: null }),
+          ...(filter === "variance" && { variance: { not: null }, AND: { variance: { not: 0 } } }),
+          ...searchCondition,
+        },
+        include: {
+          bin: { select: { id: true, code: true, name: true, nonAssemblable: true } },
+          product: {
+            select: {
+              name: true, sku: true, currentStock: true,
+              category: { select: { name: true } },
+              brand: { select: { name: true } },
+              bin: { select: { code: true, location: true } },
+            },
           },
         },
-      },
-      orderBy: searchParams.get("sort") === "name" 
-        ? { product: { name: "asc" } }
-        : [{ systemQty: "desc" }, { product: { name: "asc" } }],
-      ...(searchParams.get("limit") ? { take: parseInt(searchParams.get("limit")!) } : { take: 1500 }),
-    });
-
-    // Stale = systemQty differs from what is in the SCOPE now, not from the global total.
-    const scope = await prisma.stockCount.findUnique({
-      where: { id },
-      select: { storeId: true, warehouseId: true, binId: true },
-    });
+        orderBy: searchParams.get("sort") === "name"
+          ? { product: { name: "asc" } }
+          : [{ systemQty: "desc" }, { product: { name: "asc" } }],
+        ...(searchParams.get("limit") ? { take: parseInt(searchParams.get("limit")!) } : { take: 1500 }),
+      }),
+      prisma.$queryRaw<
+        Array<{
+          totalCount: number;
+          countedCount: number;
+          positiveCount: number;
+          zeroCount: number;
+          totalUnits: number;
+        }>
+      >`
+        SELECT
+          COUNT(*)::int AS "totalCount",
+          COUNT(*) FILTER (WHERE "countedQty" IS NOT NULL)::int AS "countedCount",
+          COUNT(*) FILTER (WHERE "countedQty" > 0)::int AS "positiveCount",
+          COUNT(*) FILTER (WHERE "countedQty" = 0)::int AS "zeroCount",
+          COALESCE(SUM("countedQty"), 0)::int AS "totalUnits"
+        FROM "StockCountItem"
+        WHERE "stockCountId" = ${id}
+      `,
+    ]);
 
     // For multi-bin audits where each StockCountItem carries its own `binId`, resolve liveQty per bin!
     const distinctItemBinIds = [...new Set(items.map((i) => i.binId).filter((b): b is string => Boolean(b)))];
@@ -168,27 +189,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }));
     const staleCount = withLive.filter((i) => i.systemQty !== i.liveQty).length;
 
-    // Count totals for tabs
-    const allCounts = await prisma.stockCountItem.groupBy({
-      by: ["stockCountId"],
-      where: { stockCountId: id },
-      _count: true,
-    });
-    const countedCount = await prisma.stockCountItem.count({
-      where: { stockCountId: id, countedQty: { not: null } },
-    });
-    const positiveCount = await prisma.stockCountItem.count({
-      where: { stockCountId: id, countedQty: { gt: 0 } },
-    });
-    const zeroCount = await prisma.stockCountItem.count({
-      where: { stockCountId: id, countedQty: 0 },
-    });
-    const unitsAgg = await prisma.stockCountItem.aggregate({
-      where: { stockCountId: id },
-      _sum: { countedQty: true },
-    });
-    const totalCount = allCounts[0]?._count || 0;
-    const totalUnits = unitsAgg._sum.countedQty ?? 0;
+    const totalCount = tabCounts?.totalCount ?? 0;
+    const countedCount = tabCounts?.countedCount ?? 0;
+    const positiveCount = tabCounts?.positiveCount ?? 0;
+    const zeroCount = tabCounts?.zeroCount ?? 0;
+    const totalUnits = tabCounts?.totalUnits ?? 0;
 
     return successResponse({
       items: withLive,

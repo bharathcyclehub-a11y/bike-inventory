@@ -47,10 +47,9 @@ export async function getBinQtyMap(
   const untrackedCandidates = binStocks.filter((b) => !unitCount.has(b.productId)).map((b) => b.productId);
   const tracked = new Set<string>();
   if (untrackedCandidates.length > 0) {
-    const withUnits = await client.inventoryUnit.findMany({
+    const withUnits = await client.inventoryUnit.groupBy({
+      by: ["productId"],
       where: { productId: { in: untrackedCandidates } },
-      select: { productId: true },
-      distinct: ["productId"],
     });
     for (const u of withUnits) tracked.add(u.productId);
   }
@@ -94,10 +93,9 @@ export async function getWarehouseBinQty(
       where: { productId: { in: productIds }, quantity: { gt: 0 }, bin: { warehouseId, isActive: true } },
       select: { binId: true, productId: true, quantity: true },
     }),
-    client.inventoryUnit.findMany({
+    client.inventoryUnit.groupBy({
+      by: ["productId"],
       where: { productId: { in: productIds } },
-      select: { productId: true },
-      distinct: ["productId"],
     }),
   ]);
 

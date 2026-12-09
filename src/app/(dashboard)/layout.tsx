@@ -13,6 +13,8 @@ import { ApprovalsBadge } from "@/components/approvals-badge";
 import { NotificationsBell } from "@/components/notifications-bell";
 import { PushPromptCard } from "@/components/push-prompt-card";
 import { clearPermissionCache, usePermissions } from "@/lib/use-permissions";
+import { invalidateApiCache } from "@/lib/api-client";
+import { BackgroundPrefetcher } from "@/components/background-prefetcher";
 import { useInboxSync } from "@/stores/inbox";
 import { createLogger } from "@/lib/logger";
 import { cn } from "@/lib/utils";
@@ -57,6 +59,7 @@ export default function DashboardLayout({
   function handleSignOut() {
     log.info("sign out");
     clearPermissionCache();
+    invalidateApiCache();
     void signOut({ callbackUrl: "/login" });
   }
 
@@ -67,7 +70,7 @@ export default function DashboardLayout({
 
       <div className="flex flex-col flex-1 min-w-0 min-h-screen">
         {/* Mobile top header (< lg) */}
-        <div className="lg:hidden">
+        <div className="sticky top-0 z-40 lg:hidden">
           <Header />
         </div>
 
@@ -118,6 +121,9 @@ export default function DashboardLayout({
             {children}
           </div>
         </main>
+
+        {/* Background route + API prefetcher */}
+        <BackgroundPrefetcher />
 
         {/* PWA Install Banner */}
         <PwaInstallBanner />

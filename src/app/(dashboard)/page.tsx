@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Loader2, Share2, X } from "lucide-react";
@@ -65,42 +64,44 @@ interface OverviewResponse {
   stuckHours: { approvals: number; inbound: number; holds: number };
 }
 
-const TONE_CARD: Record<Tone, string> = {
-  neutral: "border-slate-200 bg-white hover:border-slate-300",
-  good: "border-green-200 border-l-4 border-l-green-600 bg-white hover:border-green-300",
-  warn: "border-amber-200 border-l-4 border-l-amber-500 bg-amber-50/40 hover:border-amber-300",
-  bad: "border-red-200 border-l-4 border-l-red-600 bg-red-50/40 hover:border-red-300",
-};
-
-const TONE_VALUE: Record<Tone, string> = {
-  neutral: "text-slate-900",
-  good: "text-green-700",
-  warn: "text-amber-800",
-  bad: "text-red-700",
-};
-
 function cardValue(card: OverviewCard): string {
   if (card.format === "inr") return formatINR(card.value);
   if (card.format === "days") return card.value === 0 ? "—" : `${card.value} d`;
   return String(card.value);
 }
 
-/** A zero on a "stuck" card is good news, not an alarm — the API decides that, not the number. */
-function OverviewTile({ card }: { card: OverviewCard }) {
-  const tone: Tone = card.tone ?? "neutral";
+const SECTION_BORDER: Record<string, string> = {
+  stuck: "border-red-200 border-l-4 border-l-red-600 hover:border-red-300",
+  in_progress: "border-blue-200 border-l-4 border-l-[#185ad8] hover:border-blue-300",
+  done_today: "border-emerald-200 border-l-4 border-l-emerald-600 hover:border-emerald-300",
+  money: "border-indigo-200 border-l-4 border-l-indigo-600 hover:border-indigo-300",
+  stock_by_condition: "border-amber-200 border-l-4 border-l-amber-500 hover:border-amber-300",
+};
+
+const TONE_BORDER: Record<Tone, string> = {
+  bad: "border-red-200 border-l-4 border-l-red-600 hover:border-red-300",
+  warn: "border-amber-200 border-l-4 border-l-amber-500 hover:border-amber-300",
+  good: "border-emerald-200 border-l-4 border-l-emerald-600 hover:border-emerald-300",
+  neutral: "border-slate-300 border-l-4 border-l-slate-700 hover:border-slate-400",
+};
+
+/** White metric tile with colored border accents and darker labels. */
+function OverviewTile({ card, sectionKey }: { card: OverviewCard; sectionKey: string }) {
+  const borderCls =
+    (card.tone && card.tone !== "neutral" ? TONE_BORDER[card.tone] : SECTION_BORDER[sectionKey]) ??
+    TONE_BORDER.neutral;
+
   return (
-    <Link href={card.href} className="focus-ring rounded-lg block">
-      <Card className={`min-h-[76px] h-full transition-colors ${TONE_CARD[tone]}`}>
-        <CardContent className="p-3.5">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">
-            {card.label}
-          </p>
-          <p className={`mt-1.5 text-xl sm:text-2xl font-bold tabular-nums tracking-tight leading-none ${TONE_VALUE[tone]}`}>
-            {cardValue(card)}
-          </p>
-          {card.hint && <p className="mt-1.5 text-[11px] text-slate-500 leading-snug">{card.hint}</p>}
-        </CardContent>
-      </Card>
+    <Link href={card.href} className="focus-ring rounded-xl block">
+      <div className={`min-h-[76px] h-full rounded-xl border bg-white p-3.5 transition-colors ${borderCls}`}>
+        <p className="text-[11px] font-semibold text-slate-700">
+          {card.label}
+        </p>
+        <p className="mt-1 text-xl sm:text-2xl font-bold text-slate-900 tabular-nums tracking-tight leading-none">
+          {cardValue(card)}
+        </p>
+        {card.hint && <p className="mt-1.5 text-[11px] text-slate-600 leading-snug">{card.hint}</p>}
+      </div>
     </Link>
   );
 }
@@ -199,9 +200,9 @@ function ShareDailyReport() {
           </button>
         </div>
       )}
-      <button onClick={handleShare} disabled={sharing}
-        className="flex items-center gap-1.5 bg-green-600 text-white px-3 py-2 min-h-[44px] rounded-lg text-xs font-medium disabled:opacity-50 w-full justify-center focus-ring">
-        {sharing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+      <button type="button" onClick={handleShare} disabled={sharing}
+        className="flex items-center gap-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 px-3 py-2 min-h-[42px] rounded-lg text-xs font-medium disabled:opacity-50 w-full justify-center focus-ring cursor-pointer">
+        {sharing ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Share2 className="h-3.5 w-3.5" aria-hidden="true" />}
         {sharing ? "Loading..." : "Share Daily Report via WhatsApp"}
       </button>
     </>
@@ -302,9 +303,9 @@ function InwardsEODReport() {
           </button>
         </div>
       )}
-      <button onClick={handleShare} disabled={sharing}
-        className="flex items-center gap-1.5 bg-blue-600 text-white px-3 py-2 min-h-[44px] rounded-lg text-xs font-medium disabled:opacity-50 w-full justify-center mb-2 focus-ring">
-        {sharing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+      <button type="button" onClick={handleShare} disabled={sharing}
+        className="flex items-center gap-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 px-3 py-2 min-h-[42px] rounded-lg text-xs font-medium disabled:opacity-50 w-full justify-center focus-ring cursor-pointer">
+        {sharing ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Share2 className="h-3.5 w-3.5" aria-hidden="true" />}
         {sharing ? "Loading..." : "Share Inwards EOD Report"}
       </button>
     </>
@@ -313,9 +314,7 @@ function InwardsEODReport() {
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { data: session } = useSession();
-  const { role, can, loading: permsLoading } = usePermissions();
-  const userName = session?.user?.name || "User";
+  const { can, loading: permsLoading } = usePermissions();
 
   useEffect(() => {
     if (permsLoading) return;
@@ -357,32 +356,7 @@ export default function DashboardPage() {
   const sections = overview?.sections ?? [];
 
   return (
-    <div className="space-y-5 pb-6">
-      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
-        <div>
-          <p className="text-[11px] font-bold uppercase tracking-[0.07em] text-[#526178]">
-            Operations Dashboard · {role?.name || "Team Member"}
-          </p>
-          <div className="flex items-center gap-2.5 flex-wrap mt-0.5">
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#18283e]">Hello, {userName}</h1>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#e9f6ef] border border-[#bedfcd] text-[11px] font-semibold text-[#11633e]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#11633e]" aria-hidden="true" />
-              Live System Active
-            </span>
-          </div>
-          <p className="text-xs sm:text-sm text-[#526178] tabular-nums mt-0.5">
-            {new Date().toLocaleDateString("en-IN", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}
-          </p>
-        </div>
-
-        <Link
-          href="/work"
-          className="inline-flex items-center justify-center h-10 px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold shrink-0 shadow-2xs focus-ring"
-        >
-          Open My Work Queue →
-        </Link>
-      </div>
-
+    <div className="space-y-4 pb-6">
       {/* Above the shop's numbers: audits and assembly builds assigned to YOU. */}
       {!permsLoading && can("stock_audit", "view") && <MyStockAudits />}
       {!permsLoading && can("assembly", "view") && <MyAssemblyTasks />}
@@ -408,12 +382,12 @@ export default function DashboardPage() {
 
       {!loading && !error && sections.map((section) => (
         <section key={section.key} className="mt-4 first:mt-0">
-          <h2 className="px-1 mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+          <h2 className="px-1 mb-1.5 text-xs font-extrabold uppercase tracking-wider text-slate-800">
             {section.label}
           </h2>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {section.cards.map((card) => (
-              <OverviewTile key={card.key} card={card} />
+              <OverviewTile key={card.key} card={card} sectionKey={section.key} />
             ))}
           </div>
         </section>

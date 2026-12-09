@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { signOut, useSession } from "next-auth/react";
 import { LogOut } from "lucide-react";
-import { HeaderMenu } from "@/components/header-menu";
 import { ApprovalsBadge } from "@/components/approvals-badge";
 import { NotificationsBell } from "@/components/notifications-bell";
 import { clearPermissionCache } from "@/lib/use-permissions";
@@ -67,7 +66,6 @@ export function Header() {
             <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span className="sr-only sm:not-sr-only">Sign out</span>
           </button>
-          <HeaderMenu />
         </div>
       </div>
     </header>

@@ -56,6 +56,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       where: { id },
       include: {
         createdBy: { select: { id: true, name: true } },
+        assignedTo: { select: { id: true, name: true } },
         reviewedBy: { select: { id: true, name: true } },
         delivery: { select: { id: true, invoiceNo: true, customerName: true, status: true } },
         fromWarehouse: {
@@ -103,8 +104,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       userCan(user.id, "cost_price", "view"),
     ]);
 
-    // Creator-scoped visibility, matching the list route.
-    if (!canApprove && !canEdit && order.createdById !== user.id) {
+    // Creator / assignee-scoped visibility, matching the list route.
+    if (!canApprove && !canEdit && order.createdById !== user.id && order.assignedToId !== user.id) {
       return errorResponse("You do not have access to this transfer", 403);
     }
 

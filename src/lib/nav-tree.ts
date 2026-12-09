@@ -42,6 +42,7 @@ export function buildNavTree(modules: GrantedModule[]): NavGroup[] {
   const rootOrder: string[] = [];
 
   for (const m of modules) {
+    if (m.key === "work" || m.route === "/work") continue;
     if (m.parent) {
       // A child with no route is unreachable and renders nothing — skip it, but do NOT let
       // that skip remove its parent heading; other children may still be granted.

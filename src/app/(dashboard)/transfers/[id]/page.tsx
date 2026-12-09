@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ErrorBanner } from "@/components/ui/error-banner";
+import { LocationIconBox } from "@/components/ui/location-badge";
 import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { getStatusLabel } from "@/lib/status-colors";
 import { apiTry } from "@/lib/api-client";
@@ -77,6 +78,7 @@ interface TransferDetail {
   deliveryId: string | null;
   delivery: { id: string; invoiceNo: string; customerName: string; status: string } | null;
   createdBy: { id: string; name: string };
+  assignedTo: { id: string; name: string } | null;
   fromWarehouse: { id: string; code: string; name: string; kind?: string } | null;
   toWarehouse: { id: string; code: string; name: string; kind?: string } | null;
   items: Array<{
@@ -111,10 +113,10 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
   const [banner, setBanner] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Screen 3 (Scan & Send) scanned unit codes
+  // Scan & Send scanned unit codes
   const [outwardCodes, setOutwardCodes] = useState<string[]>([]);
 
-  // Screen 4 (Take In) state
+  // Receive Stock state
   const [selectedDestBinId, setSelectedDestBinId] = useState("");
   const [missingNote, setMissingNote] = useState("");
   const [showMissingBox, setShowMissingBox] = useState(false);
@@ -164,27 +166,33 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
     return (
       <div className="max-w-xl mx-auto pb-24 space-y-3">
         <ErrorBanner message={loadError ?? "Transfer not found"} onRetry={() => void refresh()} />
-        <Link href="/transfers" className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back to Stock Transfers
+        <Link
+          href="/transfers"
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back to Stock Transfer
         </Link>
       </div>
     );
   }
 
   const isSendStep =
-    (order.status === "PENDING" || order.status === "APPROVED") && order.actions.includes("dispatch");
-  const isTakeInStep = order.status === "IN_TRANSIT" && order.actions.includes("receive");
+    (order.status === "PENDING" || order.status === "APPROVED") &&
+    order.actions.includes("dispatch");
+  const isReceiveStep = order.status === "IN_TRANSIT" && order.actions.includes("receive");
   const canCancel = order.actions.includes("cancel");
 
   const hasSerializedSourceUnits = order.availableSourceUnits.length > 0;
-  const totalRequested = order.items.reduce((s, i) => s + i.quantity, 0);
+  const totalOrdered = order.items.reduce((s, i) => s + i.quantity, 0);
 
   // Map scanned unitCodes to their full AvailableSourceUnit details
   const scannedUnitObjects = outwardCodes
-    .map((code) => order.availableSourceUnits.find((u) => u.unitCode.toUpperCase() === code.toUpperCase()))
+    .map((code) =>
+      order.availableSourceUnits.find((u) => u.unitCode.toUpperCase() === code.toUpperCase())
+    )
     .filter((u): u is AvailableSourceUnit => Boolean(u));
 
-  // Count non-serialized units that will automatically travel alongside scanned cycles
+  // Count non-serialized units that automatically travel alongside scanned cycles
   const nonSerialQty = order.items.reduce((sum, item) => {
     const anyLiveUnits = order.availableSourceUnits.some((u) => u.productId === item.productId);
     return sum + (anyLiveUnits ? 0 : item.quantity);
@@ -192,8 +200,8 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
 
   const totalSendingCount = hasSerializedSourceUnits
     ? scannedUnitObjects.length + nonSerialQty
-    : totalRequested;
-  const remainingAfterSend = Math.max(0, totalRequested - totalSendingCount);
+    : totalOrdered;
+  const remainingAfterSend = Math.max(0, totalOrdered - totalSendingCount);
 
   function handleScanOutward(raw: string): boolean {
     if (!order) return false;
@@ -211,7 +219,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
     );
     if (!unit) {
       setActionError(
-        `Cycle "${clean}" is not an available requested cycle in ${order.fromWarehouse?.name ?? "this location"}.`
+        `Cycle "${clean}" is not an available cycle for this transfer in ${order.fromWarehouse?.name ?? "this location"}.`
       );
       return false;
     }
@@ -221,7 +229,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
       .reduce((s, i) => s + i.quantity, 0);
     const alreadyForProd = scannedUnitObjects.filter((u) => u.productId === unit.productId).length;
     if (alreadyForProd >= wantedForProd) {
-      setActionError(`Already scanned all ${wantedForProd} requested for ${unit.product.name}.`);
+      setActionError(`Already scanned all ${wantedForProd} needed for ${unit.product.name}.`);
       return false;
     }
 
@@ -261,7 +269,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
   const allUnitsScanned = totalDispatchedUnits === 0 || scannedInCount === totalDispatchedUnits;
   const missingUnits = order.units.filter((u) => u.takeInScannedAt === null);
 
-  async function handleTakeInScan(barcode: string): Promise<boolean> {
+  async function handleReceiveScan(barcode: string): Promise<boolean> {
     setBusy(true);
     setActionError(null);
     const res = await apiTry<{
@@ -309,7 +317,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
     await refresh();
   }
 
-  async function confirmTakeIn() {
+  async function confirmReceive() {
     if (busy) return;
     setBusy(true);
     setActionError(null);
@@ -326,7 +334,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
     });
     setBusy(false);
     if (res.error || !res.data) {
-      setActionError(res.error ?? "Could not complete Take In");
+      setActionError(res.error ?? "Could not complete receive");
       return;
     }
     const holdMsg = res.data.deliveryHold?.held ? " Customer order stock reserved." : "";
@@ -347,13 +355,21 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
       setActionError(res.error);
       return;
     }
-    setBanner("Request cancelled.");
+    setBanner("Transfer cancelled.");
     await refresh();
   }
 
   const hasShortfall =
     order.status === "RECEIVED" &&
     order.items.some((i) => i.receivedQty !== null && i.receivedQty < i.quantity);
+
+  const readOnlyStatusLabel = hasShortfall
+    ? "Short Received"
+    : order.status === "IN_TRANSIT"
+      ? "On the Way"
+      : order.status === "APPROVED" || order.status === "PENDING"
+        ? "Waiting to Send"
+        : getStatusLabel(order.status);
 
   return (
     <div className="max-w-xl mx-auto space-y-4 pb-40">
@@ -362,21 +378,21 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
         <div className="flex items-center gap-2.5 min-w-0">
           <Link
             href="/transfers"
-            aria-label="Back to Stock Transfers"
+            aria-label="Back to Stock Transfer"
             className="h-10 w-10 -ml-2 rounded-lg inline-flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
           >
             <ArrowLeft className="h-5 w-5" aria-hidden="true" />
           </Link>
           <h1 className="text-lg font-semibold tracking-tight text-slate-900 truncate">
-            {isTakeInStep ? (
-              "Take In"
+            {isReceiveStep ? (
+              "Receive Stock"
             ) : (
               <span className="font-mono tabular-nums">{order.orderNo}</span>
             )}
           </h1>
         </div>
 
-        {!isSendStep && !isTakeInStep && (
+        {!isSendStep && !isReceiveStep && (
           <span
             className={`rounded border px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-[0.04em] shrink-0 ${
               hasShortfall
@@ -388,7 +404,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                     : "border-slate-300 bg-[#F1F5F9] text-slate-700"
             }`}
           >
-            {hasShortfall ? "Short Received" : getStatusLabel(order.status)}
+            {readOnlyStatusLabel}
           </span>
         )}
       </div>
@@ -412,15 +428,18 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
 
       {actionError && <ErrorBanner message={actionError} onDismiss={() => setActionError(null)} />}
 
-      {/* ─── SCREEN 3: SCAN & SEND (PARTIAL SEND ALLOWED) ───────────────────────────────── */}
+      {/* ─── SCAN & SEND STEP (PARTIAL SEND ALLOWED) ───────────────────────────────────── */}
       {isSendStep && (
         <>
-          {/* Summary Card (No pointless TRANSFER badge) */}
-          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-1">
+          {/* Summary Card */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
             <div className="flex items-start justify-between gap-2">
-              <p className="text-base font-semibold text-slate-900">
-                {order.toWarehouse?.name ?? "Destination"} needs
-              </p>
+              <div className="flex items-center gap-2 min-w-0">
+                <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
+                <p className="text-base font-semibold text-slate-900 truncate">
+                  Send to {order.toWarehouse?.name ?? "Destination"}
+                </p>
+              </div>
               {order.delivery && (
                 <Link
                   href={`/deliveries/${order.delivery.id}`}
@@ -430,12 +449,19 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                 </Link>
               )}
             </div>
-            <p className="text-xs text-slate-500">
-              Requested by {order.createdBy.name} · {formatWhen(order.createdAt)}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs text-slate-500">
+                Created by {order.createdBy.name} · {formatWhen(order.createdAt)}
+              </p>
+              {order.assignedTo && (
+                <span className="rounded border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-0.5 text-[11px] font-semibold text-[#1D4ED8]">
+                  Assigned to {order.assignedTo.name}
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* 52px Scanner Row */}
+          {/* Scanner Row */}
           {hasSerializedSourceUnits && (
             <InlineBarcodeInput
               label="Scan cycle barcode to send"
@@ -447,7 +473,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
             />
           )}
 
-          {/* Requested Line Cards with Progress Bars & Scanned Chips */}
+          {/* Transfer Line Cards with Progress Bars & Scanned Chips */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
@@ -487,7 +513,9 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                   <div className="h-1 w-full rounded-full bg-slate-100 overflow-hidden">
                     <div
                       className="h-full rounded-full bg-[#059669] transition-all"
-                      style={{ width: `${availForLine.length === 0 && !hasSerializedSourceUnits ? 100 : pct}%` }}
+                      style={{
+                        width: `${availForLine.length === 0 && !hasSerializedSourceUnits ? 100 : pct}%`,
+                      }}
                     />
                   </div>
 
@@ -573,8 +601,8 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
             <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3.5 flex items-start gap-2.5 text-xs text-[#92400E]">
               <Info className="h-4 w-4 text-[#B45309] shrink-0 mt-0.5" aria-hidden="true" />
               <p>
-                Sending <strong>{totalSendingCount}</strong> of <strong>{totalRequested}</strong>. The
-                remaining <strong>{remainingAfterSend}</strong> stay open as a request.
+                Sending <strong>{totalSendingCount}</strong> of <strong>{totalOrdered}</strong>. The
+                remaining <strong>{remainingAfterSend}</strong> stay open to send later.
               </p>
             </div>
           )}
@@ -606,8 +634,8 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
         </>
       )}
 
-      {/* ─── SCREEN 4: TAKE IN (ARRIVING CYCLES SCAN) ───────────────────────────────────── */}
-      {isTakeInStep && (
+      {/* ─── RECEIVE STOCK STEP (ARRIVING CYCLES SCAN) ─────────────────────────────────── */}
+      {isReceiveStep && (
         <>
           {/* Summary Card */}
           <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-1">
@@ -629,13 +657,16 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                     }`}
                     aria-hidden="true"
                   />
-                  {scannedInCount} / {totalDispatchedUnits} Matched
+                  Matched {scannedInCount} / {totalDispatchedUnits}
                 </span>
               )}
             </div>
-            <p className="text-base font-semibold text-slate-900">
-              From {order.fromWarehouse?.name ?? "Source"}
-            </p>
+            <div className="flex items-center gap-2">
+              <LocationIconBox kind={order.fromWarehouse?.kind} size="xs" />
+              <p className="text-base font-semibold text-slate-900">
+                From {order.fromWarehouse?.name ?? "Source"}
+              </p>
+            </div>
             <p className="text-xs text-slate-500">
               Sent{order.dispatchedByName ? ` by ${order.dispatchedByName}` : ""} ·{" "}
               {formatWhen(order.dispatchedAt)}
@@ -650,7 +681,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
               buttonLabel="Add"
               loading={busy}
               autoFocus
-              onScan={handleTakeInScan}
+              onScan={handleReceiveScan}
             />
           )}
 
@@ -670,7 +701,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
             </select>
           )}
 
-          {/* Arriving Cycles List (56px Matched vs Waiting Rows) */}
+          {/* Arriving Cycles List */}
           {totalDispatchedUnits > 0 && (
             <div className="space-y-2">
               <span className="block text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
@@ -751,7 +782,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                   <button
                     type="button"
                     disabled={busy || !missingNote.trim()}
-                    onClick={() => void confirmTakeIn()}
+                    onClick={() => void confirmReceive()}
                     className="w-full h-11 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer"
                   >
                     {busy ? (
@@ -803,7 +834,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
             </div>
           )}
 
-          {/* Sticky Bottom Bar: Complete Take In */}
+          {/* Sticky Bottom Bar: Complete Receive */}
           <div className="fixed above-nav left-0 right-0 z-40 border-t border-slate-200 bg-white px-4 py-3 pb-safe">
             <div className="max-w-xl mx-auto space-y-1.5">
               {!allUnitsScanned && (
@@ -814,13 +845,13 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
               <button
                 type="button"
                 disabled={busy || !allUnitsScanned}
-                onClick={() => void confirmTakeIn()}
+                onClick={() => void confirmReceive()}
                 className="w-full h-12 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-40 cursor-pointer"
               >
                 {busy ? (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                 ) : (
-                  <span>Complete Take In</span>
+                  <span>Complete Receive</span>
                 )}
               </button>
             </div>
@@ -828,17 +859,26 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
         </>
       )}
 
-      {/* ─── READ-ONLY SUMMARY CARD (VIEWER / COMPLETED / MY REQUESTS) ──────────────────── */}
-      {!isSendStep && !isTakeInStep && (
+      {/* ─── READ-ONLY SUMMARY CARD (VIEWER / COMPLETED / HISTORY) ─────────────────────── */}
+      {!isSendStep && !isReceiveStep && (
         <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5">
-          <div>
-            <p className="text-sm font-semibold text-slate-900">
-              {order.toWarehouse?.name ?? "—"} ← {order.fromWarehouse?.name ?? "—"}
-            </p>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Requested by {order.createdBy.name} ·{" "}
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 flex-wrap">
+              <LocationIconBox kind={order.fromWarehouse?.kind} size="xs" />
+              <span>{order.fromWarehouse?.name ?? "—"}</span>
+              <span className="text-slate-400">→</span>
+              <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
+              <span>{order.toWarehouse?.name ?? "—"}</span>
+            </div>
+            <p className="text-xs text-slate-500">
+              Created by {order.createdBy.name} ·{" "}
               {new Date(order.createdAt).toLocaleString("en-IN")}
             </p>
+            {order.assignedTo && (
+              <p className="text-xs font-medium text-slate-700">
+                Assigned to: {order.assignedTo.name}
+              </p>
+            )}
           </div>
 
           <div className="divide-y divide-slate-100 border-t border-slate-100">
@@ -858,13 +898,41 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                         item.receivedQty < item.quantity ? "text-[#BE123C]" : "text-[#047857]"
                       }
                     >
-                      In: {item.receivedQty}
+                      Received: {item.receivedQty}
                     </p>
                   )}
                 </div>
               </div>
             ))}
           </div>
+
+          {order.units.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
+                Cycles
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {order.units.map((tu) => {
+                  const received = Boolean(tu.receivedAt || tu.takeInScannedAt);
+                  return (
+                    <span
+                      key={tu.id}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-xs font-medium tabular-nums ${
+                        received
+                          ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]"
+                          : "border-slate-200 bg-[#F8FAFC] text-slate-700"
+                      }`}
+                    >
+                      {received && (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[#059669]" aria-hidden="true" />
+                      )}
+                      {tu.unit.unitCode}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {(order.dispatchedAt || order.receivedAt || order.receiveNote) && (
             <div className="pt-2 border-t border-slate-100 text-xs text-slate-600 space-y-1">
@@ -877,7 +945,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
               )}
               {order.receivedAt && (
                 <p>
-                  <strong className="text-slate-900">Taken In:</strong>{" "}
+                  <strong className="text-slate-900">Received:</strong>{" "}
                   {new Date(order.receivedAt).toLocaleString("en-IN")}
                   {order.receivedByName ? ` by ${order.receivedByName}` : ""}
                 </p>
@@ -898,7 +966,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
                 onClick={() => void cancelOrder()}
                 className="w-full h-11 rounded-lg border border-[#FECDD3] bg-white hover:bg-[#FFF1F2] text-xs font-semibold text-[#BE123C] cursor-pointer"
               >
-                Cancel Request
+                Cancel Transfer
               </button>
             </div>
           )}

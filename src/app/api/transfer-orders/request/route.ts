@@ -5,6 +5,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { userCan } from "@/lib/rbac";
 import { listWarehouses } from "@/lib/warehouses";
 import { modeForKinds, docTypeForLane } from "@/lib/transfers/mode";
 import { nextSequence } from "@/lib/sequence";
@@ -17,9 +18,8 @@ const log = createLogger("transfer-orders:request");
 
 const requestSchema = z.object({
   fromWarehouseId: z.string({ error: "Choose where to bring the stock from" }).min(1, "Choose where to bring the stock from"),
-  // Only read for users with no fixed location (e.g. Admin). Pinned staff always request FOR
-  // their own location — whatever arrives here is ignored for them.
   toWarehouseId: z.string().min(1).optional(),
+  assignedToId: z.string().min(1).nullable().optional(),
   items: z
     .array(
       z.object({
@@ -32,34 +32,67 @@ const requestSchema = z.object({
 });
 
 /**
- * POST /api/transfer-orders/request — raise a STOCK REQUEST (request-only transfer flow).
+ * POST /api/transfer-orders/request — raise or assign a STOCK TRANSFER (Dec 2026).
  *
- * The person asks for stock FOR their own location (taken from login, `user.warehouseId`) and
- * names only where it should come from plus products and quantities. No direction, no bins, no
- * document. Nothing moves here: the source location scans and sends it (dispatch), and the
- * requester scans it in (receive).
+ * Supports both:
+ * - Pull ("Bring From"): staff ask for stock into their own location (`toWarehouseId` defaults to `user.warehouseId`)
+ * - Push / Manager assignment: From A → To B + optional `assignedToId` sender staff at A.
  *
- * The order is written straight as APPROVED — there is no approval step for a request — which
- * also keeps it out of the approvals queue (`lib/approvals/pending.ts` lists PENDING only).
- * Managers and the source staff are notified instead (`notifyStockRequested`).
+ * The order is written straight as APPROVED — no approval gate — and notifies the assigned sender
+ * (or source staff) plus managers (`notifyStockRequested`).
  */
 export async function POST(req: NextRequest) {
   try {
     const user = await requireFeature("transfers", "create");
     const data = requestSchema.parse(await req.json());
 
-    const destinationId = user.warehouseId ?? data.toWarehouseId ?? null;
+    const destinationId =
+      data.toWarehouseId &&
+      (!user.warehouseId ||
+        user.warehouseId === data.fromWarehouseId ||
+        user.warehouseId === data.toWarehouseId)
+        ? data.toWarehouseId
+        : (user.warehouseId ?? data.toWarehouseId ?? null);
+
     if (!destinationId) {
-      return errorResponse("Choose which location this request is for.", 400);
+      return errorResponse("Choose which location this transfer is for.", 400);
     }
 
     const warehouses = await listWarehouses();
     const fromWh = warehouses.find((w) => w.id === data.fromWarehouseId);
     const toWh = warehouses.find((w) => w.id === destinationId);
-    if (!fromWh) return errorResponse("The location to bring from is not active.", 400);
-    if (!toWh) return errorResponse("Your location is not an active warehouse.", 400);
+    if (!fromWh) return errorResponse("The source location is not an active warehouse.", 400);
+    if (!toWh) return errorResponse("The destination location is not an active warehouse.", 400);
     if (fromWh.id === toWh.id) {
-      return errorResponse("You cannot request stock from your own location.", 400);
+      return errorResponse("Source and destination locations must be different.", 400);
+    }
+    if (user.warehouseId && fromWh.id !== user.warehouseId && toWh.id !== user.warehouseId) {
+      return errorResponse("Your account is locked to your assigned location.", 403);
+    }
+
+    if (user.storeId && (fromWh.storeId !== user.storeId || toWh.storeId !== user.storeId)) {
+      return errorResponse("You can only create stock transfers within your assigned store.", 403);
+    }
+
+    let assignee: { id: string; name: string } | null = null;
+    if (data.assignedToId) {
+      const found = await prisma.user.findUnique({
+        where: { id: data.assignedToId },
+        select: { id: true, name: true, isActive: true, warehouseId: true, storeId: true },
+      });
+      if (!found || !found.isActive) {
+        return errorResponse("The assigned staff member was not found or is inactive.", 400);
+      }
+      if (!(await userCan(found.id, "transfers", "edit"))) {
+        return errorResponse(`${found.name} does not have permission to send stock transfers.`, 400);
+      }
+      if (found.warehouseId && found.warehouseId !== fromWh.id) {
+        return errorResponse(`${found.name} is pinned to a different location than ${fromWh.name}.`, 400);
+      }
+      if (user.storeId && found.storeId && found.storeId !== user.storeId) {
+        return errorResponse(`${found.name} is not assigned to this store.`, 403);
+      }
+      assignee = { id: found.id, name: found.name };
     }
 
     // One line per product: the same product added twice is one request for the total.
@@ -91,6 +124,7 @@ export async function POST(req: NextRequest) {
           status: "APPROVED",
           notes: data.notes?.trim() || null,
           createdById: user.id,
+          assignedToId: assignee?.id ?? null,
           mode,
           fromStoreId: fromWh.storeId,
           toStoreId: toWh.storeId,
@@ -116,7 +150,7 @@ export async function POST(req: NextRequest) {
         entityId: created.id,
         entityRef: created.orderNo,
         toValue: "APPROVED",
-        details: `${toWh.name} requested ${totalUnits} unit(s) from ${fromWh.name}`,
+        details: `${fromWh.name} → ${toWh.name}: ${totalUnits} unit(s)${assignee ? ` (assigned to ${assignee.name})` : ""}`,
         userId: user.id,
         userName: user.name,
       });
@@ -129,6 +163,7 @@ export async function POST(req: NextRequest) {
       orderNo: order.orderNo,
       fromWarehouseId: fromWh.id,
       toWarehouseId: toWh.id,
+      assignedToId: assignee?.id ?? null,
       lines: qtyByProduct.size,
       units: totalUnits,
     });
@@ -142,10 +177,19 @@ export async function POST(req: NextRequest) {
       fromName: fromWh.name,
       toName: toWh.name,
       units: totalUnits,
+      assignedToId: assignee?.id ?? null,
+      assignedToName: assignee?.name ?? null,
     });
 
     return successResponse(
-      { id: order.id, orderNo: order.orderNo, fromName: fromWh.name, toName: toWh.name, units: totalUnits },
+      {
+        id: order.id,
+        orderNo: order.orderNo,
+        fromName: fromWh.name,
+        toName: toWh.name,
+        units: totalUnits,
+        assignedToName: assignee?.name ?? null,
+      },
       201
     );
   } catch (error) {

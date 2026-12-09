@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -21,7 +21,7 @@ const log = createLogger("transfers:mobile-home");
 interface WarehouseOption {
   id: string;
   name: string;
-  kind: "FLOOR" | "GODOWN";
+  kind: "FLOOR" | "GODOWN" | string;
 }
 
 interface WorkspaceTransfer {
@@ -35,6 +35,7 @@ interface WorkspaceTransfer {
   missingEscalatedAt: string | null;
   missingEscalationNote: string | null;
   createdBy: { name: string };
+  assignedTo?: { id: string; name: string } | null;
   delivery: { id: string; invoiceNo: string; customerName: string } | null;
   fromWarehouse: { id: string; name: string; kind: string } | null;
   toWarehouse: { id: string; name: string; kind: string } | null;
@@ -59,12 +60,13 @@ interface WorkspacePayload {
   toSend: WorkspaceTransfer[];
   takeIn: WorkspaceTransfer[];
   myRequests: WorkspaceTransfer[];
+  outboundInTransit?: WorkspaceTransfer[];
   history: WorkspaceTransfer[];
   managerOpen: WorkspaceTransfer[];
   managerAlerts: WorkspaceTransfer[];
 }
 
-type TabKey = "to_send" | "take_in" | "my_requests";
+type TabKey = "send" | "receive" | "history";
 
 function formatCompactWhen(iso: string | null): string {
   if (!iso) return "";
@@ -88,12 +90,13 @@ function formatCompactWhen(iso: string | null): string {
 }
 
 function sumUnits(order: WorkspaceTransfer): number {
-  return order.items.reduce((s, i) => s + i.quantity, 0);
+  const itemSum = order.items.reduce((s, i) => s + i.quantity, 0);
+  return itemSum > 0 ? itemSum : order.units.length;
 }
 
 export default function TransfersPage() {
   const router = useRouter();
-  const [tab, setTab] = useState<TabKey>("to_send");
+  const [tab, setTab] = useState<TabKey>("send");
   const [selectedWhId, setSelectedWhId] = useState<string>("");
   const [data, setData] = useState<WorkspacePayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -104,7 +107,7 @@ export default function TransfersPage() {
     const res = await apiTry<WorkspacePayload>(`/api/transfer-orders/workspace${qs}`);
     if (res.error || !res.data) {
       log.warn("transfer workspace load failed", { error: res.error });
-      setError(res.error ?? "Failed to load Stock Transfers");
+      setError(res.error ?? "Failed to load Stock Transfer");
     } else {
       setData(res.data);
       if (!whId && res.data.activeWarehouse) {
@@ -122,15 +125,17 @@ export default function TransfersPage() {
       const res = await apiTry<WorkspacePayload>(`/api/transfer-orders/workspace${qs}`);
       if (cancelled) return;
       if (res.error || !res.data) {
-        setError(res.error ?? "Failed to load Stock Transfers");
+        setError(res.error ?? "Failed to load Stock Transfer");
       } else {
         setData(res.data);
         if (!selectedWhId && res.data.activeWarehouse) {
           setSelectedWhId(res.data.activeWarehouse.id);
-          // Smart initial tab: if nothing to send out, open Take In if arriving, else My Requests
           if (res.data.toSend.length === 0) {
-            if (res.data.takeIn.length > 0) setTab("take_in");
-            else if (res.data.myRequests.length > 0) setTab("my_requests");
+            const hasInProgress =
+              (res.data.outboundInTransit?.length ?? 0) > 0 ||
+              res.data.myRequests.length > 0;
+            if (res.data.takeIn.length > 0) setTab("receive");
+            else if (hasInProgress) setTab("history");
           }
         }
         setError(null);
@@ -142,22 +147,38 @@ export default function TransfersPage() {
     };
   }, [selectedWhId]);
 
+  const inProgressOrders = useMemo(() => {
+    const map = new Map<string, WorkspaceTransfer>();
+    for (const o of data?.outboundInTransit ?? []) {
+      map.set(o.id, o);
+    }
+    for (const o of data?.myRequests ?? []) {
+      if (!map.has(o.id)) {
+        map.set(o.id, o);
+      }
+    }
+    return Array.from(map.values());
+  }, [data?.outboundInTransit, data?.myRequests]);
+
   const toSendCount = data?.toSend.length ?? 0;
-  const takeInCount = data?.takeIn.length ?? 0;
-  const myReqCount = data?.myRequests.length ?? 0;
+  const receiveCount = data?.takeIn.length ?? 0;
+  const inProgressCount = inProgressOrders.length;
   const isManager = Boolean(data?.permissions.canApprove);
   const managerAlerts = data?.managerAlerts ?? [];
   const managerOpen = data?.managerOpen ?? [];
+  const showBottomBar =
+    tab === "send" &&
+    (data?.permissions.canCreate !== false || data?.permissions.canEdit !== false);
 
   return (
-    <div className="max-w-xl mx-auto space-y-4 pb-36">
-      {/* Compact Mobile Header (No locked-site badge; unpinned Manager/Admin gets a clean site selector) */}
+    <div className={`max-w-xl mx-auto space-y-4 ${showBottomBar ? "pb-36" : "pb-12"}`}>
+      {/* Compact Mobile Header */}
       <div className="flex items-center justify-between gap-2 pt-0.5">
         <h1 className="text-lg font-semibold tracking-tight text-slate-900">
-          Stock Transfers
+          Stock Transfer
         </h1>
 
-        {!data?.pinnedWarehouseId && data && data.warehouses.length > 0 && (
+        {!data?.pinnedWarehouseId && data && data.warehouses.length > 1 && (
           <LocationPicker
             compact
             label="Active location"
@@ -182,7 +203,7 @@ export default function TransfersPage() {
         />
       )}
 
-      {/* ─── SCREEN 5: MANAGER MISSING-CYCLE ALERTS (NO APPROVAL GATE) ─────────────────── */}
+      {/* ─── MANAGER MISSING-CYCLE ALERTS ──────────────────────────────────────────────── */}
       {!loading && isManager && managerAlerts.length > 0 && (
         <div className="space-y-2.5">
           {managerAlerts.map((alert) => {
@@ -227,7 +248,7 @@ export default function TransfersPage() {
         </div>
       )}
 
-      {/* ─── 3-SEGMENT MOBILE CONTROL (To Send · Take In · My Requests) ────────────────── */}
+      {/* ─── 3-SEGMENT MOBILE CONTROL (Send · Receive · History) ───────────────────────── */}
       <div
         role="tablist"
         aria-label="Stock transfer queues"
@@ -236,20 +257,20 @@ export default function TransfersPage() {
         <button
           type="button"
           role="tab"
-          id="tab-to-send"
-          aria-selected={tab === "to_send"}
-          onClick={() => setTab("to_send")}
+          id="tab-send"
+          aria-selected={tab === "send"}
+          onClick={() => setTab("send")}
           className={`relative min-h-[44px] rounded-lg px-2 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-            tab === "to_send"
+            tab === "send"
               ? "bg-white text-slate-900 font-semibold border border-slate-200/80 after:content-[''] after:absolute after:inset-x-3 after:bottom-0 after:border-b-2 after:border-slate-900"
               : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <span>To Send</span>
+          <span>Send</span>
           {toSendCount > 0 && (
             <span
               className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                tab === "to_send"
+                tab === "send"
                   ? "bg-slate-900 text-white"
                   : "bg-slate-200 text-slate-700"
               }`}
@@ -262,25 +283,25 @@ export default function TransfersPage() {
         <button
           type="button"
           role="tab"
-          id="tab-take-in"
-          aria-selected={tab === "take_in"}
-          onClick={() => setTab("take_in")}
+          id="tab-receive"
+          aria-selected={tab === "receive"}
+          onClick={() => setTab("receive")}
           className={`relative min-h-[44px] rounded-lg px-2 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-            tab === "take_in"
+            tab === "receive"
               ? "bg-white text-slate-900 font-semibold border border-slate-200/80 after:content-[''] after:absolute after:inset-x-3 after:bottom-0 after:border-b-2 after:border-slate-900"
               : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <span>Take In</span>
-          {takeInCount > 0 && (
+          <span>Receive</span>
+          {receiveCount > 0 && (
             <span
               className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                tab === "take_in"
+                tab === "receive"
                   ? "bg-slate-900 text-white"
                   : "bg-[#DBEAFE] text-[#1D4ED8]"
               }`}
             >
-              {takeInCount}
+              {receiveCount}
             </span>
           )}
         </button>
@@ -288,25 +309,25 @@ export default function TransfersPage() {
         <button
           type="button"
           role="tab"
-          id="tab-my-requests"
-          aria-selected={tab === "my_requests"}
-          onClick={() => setTab("my_requests")}
+          id="tab-history"
+          aria-selected={tab === "history"}
+          onClick={() => setTab("history")}
           className={`relative min-h-[44px] rounded-lg px-2 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-            tab === "my_requests"
+            tab === "history"
               ? "bg-white text-slate-900 font-semibold border border-slate-200/80 after:content-[''] after:absolute after:inset-x-3 after:bottom-0 after:border-b-2 after:border-slate-900"
               : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <span>My Requests</span>
-          {myReqCount > 0 && (
+          <span>History</span>
+          {inProgressCount > 0 && (
             <span
               className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                tab === "my_requests"
+                tab === "history"
                   ? "bg-slate-900 text-white"
                   : "bg-slate-200 text-slate-700"
               }`}
             >
-              {myReqCount}
+              {inProgressCount}
             </span>
           )}
         </button>
@@ -316,21 +337,20 @@ export default function TransfersPage() {
         <SkeletonList count={3} type="card" />
       ) : (
         <>
-          {/* ─── TAB 1: REQUESTS TO SEND (SCREEN 1) ──────────────────────────────────────── */}
-          {tab === "to_send" && (
-            <section role="tabpanel" aria-labelledby="tab-to-send" className="space-y-3">
+          {/* ─── TAB 1: WAITING TO SEND ──────────────────────────────────────────────────── */}
+          {tab === "send" && (
+            <section role="tabpanel" aria-labelledby="tab-send" className="space-y-3">
               <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
-                Requests to Send
+                Waiting to Send
               </p>
 
               {toSendCount === 0 ? (
                 <div className="rounded-xl border border-slate-200 bg-white py-10 px-4 text-center space-y-1">
                   <p className="text-sm font-semibold text-slate-700">
-                    No stock requests waiting for you
+                    Nothing queued to send
                   </p>
                   <p className="text-xs text-slate-500">
-                    When another location requests stock from{" "}
-                    {data?.activeWarehouse?.name ?? "here"}, it shows up right here.
+                    Tap + Send Stock below to scan cycle stickers and send directly to another location.
                   </p>
                 </div>
               ) : (
@@ -345,13 +365,13 @@ export default function TransfersPage() {
                         isBalance ? "" : "border-l-[3px] border-l-slate-900"
                       }`}
                     >
-                      {/* Top Header: Destination Needs + Consistent Badge */}
+                      {/* Top Header: Destination + Status / Assignee Badge */}
                       <div className="space-y-1">
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
                             <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
                             <p className="text-[15px] font-semibold text-slate-900 truncate">
-                              {order.toWarehouse?.name ?? "Showroom"} needs
+                              Send to {order.toWarehouse?.name ?? "Destination"}
                             </p>
                           </div>
                           {isBalance ? (
@@ -362,14 +382,18 @@ export default function TransfersPage() {
                             <span className="rounded border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-[#B45309] shrink-0">
                               {order.delivery.invoiceNo}
                             </span>
+                          ) : order.assignedTo ? (
+                            <span className="rounded border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-0.5 text-[11px] font-semibold text-[#1D4ED8] shrink-0 max-w-[150px] truncate">
+                              Assigned: {order.assignedTo.name}
+                            </span>
                           ) : (
-                            <span className="rounded border border-[#FECDD3] bg-[#FFF1F2] px-2 py-0.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-[#BE123C] shrink-0">
-                              New
+                            <span className="rounded border border-slate-300 bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-700 shrink-0">
+                              Pending
                             </span>
                           )}
                         </div>
 
-                        {/* Single-line TRF number + timestamp & requester */}
+                        {/* Metadata row */}
                         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500">
                           <span className="font-mono font-medium text-slate-800 whitespace-nowrap tabular-nums">
                             {order.orderNo}
@@ -377,11 +401,19 @@ export default function TransfersPage() {
                           <span>·</span>
                           <span>{formatCompactWhen(order.createdAt)}</span>
                           <span>·</span>
-                          <span>{order.createdBy.name}</span>
+                          <span>by {order.createdBy.name}</span>
+                          {order.assignedTo && (
+                            <>
+                              <span>·</span>
+                              <span className="font-medium text-slate-700">
+                                Assigned to {order.assignedTo.name}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
 
-                      {/* Requested Items */}
+                      {/* Items List */}
                       <div className="border-t border-slate-100 pt-2.5 space-y-1.5">
                         {order.items.map((item) => (
                           <div
@@ -419,20 +451,20 @@ export default function TransfersPage() {
             </section>
           )}
 
-          {/* ─── TAB 2: TAKE IN (ARRIVING CYCLES) ────────────────────────────────────────── */}
-          {tab === "take_in" && (
-            <section role="tabpanel" aria-labelledby="tab-take-in" className="space-y-3">
+          {/* ─── TAB 2: RECEIVE (ARRIVING CYCLES) ────────────────────────────────────────── */}
+          {tab === "receive" && (
+            <section role="tabpanel" aria-labelledby="tab-receive" className="space-y-3">
               <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
                 Arriving at {data?.activeWarehouse?.name ?? "Your Location"}
               </p>
 
-              {takeInCount === 0 ? (
+              {receiveCount === 0 ? (
                 <div className="rounded-xl border border-slate-200 bg-white py-10 px-4 text-center space-y-1">
                   <p className="text-sm font-semibold text-slate-700">
-                    Nothing waiting to Take In
+                    Nothing arriving right now
                   </p>
                   <p className="text-xs text-slate-500">
-                    Once stock is sent towards your location, scan the arriving cycles here.
+                    When stock is sent to your location, it appears here to scan and receive.
                   </p>
                 </div>
               ) : (
@@ -475,7 +507,7 @@ export default function TransfersPage() {
                               aria-hidden="true"
                             />
                             {order.units.length > 0
-                              ? `${matchedUnits} / ${totalUnits} Matched`
+                              ? `Matched ${matchedUnits} / ${totalUnits}`
                               : `${totalUnits} Units`}
                           </span>
                         </div>
@@ -502,7 +534,10 @@ export default function TransfersPage() {
                                 }`}
                               >
                                 {matched && (
-                                  <CheckCircle2 className="h-3.5 w-3.5 text-[#059669]" aria-hidden="true" />
+                                  <CheckCircle2
+                                    className="h-3.5 w-3.5 text-[#059669]"
+                                    aria-hidden="true"
+                                  />
                                 )}
                                 {u.unit.unitCode}
                               </span>
@@ -533,7 +568,7 @@ export default function TransfersPage() {
                         }}
                         className="w-full h-11 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                       >
-                        <span>{escalated && isManager ? "Review & Process" : "Scan Arriving Cycles"}</span>
+                        <span>{escalated && isManager ? "Review & Process" : "Scan & Receive"}</span>
                         <ArrowRight className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
@@ -543,27 +578,17 @@ export default function TransfersPage() {
             </section>
           )}
 
-          {/* ─── TAB 3: MY REQUESTS (+ RECENT COMPLETED) ─────────────────────────────────── */}
-          {tab === "my_requests" && (
-            <section role="tabpanel" aria-labelledby="tab-my-requests" className="space-y-4">
-              <div className="space-y-2.5">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
-                  Requested for {data?.activeWarehouse?.name ?? "Your Location"}
-                </p>
+          {/* ─── TAB 3: HISTORY (IN PROGRESS + RECENTLY COMPLETED) ───────────────────────── */}
+          {tab === "history" && (
+            <section role="tabpanel" aria-labelledby="tab-history" className="space-y-4">
+              {inProgressOrders.length > 0 && (
+                <div className="space-y-2.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
+                    In Progress / On the Way
+                  </p>
 
-                {myReqCount === 0 ? (
-                  <div className="rounded-xl border border-slate-200 bg-white py-8 px-4 text-center space-y-1">
-                    <p className="text-sm font-semibold text-slate-700">
-                      No open requests from your location
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      Tap Request Stock below whenever you need cycles brought from another location.
-                    </p>
-                  </div>
-                ) : (
-                  data?.myRequests.map((order) => {
+                  {inProgressOrders.map((order) => {
                     const onTheWay = order.status === "IN_TRANSIT";
-                    const isBalance = Boolean(order.notes?.startsWith("Balance of "));
                     const total = sumUnits(order);
                     return (
                       <div
@@ -572,49 +597,57 @@ export default function TransfersPage() {
                         className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2 cursor-pointer active:bg-slate-50"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 flex-wrap min-w-0">
                             <LocationIconBox kind={order.fromWarehouse?.kind} size="xs" />
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              From {order.fromWarehouse?.name ?? "Source"}
-                            </p>
+                            <span className="truncate">{order.fromWarehouse?.name ?? "—"}</span>
+                            <span className="text-slate-400">→</span>
+                            <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
+                            <span className="truncate">{order.toWarehouse?.name ?? "—"}</span>
                           </div>
                           <span
                             className={`rounded border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] shrink-0 ${
                               onTheWay
                                 ? "border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]"
-                                : isBalance
-                                  ? "border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]"
-                                  : "border-slate-300 bg-[#F1F5F9] text-slate-700"
+                                : "border-slate-300 bg-[#F1F5F9] text-slate-700"
                             }`}
                           >
-                            {onTheWay ? "On the Way" : isBalance ? "Balance Open" : "Requested"}
+                            {onTheWay ? "On the Way" : "Waiting to Send"}
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                          <span className="font-mono font-medium text-slate-800 whitespace-nowrap">
-                            {order.orderNo}
-                          </span>
-                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                            {total} {total === 1 ? "unit" : "units"} · {formatCompactWhen(order.createdAt)}
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="font-mono font-medium text-slate-800 whitespace-nowrap">
+                              {order.orderNo}
+                            </span>
+                            {order.assignedTo && (
+                              <>
+                                <span>·</span>
+                                <span className="truncate">Assigned to {order.assignedTo.name}</span>
+                              </>
+                            )}
+                          </div>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0">
+                            {total} {total === 1 ? "unit" : "units"} ·{" "}
+                            {formatCompactWhen(order.dispatchedAt ?? order.createdAt)}
                           </span>
                         </div>
                       </div>
                     );
-                  })
-                )}
-              </div>
+                  })}
+                </div>
+              )}
 
-              {/* Recent Completed History */}
               {(data?.history.length ?? 0) > 0 && (
                 <div className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
                     Recently Completed
                   </p>
                   <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 overflow-hidden">
-                    {data?.history.slice(0, 8).map((order) => {
+                    {data?.history.slice(0, 10).map((order) => {
                       const hasShortfall = order.items.some(
                         (i) => i.receivedQty !== null && i.receivedQty < i.quantity
                       );
+                      const total = sumUnits(order);
                       return (
                         <div
                           key={order.id}
@@ -623,14 +656,15 @@ export default function TransfersPage() {
                         >
                           <div className="min-w-0 space-y-0.5">
                             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 flex-wrap">
-                              <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
-                              <span>{order.toWarehouse?.name ?? "—"}</span>
-                              <span className="text-slate-400">←</span>
                               <LocationIconBox kind={order.fromWarehouse?.kind} size="xs" />
                               <span>{order.fromWarehouse?.name ?? "—"}</span>
+                              <span className="text-slate-400">→</span>
+                              <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
+                              <span>{order.toWarehouse?.name ?? "—"}</span>
                             </div>
                             <p className="font-mono text-[11px] text-slate-500 tabular-nums">
-                              {order.orderNo} · {formatCompactWhen(order.receivedAt ?? order.createdAt)}
+                              {order.orderNo} · {total} {total === 1 ? "unit" : "units"} ·{" "}
+                              {formatCompactWhen(order.receivedAt ?? order.createdAt)}
                             </p>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
@@ -651,15 +685,26 @@ export default function TransfersPage() {
                   </div>
                 </div>
               )}
+
+              {inProgressOrders.length === 0 && (data?.history.length ?? 0) === 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white py-10 px-4 text-center space-y-1">
+                  <p className="text-sm font-semibold text-slate-700">
+                    No transfer history yet
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    In-transit and completed stock transfers for this location appear here.
+                  </p>
+                </div>
+              )}
             </section>
           )}
 
-          {/* ─── SCREEN 5: MANAGER ALL-LOCATIONS OPEN REQUESTS VISIBILITY STRIP ─────────── */}
+          {/* ─── MANAGER ACTIVE TRANSFERS ACROSS LOCATIONS STRIP ─────────────────────────── */}
           {isManager && managerOpen.length > 0 && (
             <section className="space-y-2.5 pt-2">
               <div className="flex items-center gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
-                  Open Requests Across Locations
+                  Active Transfers Across Locations
                 </span>
                 <span className="rounded-full bg-[#EFF6FF] border border-[#BFDBFE] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#1D4ED8] tabular-nums">
                   {managerOpen.length}
@@ -669,7 +714,6 @@ export default function TransfersPage() {
               <div className="space-y-2">
                 {managerOpen.map((order) => {
                   const onTheWay = order.status === "IN_TRANSIT";
-                  const isBalance = Boolean(order.notes?.startsWith("Balance of "));
                   const total = sumUnits(order);
 
                   return (
@@ -679,36 +723,38 @@ export default function TransfersPage() {
                       className="rounded-xl border border-slate-200 bg-white p-3.5 flex items-center justify-between gap-3 cursor-pointer hover:border-slate-300 active:bg-slate-50"
                     >
                       <div className="min-w-0 space-y-1.5">
-                        {/* Stacked full-width route line with Showroom vs Warehouse icons */}
                         <div className="flex items-center gap-1.5 text-[14px] font-semibold text-slate-900 flex-wrap">
-                          <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
-                          <span>{order.toWarehouse?.name ?? "—"}</span>
-                          <span className="text-slate-400">←</span>
                           <LocationIconBox kind={order.fromWarehouse?.kind} size="xs" />
                           <span>{order.fromWarehouse?.name ?? "—"}</span>
+                          <span className="text-slate-400">→</span>
+                          <LocationIconBox kind={order.toWarehouse?.kind} size="xs" />
+                          <span>{order.toWarehouse?.name ?? "—"}</span>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] ${
                               onTheWay
                                 ? "border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]"
-                                : isBalance
-                                  ? "border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]"
-                                  : "border-slate-300 bg-[#F1F5F9] text-slate-700"
+                                : "border-slate-300 bg-[#F1F5F9] text-slate-700"
                             }`}
                           >
-                            {onTheWay ? "On the Way" : isBalance ? "Balance Left" : "New"}
+                            {onTheWay ? "On the Way" : "Waiting to Send"}
                           </span>
                           <span className="font-mono text-xs text-slate-600 whitespace-nowrap tabular-nums">
                             {order.orderNo}
                           </span>
+                          {order.assignedTo && (
+                            <span className="text-xs font-medium text-slate-700">
+                              · Assigned to {order.assignedTo.name}
+                            </span>
+                          )}
                         </div>
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
                         <div className="text-right">
                           <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                            {total} {isBalance ? "left" : total === 1 ? "unit" : "units"}
+                            {total} {total === 1 ? "unit" : "units"}
                           </p>
                           <p className="text-[11px] text-slate-500">
                             {formatCompactWhen(order.createdAt)}
@@ -725,16 +771,22 @@ export default function TransfersPage() {
         </>
       )}
 
-      {/* Sticky Thumb-Zone Bottom CTA: Request Stock */}
-      {data?.permissions.canCreate !== false && (
+      {/* Sticky Thumb-Zone Bottom Action Bar */}
+      {showBottomBar && (
         <div className="fixed above-nav left-0 right-0 z-40 border-t border-slate-200 bg-white px-4 py-3 pb-safe">
-          <div className="max-w-xl mx-auto">
+          <div className="max-w-xl mx-auto grid grid-cols-2 gap-2.5">
             <Link
-              href="/transfers/new"
-              className="w-full h-12 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              href="/transfers/new?mode=send"
+              className="h-12 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Request Stock</span>
+              <span>Send Stock</span>
+            </Link>
+            <Link
+              href={isManager ? "/transfers/new?mode=assign" : "/transfers/new?mode=bring"}
+              className="h-12 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <span>{isManager ? "Assign Transfer" : "Bring From"}</span>
             </Link>
           </div>
         </div>

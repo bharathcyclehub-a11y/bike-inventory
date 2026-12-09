@@ -77,6 +77,10 @@ export function AppSidebar({ className }: AppSidebarProps) {
   const expandedKeys = new Set<string>();
   for (const g of groups) {
     for (const node of g.items) {
+      if (node.key === "stock_management") {
+        expandedKeys.add(node.key);
+        continue;
+      }
       const override = overrides[node.key];
       const routeSaysOpen = node.children.some((c) => isActive(c.route!));
       if (override ?? routeSaysOpen) expandedKeys.add(node.key);
@@ -190,9 +194,15 @@ export function AppSidebar({ className }: AppSidebarProps) {
                     />
                   );
 
+                  const alwaysOpen = item.key === "stock_management";
+
                   return (
                     <div key={item.key}>
-                      {!item.route && hasChildren ? (
+                      {alwaysOpen ? (
+                        <div className="flex items-center gap-2.5 px-3 py-2 min-h-[40px] text-[13px] font-semibold text-[#d5dfed]">
+                          {label}
+                        </div>
+                      ) : !item.route && hasChildren ? (
                         <button
                           type="button"
                           onClick={() => toggle(item.key)}

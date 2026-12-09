@@ -97,10 +97,17 @@ const ENTRIES: Entry[] = [
     module: "bins",
   },
   {
+    href: "/settings/cycle-labels",
+    title: "Cycle Labels",
+    description: "100×50 / 40×30 roll size, same-cycle side-by-side copies, QR & service footer",
+    icon: "QrCode",
+    module: "settings",
+  },
+  {
     href: "/more/label-designer",
     title: "Label Designer",
-    description: "Barcode and shelf label layouts",
-    icon: "QrCode",
+    description: "Custom shelf barcode and MRP label layouts",
+    icon: "Barcode",
     module: "settings",
   },
   {

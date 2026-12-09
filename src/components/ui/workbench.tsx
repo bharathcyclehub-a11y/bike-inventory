@@ -19,15 +19,17 @@ export interface WorkbenchHeaderProps {
 }
 
 export function WorkbenchHeader({
-  eyebrow,
+  eyebrow: _eyebrow,
   title,
   badge,
-  subtitle,
+  subtitle: _subtitle,
   backHref,
   backLabel = "Back",
   actions,
   className,
 }: WorkbenchHeaderProps) {
+  void _eyebrow;
+  void _subtitle;
   return (
     <div className={cn("flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3", className)}>
       <div className="min-w-0">
@@ -40,22 +42,12 @@ export function WorkbenchHeader({
             <span>{backLabel}</span>
           </Link>
         )}
-        {eyebrow && (
-          <p className="text-[11px] font-bold uppercase tracking-[0.07em] text-[#526178] mb-1">
-            {eyebrow}
-          </p>
-        )}
         <div className="flex items-center gap-2.5 flex-wrap">
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#18283e] text-balance">
             {title}
           </h1>
           {badge}
         </div>
-        {subtitle && (
-          <p className="text-xs sm:text-sm text-[#526178] mt-1 leading-relaxed">
-            {subtitle}
-          </p>
-        )}
       </div>
 
       {actions && (

@@ -57,7 +57,7 @@ export default function ServiceRevenuePage() {
   return (
     <div>
       <div className="flex items-center gap-3 mb-4">
-        <Link href="/more" className="p-1"><ArrowLeft className="h-5 w-5 text-slate-600" /></Link>
+        <Link href="/" className="p-1"><ArrowLeft className="h-5 w-5 text-slate-600" /></Link>
         <div>
           <h1 className="text-lg font-bold text-slate-900">Service Revenue</h1>
           <p className="text-xs text-slate-500">Service invoice earnings</p>

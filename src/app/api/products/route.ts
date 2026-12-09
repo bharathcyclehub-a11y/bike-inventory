@@ -389,6 +389,7 @@ async function withCondition<T extends { id: string }>(rows: T[], scope?: UnitSc
 export async function POST(req: NextRequest) {
   try {
     await requireFeature("stock", "create");
+    await requireFeature("sku_management", "create");
     const body = await req.json();
     const data = productSchema.parse(body);
 

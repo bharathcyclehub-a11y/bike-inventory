@@ -131,7 +131,7 @@ export default function AlertsConfigPage() {
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Link
-            href="/more"
+            href="/"
             aria-label="Back"
             className="p-2 -ml-2 rounded-lg hover:bg-slate-100 focus-ring"
           >

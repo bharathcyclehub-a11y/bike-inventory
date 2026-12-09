@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  allowedDevOrigins: ["192.168.1.106", "*.168.1.106"],
 
   // Pin the workspace root. Without this, Next infers it from the nearest lockfile and picks
   // F:\bharath  Cycle\package-lock.json — the PARENT folder, which holds six sibling projects
