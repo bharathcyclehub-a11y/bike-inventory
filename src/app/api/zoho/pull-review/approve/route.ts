@@ -211,7 +211,12 @@ export async function POST(req: NextRequest) {
           // Dedup: skip if shipment already exists for this bill. Before the vendor is resolved,
           // so an already-imported bill never costs a Zoho contact read or creates a vendor.
           const existsShipment = await prisma.inboundShipment.findFirst({
-            where: { billNo: String(d.billNumber) },
+            where: {
+              OR: [
+                ...(preview.zohoId ? [{ zohoBillId: preview.zohoId }] : []),
+                { billNo: String(d.billNumber) },
+              ],
+            },
             select: { id: true, shipmentNo: true },
           });
           if (existsShipment) {
@@ -235,7 +240,15 @@ export async function POST(req: NextRequest) {
           if (vendorNotice) results.notices.push(vendorNotice);
 
           // Reuse existing VendorBill if it exists (e.g. from accounting import), or create new
-          const existingVB = await prisma.vendorBill.findFirst({ where: { billNo: String(d.billNumber) } });
+          const existingVB = await prisma.vendorBill.findFirst({
+            where: {
+              OR: [
+                ...(preview.zohoId ? [{ zohoBillId: preview.zohoId }] : []),
+                { vendorId: vendor.id, billNo: String(d.billNumber) },
+                { billNo: String(d.billNumber) },
+              ],
+            },
+          });
 
           const total = Number(d.total || 0);
           const balance = Number(d.balance || 0);

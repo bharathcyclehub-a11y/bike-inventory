@@ -99,15 +99,86 @@ export class InventoryClient extends IntegrationClient {
     sku: string;
     purchase_rate: number;
     rate?: number;
+    unit?: string;
+    account_id?: string;
+    purchase_account_id?: string;
+    inventory_account_id?: string;
+    hsn_or_sac?: string;
+    brand?: string;
+    category_id?: string;
+    vendor_id?: string;
+    track_serial_number?: boolean;
     item_type?: string;
     product_type?: string;
   }) {
-    return this.apiCall<{ item: { item_id: string; name: string; sku: string } }>(
+    return this.apiCall<{ item: { item_id: string; name: string; sku: string; track_serial_number?: boolean } }>(
       "POST",
       "/items",
       itemData,
       "items.create.inventory"
     );
+  }
+
+  async getItem(itemId: string) {
+    return this.apiCall<{ item?: Record<string, unknown> }>(
+      "GET",
+      `/items/${itemId}`,
+      undefined,
+      "items.get.inventory"
+    );
+  }
+
+  async updateItem(itemId: string, fields: Record<string, unknown>) {
+    return this.apiCall<{ item?: Record<string, unknown> }>(
+      "PUT",
+      `/items/${itemId}`,
+      fields,
+      "items.update.inventory"
+    );
+  }
+
+  /**
+   * Query Zoho Inventory for existing serial numbers on `itemId` matching `{prefix}-{N}`
+   * and return the highest trailing integer `N` (or `0` if none / endpoint unavailable).
+   */
+  async getLastSerialNumberForPrefix(itemId: string, prefix: string): Promise<number> {
+    if (!itemId || !prefix) return 0;
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^${escaped}-([0-9]+)$`, "i");
+    let maxNum = 0;
+
+    try {
+      for (let page = 1; page <= 5; page++) {
+        const res = await this.apiCall<{
+          serial_numbers?: Array<{ serial_number?: string; serialnumber?: string }>;
+          serialnumbers?: Array<{ serial_number?: string; serialnumber?: string }>;
+          page_context?: { has_more_page?: boolean };
+        }>(
+          "GET",
+          `/serialnumbers?item_id=${encodeURIComponent(itemId)}&page=${page}&per_page=200`,
+          undefined,
+          "serialnumbers.list.inventory"
+        );
+        const rows = res.serial_numbers || res.serialnumbers || [];
+        for (const row of rows) {
+          const val = (row.serial_number || row.serialnumber || "").trim();
+          const m = re.exec(val);
+          if (m) {
+            const n = Number.parseInt(m[1], 10);
+            if (Number.isFinite(n) && n > maxNum) maxNum = n;
+          }
+        }
+        if (!res.page_context?.has_more_page) break;
+      }
+    } catch (err) {
+      log.debug("serialnumbers lookup skipped", {
+        itemId,
+        prefix,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return maxNum;
   }
 
   // ─── Taxonomy reads (brands + categories) ──────────────────────────────────

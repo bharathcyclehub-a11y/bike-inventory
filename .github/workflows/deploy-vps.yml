@@ -1,14 +1,12 @@
 name: Deploy to VPS
 
-# ─── MANUAL ONLY, AND FROM main ONLY ─────────────────────────────────────────────────────
+# ─── AUTOMATIC ON main (PUSH / PR MERGE) + MANUAL DISPATCH ───────────────────────────────
 #
-# There is no `push:` trigger on purpose. This runs when a person clicks it:
+# Runs automatically whenever commits land on `main` (direct push or PR merge), and can also
+# be triggered manually:
 #   Actions ▸ "Deploy to VPS" ▸ Run workflow ▸ branch: main ▸ Run.
-# main is production. The first step of the build job refuses every other branch, so a run
-# started from `test` or a feature branch fails before anything is built, migrated or shipped.
-# Gap, accepted 12 Oct 2026: the dropdown runs the workflow file AS IT IS ON THE CHOSEN
-# BRANCH, so a branch cut before that step existed carries the old file without it.
-# See docs/implementation/pending/1210-test-branch-vercel-and-vps-main-plan.md §2.3.
+# main is production. The first step of the build job refuses every other branch, so a manual
+# run started from `test` or a feature branch fails before anything is built, migrated or shipped.
 #
 # Vercel is untouched by this file. Vercel is the test stage: it builds the `test` branch
 # only (vercel.json `git.deploymentEnabled`) with scripts/vercel-build.mjs; this is
@@ -132,6 +130,9 @@ name: Deploy to VPS
 #     the four required secrets and nothing else to set up.
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 # Two runs touching the same directory and the same database at once would interleave an

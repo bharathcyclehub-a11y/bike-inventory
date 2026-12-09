@@ -6,6 +6,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { categorySubtreeIds } from "@/lib/categories/tree";
+import { tokenizeProductText } from "@/lib/invoice-extraction/match-products";
 
 /**
  * Product typeahead, used by /purchase-orders/new and /stock-audit/brand-count.
@@ -43,6 +44,7 @@ export async function GET(req: NextRequest) {
     }
 
     const catIds = categoryId ? await categorySubtreeIds(prisma, categoryId) : null;
+    const qTokens = q.length >= 2 ? tokenizeProductText(q).slice(0, 5) : [];
 
     const products = await prisma.product.findMany({
       where: {
@@ -59,6 +61,15 @@ export async function GET(req: NextRequest) {
                     { brand: { name: { contains: q, mode: "insensitive" as const } } },
                     { category: { name: { contains: q, mode: "insensitive" as const } } },
                     { bin: { code: { contains: q, mode: "insensitive" as const } } },
+                    ...(qTokens.length >= 2
+                      ? [
+                          {
+                            AND: qTokens.map((tok) => ({
+                              name: { contains: tok, mode: "insensitive" as const },
+                            })),
+                          },
+                        ]
+                      : []),
                   ],
                 },
               ]

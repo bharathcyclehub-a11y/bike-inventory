@@ -41,6 +41,13 @@ const ENTRIES: Entry[] = [
     module: "zoho",
   },
   {
+    href: "/settings/product-sku",
+    title: "Product SKU",
+    description: "Set the next numeric SKU for new Zoho Books products",
+    icon: "Tag",
+    module: "settings",
+  },
+  {
     href: "/settings/ai",
     title: "AI",
     description: "Provider, model, API key, and token spend behind statement parsing and scanning",
