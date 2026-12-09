@@ -29,6 +29,8 @@ export type EndpointProviders = readonly ProviderKey[];
 const ALL: EndpointProviders = ["ZOHO_BOOKS", "ZOHO_INVENTORY", "ZAKYA_POS"];
 const BOOKS_ONLY: EndpointProviders = ["ZOHO_BOOKS"];
 const INVENTORY_ONLY: EndpointProviders = ["ZOHO_INVENTORY"];
+/** Item writes + serial reads: Zakya runs the same Inventory API (ZakyaClient extends InventoryClient). */
+const INVENTORY_AND_ZAKYA: EndpointProviders = ["ZOHO_INVENTORY", "ZAKYA_POS"];
 
 export interface EndpointSpec {
   /** Stable name used in logs. Never interpolated into a URL. */
@@ -200,7 +202,7 @@ export const ENDPOINTS = {
     key: "items.create.inventory",
     method: "POST",
     path: "/items",
-    providers: INVENTORY_ONLY,
+    providers: INVENTORY_AND_ZAKYA,
     owner: "InventoryClient.createItem",
     purpose:
       "Same path as Books, DIFFERENT payload — Inventory posts the object directly where Books wraps it in JSONString. A real difference between the two Zoho products, not an inconsistency to fix",
@@ -245,7 +247,7 @@ export const ENDPOINTS = {
     key: "items.get.inventory",
     method: "GET",
     path: "/items/{item_id}",
-    providers: INVENTORY_ONLY,
+    providers: INVENTORY_AND_ZAKYA,
     owner: "InventoryClient.getItem",
     purpose: "Read serial-tracking state and item metadata from Zoho Inventory",
   },
@@ -253,15 +255,15 @@ export const ENDPOINTS = {
     key: "items.update.inventory",
     method: "PUT",
     path: "/items/{item_id}",
-    providers: INVENTORY_ONLY,
+    providers: INVENTORY_AND_ZAKYA,
     owner: "InventoryClient.updateItem",
     purpose: "Enable track_serial_number or update item fields in Zoho Inventory",
   },
   "serialnumbers.list.inventory": {
     key: "serialnumbers.list.inventory",
     method: "GET",
-    path: "/serialnumbers?item_id&page&per_page",
-    providers: INVENTORY_ONLY,
+    path: "/items/serialnumbers?item_id&page&per_page",
+    providers: INVENTORY_AND_ZAKYA,
     owner: "InventoryClient.getLastSerialNumberForPrefix",
     purpose: "Read existing serial numbers for an item in Zoho Inventory to avoid collisions",
   },

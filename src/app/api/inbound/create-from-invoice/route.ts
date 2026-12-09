@@ -7,7 +7,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { getBooks, getInventory } from "@/lib/integrations";
+import { getBooks, getInventory, getZakya } from "@/lib/integrations";
 import { getStorage } from "@/lib/storage";
 import { buildKey } from "@/lib/storage/upload-policy";
 import { nextSequence } from "@/lib/sequence";
@@ -118,7 +118,17 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const [books, inventory] = await Promise.all([getBooks(), getInventory().catch(() => null)]);
+    const [books, inventory, zakya] = await Promise.all([
+      getBooks(),
+      getInventory().catch(() => null),
+      getZakya().catch(() => null),
+    ]);
+    // Serial-tracked cycles go through Zakya first. Same Zoho organization, but Zakya carries
+    // the PAID plan while Zoho Inventory reports FREE — and the free plan refuses serial
+    // tracking with code 9210 (production log, 9 Dec 2026). Zoho Inventory stays as a fallback
+    // for a setup where Zakya is not connected.
+    const serialClient = zakya ?? inventory;
+    const serialProvider = zakya ? "ZAKYA_POS" : "ZOHO_INVENTORY";
     if (!books) throw new ImportError("Zoho Books is not connected. Connect it in Settings → Integrations before syncing this invoice.", 409);
     const config = await prisma.integrationConfig.findUnique({
       where: { provider: "ZOHO_BOOKS" }, select: { organizationId: true },
@@ -288,8 +298,8 @@ export async function POST(req: NextRequest) {
             ? await prisma.brand.findUnique({ where: { id: li.brandId } }) : null);
           if (!brand) throw new ImportError(`Line ${index + 1}: choose a valid brand`);
 
-          if (wantsSerials && inventory) {
-            const created = await inventory.createItem({
+          if (wantsSerials && serialClient) {
+            const created = await serialClient.createItem({
               name: local?.name || li.name.trim(),
               sku,
               unit: body.unit!.trim(),
@@ -319,13 +329,14 @@ export async function POST(req: NextRequest) {
             itemId = created.item?.item_id || null;
           }
           if (!itemId) throw new ImportError(`Line ${index + 1}: Zoho did not return an item ID for ${sku}`, 502);
-        } else if (wantsSerials && inventory) {
-          // Best-effort: ensure existing Zoho Inventory item has serial tracking enabled.
-          const invDetail = await inventory.getItem(itemId).catch(() => null);
+        } else if (wantsSerials && serialClient) {
+          // Best-effort: ensure the existing Zoho item has serial tracking enabled.
+          const invDetail = await serialClient.getItem(itemId).catch(() => null);
           if (invDetail?.item && invDetail.item.track_serial_number !== true) {
-            await inventory.updateItem(itemId, { track_serial_number: true }).catch((err) => {
+            await serialClient.updateItem(itemId, { track_serial_number: true }).catch((err) => {
               log.warn("could not enable track_serial_number on existing Zoho item", {
                 itemId,
+                provider: serialProvider,
                 error: err instanceof Error ? err.message : String(err),
               });
             });
@@ -403,16 +414,16 @@ export async function POST(req: NextRequest) {
         li.serialNumbers = cleaned;
       } else {
         const prefix = serialPrefixFromSku(li.sku, li.productId);
-        const zohoMax = inventory
-          ? await inventory.getLastSerialNumberForPrefix(li.zohoItemId, prefix)
+        const zohoMax = serialClient
+          ? await serialClient.getLastSerialNumberForPrefix(li.zohoItemId, prefix)
           : 0;
         li.serialNumbers = await allocateProductSerialCodes(prisma, li.productId, li.quantity, zohoMax);
       }
     }
 
     const hasSerials = processed.some((p) => p.serialNumbers.length > 0);
-    const billClient = hasSerials && inventory ? inventory : books;
-    const zohoPushProvider = hasSerials && inventory ? "ZOHO_INVENTORY" : "ZOHO_BOOKS";
+    const billClient = hasSerials && serialClient ? serialClient : books;
+    const zohoPushProvider = hasSerials && serialClient ? serialProvider : "ZOHO_BOOKS";
 
     // Link an existing remote bill on retry, rather than posting it twice.
     const matches = await billClient.searchBills({ billNumber: invoiceNumber, vendorId: zohoVendorId });
@@ -432,7 +443,7 @@ export async function POST(req: NextRequest) {
         name: li.name.trim(), itemId: li.zohoItemId,
         quantity: li.quantity, rate: li.rate,
         gstPercent: li.gstPercent || 0, hsn: li.hsn || undefined,
-        serialNumbers: zohoPushProvider === "ZOHO_INVENTORY" && li.serialNumbers.length > 0
+        serialNumbers: zohoPushProvider !== "ZOHO_BOOKS" && li.serialNumbers.length > 0
           ? li.serialNumbers
           : undefined,
       })),
@@ -572,6 +583,14 @@ export async function POST(req: NextRequest) {
         : errorResponse(message, status);
     if (error instanceof ImportError) return withResolved(error.message, error.status);
     log.error("invoice import failed", { error: error instanceof Error ? error.message : String(error) });
+    // Zoho code 9210: the organization's plan (as seen through this connection) has no serial
+    // tracking. Say what to check instead of Zoho's upsell text.
+    if (error instanceof Error && /higher plan.*serial number tracking/i.test(error.message)) {
+      return withResolved(
+        "Zoho refused serial number tracking on this plan. Cycles are pushed through Zakya POS (paid plan) — check that Zakya POS is connected in Settings → Integrations, then try again.",
+        402
+      );
+    }
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
       return withResolved("The invoice, SKU, or Zoho bill is already linked. Reload Inbound and review the existing record.", 409);
     }

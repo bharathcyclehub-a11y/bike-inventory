@@ -55,7 +55,8 @@ interface PageContext {
 
 export class InventoryClient extends IntegrationClient {
   protected readonly provider: ProviderKey = "ZOHO_INVENTORY";
-  protected readonly apiBase = "https://www.zohoapis.in/inventory/v1";
+  // Typed `string`, not the literal: ZakyaClient extends this class with its own base URL.
+  protected readonly apiBase: string = "https://www.zohoapis.in/inventory/v1";
 
   /**
    * Fetch line items for many bills at once.
@@ -155,7 +156,9 @@ export class InventoryClient extends IntegrationClient {
           page_context?: { has_more_page?: boolean };
         }>(
           "GET",
-          `/serialnumbers?item_id=${encodeURIComponent(itemId)}&page=${page}&per_page=200`,
+          // `/items/serialnumbers`, not `/serialnumbers` — the latter answers code 5
+          // "Invalid URL Passed" (seen in production logs, 9 Dec 2026).
+          `/items/serialnumbers?item_id=${encodeURIComponent(itemId)}&page=${page}&per_page=200`,
           undefined,
           "serialnumbers.list.inventory"
         );
