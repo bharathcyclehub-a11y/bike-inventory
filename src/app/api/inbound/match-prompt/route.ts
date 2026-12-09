@@ -9,6 +9,7 @@ import {
   MATCH_PROMPT_SETTING_KEY,
   matchLineItemsToProducts,
 } from "@/lib/invoice-extraction/match-products";
+import { ensureRecentZohoCatalogSync } from "@/lib/zoho/catalog-sync";
 
 export async function GET() {
   try {
@@ -47,6 +48,9 @@ export async function PUT(req: NextRequest) {
       update: { value: additionalPrompt },
     });
 
+    if (Array.isArray(body?.lineNames) && body.lineNames.length > 0) {
+      await ensureRecentZohoCatalogSync(5);
+    }
     const matches = Array.isArray(body?.lineNames) && body.lineNames.length > 0
       ? await matchLineItemsToProducts(body.lineNames, body.vendorId || null)
       : null;

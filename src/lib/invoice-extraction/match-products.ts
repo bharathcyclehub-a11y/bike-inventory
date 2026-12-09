@@ -1,8 +1,20 @@
 import { prisma } from "@/lib/db";
 import { runAi, aiErrorKind } from "@/lib/ai";
 import { createLogger } from "@/lib/logger";
+import {
+  parseProductFingerprint,
+  compareProductFingerprints,
+  type ProductFingerprint,
+} from "./product-fingerprint";
 
 const log = createLogger("invoice-extraction:match-products");
+
+export {
+  parseProductFingerprint,
+  compareProductFingerprints,
+  formatCleanProductQuery,
+  expandSearchTokenSynonyms,
+} from "./product-fingerprint";
 
 export interface ProductCandidate {
   id: string;
@@ -17,64 +29,39 @@ export interface MatchedItemResult {
   matchStatus: "confirmed" | "uncertain" | "new";
 }
 
-const COLOR_AND_SPEC_SPLIT =
-  /(silver|black|yellow|blue|red|green|white|orange|grey|gray|pink|purple|matte|gloss)/gi;
-
 export const MATCH_PROMPT_SETTING_KEY = "INVOICE_PRODUCT_MATCH_PROMPT";
 
 export const DEFAULT_PRODUCT_MATCH_PROMPT = `You are an inventory matching expert for a bicycle retail & service business.
 Match each invoice item from the supplier with the best matching product from our existing catalog.
-Suppliers often abbreviate or format names differently (e.g., "DTR LITHIUM - RED (10190)" vs "EMotorad Doodle Red 10190", "DAUNTLESS21S29TYELLOWBLUE" vs "DAUNTLESS 29T MS YELLOW BLU").
+Suppliers often abbreviate or format names differently (e.g., "DTR LITHIUM - RED (10190)" vs "EMotorad Doodle Red 10190", "DAUNTLESS21S29TYELLOW BLUE" vs "DAUNTLESS 29T MS YELLOW BLU").
 
 Rules:
 1. Only match if you are confident it represents the SAME underlying product (model, wheel size, speed type, color/specification).
-2. Common equivalences: 21S/24S/27S/7S/8S = MS (Multi-Speed), Single Speed = SS, SLR = SILVER, BLK = BLACK, YLW = YELLOW, BLU = BLUE, GRY = GREY.
+2. Common equivalences: 21S/24S/27S/18S/7S/8S = MS (Multi-Speed), Single Speed / 1S = SS, SLR/SLV = SILVER, BLK = BLACK, YLW/YEL = YELLOW, BLU/BLE = BLUE, GRN = GREEN, GRY/GRAY = GREY, ORG = ORANGE, WHT = WHITE.
 3. Never match "OLD/..." second-hand products to new supplier invoice lines.
 4. If an invoice item has no true match in the catalog, set "matchedProductId": null.`;
 
 /**
- * Split product/invoice text into searchable tokens, handling concatenated supplier names
- * such as `DAUNTLESS27.5TSILVERBLACK` -> `["dauntless", "27.5", "silver", "black"]`.
+ * Split product/invoice text into normalized searchable tokens (preserving 21S->ms, 29T->29, BLU->blue).
  */
 export function tokenizeProductText(text: string): string[] {
-  const expanded = text
-    .replace(/([a-zA-Z])(\d)/g, "$1 $2")
-    .replace(/(\d)([a-zA-Z])/g, "$1 $2")
-    .replace(COLOR_AND_SPEC_SPLIT, " $1 ");
-  return expanded
-    .split(/[\s\-_/]+/)
-    .map((t) => t.trim().toLowerCase())
-    .filter((t) => t.length >= 2);
+  return parseProductFingerprint(text).allTokens;
 }
 
 function normalizeAlnum(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-const ABBREV_MAP: Array<[RegExp, string]> = [
-  [/\b(?:7|8|18|21|24|27)\s*s\b/gi, "ms"],
-  [/\bslr\b/gi, "silver"],
-  [/\bblk\b/gi, "black"],
-  [/\bylw\b/gi, "yellow"],
-  [/\bblu\b/gi, "blue"],
-  [/\bgrn\b/gi, "green"],
-  [/\bwht\b/gi, "white"],
-  [/\borg\b/gi, "orange"],
-  [/\bgry\b/gi, "grey"],
-  [/\bgray\b/gi, "grey"],
-];
-
-function normalizeWithAbbreviations(text: string): string {
-  let out = tokenizeProductText(text).join(" ");
-  for (const [re, full] of ABBREV_MAP) {
-    out = out.replace(re, full);
-  }
-  return out.replace(/[^a-z0-9]/g, "");
+interface IndexedCandidate extends ProductCandidate {
+  isVendorMatch: boolean;
+  alnum: string;
+  fp: ProductFingerprint;
 }
 
 /**
- * Matches extracted invoice line item names to existing products in DB
- * using exact SKU/name/space-stripped rules first, then semantic AI matching across top candidates.
+ * Fast, 100% local matching against the Zoho-synced BCH OPS `Product` catalog (zero Zoho API calls):
+ *   1. Exact SKU / exact normalized name / Structured Bicycle Fingerprint (`model + wheelSize + speed + colors`)
+ *   2. Per-line model-weighted candidate shortlist (top 12 per unmatched line) + AI semantic verification
  */
 export async function matchLineItemsToProducts(
   lineItemNames: string[],
@@ -83,32 +70,37 @@ export async function matchLineItemsToProducts(
   if (lineItemNames.length === 0) return [];
 
   try {
-    let vendorBrandIds: string[] = [];
-    if (vendorId) {
-      const brandVendors = await prisma.brandVendor.findMany({
-        where: { vendorId },
-        select: { brandId: true },
-      });
-      vendorBrandIds = brandVendors.map((bv) => bv.brandId);
-    }
-
-    // Load all active products (3 short columns) so generic tokens like "16" or "black"
-    // on large invoices never push exact matches out of a `take: 200` window.
-    // Exclude "OLD/..." second-hand items unless explicitly matched by SKU.
-    const [allActive, customPromptSetting] = await Promise.all([
+    const [brandVendors, allActive, brands, customPromptSetting] = await Promise.all([
+      vendorId
+        ? prisma.brandVendor.findMany({ where: { vendorId }, select: { brandId: true } })
+        : Promise.resolve([]),
       prisma.product.findMany({
         where: { status: "ACTIVE", NOT: { name: { startsWith: "OLD/", mode: "insensitive" } } },
-        select: { id: true, name: true, sku: true, reorderVendorId: true, brandId: true },
+        select: {
+          id: true,
+          name: true,
+          sku: true,
+          reorderVendorId: true,
+          brandId: true,
+          brand: { select: { name: true } },
+        },
       }),
+      prisma.brand.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
       prisma.appSetting.findUnique({
         where: { key: MATCH_PROMPT_SETTING_KEY },
         select: { value: true },
       }),
     ]);
+
+    const vendorBrandIds = brandVendors.map((bv) => bv.brandId);
+    const vendorBrandNames = brands
+      .filter((b) => vendorBrandIds.includes(b.id))
+      .map((b) => b.name);
     const additionalPrompt = customPromptSetting?.value?.trim() || "";
 
-    const candidates: Array<ProductCandidate & { isVendorMatch: boolean; alnum: string; expandedAlnum: string }> =
-      allActive.map((p) => ({
+    const candidateMap = new Map<string, IndexedCandidate>();
+    for (const p of allActive) {
+      candidateMap.set(p.id, {
         id: p.id,
         name: p.name,
         sku: p.sku,
@@ -116,18 +108,15 @@ export async function matchLineItemsToProducts(
           Boolean(vendorId && p.reorderVendorId === vendorId) ||
           vendorBrandIds.includes(p.brandId),
         alnum: normalizeAlnum(p.name),
-        expandedAlnum: normalizeWithAbbreviations(p.name),
-      }));
+        fp: parseProductFingerprint(p.name, [p.brand.name, ...vendorBrandNames]),
+      });
+    }
 
-    // Also check any exact 4-10 char SKU/code matches in line item names
-    const skuCandidates = lineItemNames
-      .map((name) => {
-        const match = name.match(/\b(10\d{3})\b/) || name.match(/\b([A-Z0-9]{4,10})\b/);
-        return match ? match[1] : null;
-      })
-      .filter((s): s is string => Boolean(s));
+    const candidates = Array.from(candidateMap.values());
+    const lineFps = lineItemNames.map((name) =>
+      parseProductFingerprint(name, vendorBrandNames)
+    );
 
-    // 2. Pre-process rule-based exact / space-stripped matches
     const results: MatchedItemResult[] = lineItemNames.map(() => ({
       matchedProductId: null,
       matchedProductName: null,
@@ -137,99 +126,120 @@ export async function matchLineItemsToProducts(
 
     const unmatchedIndices: number[] = [];
 
-    lineItemNames.forEach((lineName, idx) => {
+    for (let idx = 0; idx < lineItemNames.length; idx++) {
+      const lineName = lineItemNames[idx];
       const lowerLine = lineName.toLowerCase().trim();
+      if (!lowerLine) continue;
 
-      // Check exact SKU match in name
-      const skuMatch = skuCandidates.find((sku) =>
-        new RegExp(`\\b${sku}\\b`, "i").test(lineName)
-      );
-      if (skuMatch) {
-        const found = candidates.find((c) => c.sku.toLowerCase() === skuMatch.toLowerCase());
-        if (found) {
+      // 1a. Exact SKU code embedded in the invoice line name
+      const skuTokenMatch =
+        lineName.match(/\b([A-Z]{1,6}[0-9A-Z]*-\d{3,8})\b/i) ||
+        lineName.match(/\b(10\d{3})\b/);
+      if (skuTokenMatch) {
+        const targetSku = skuTokenMatch[1].toLowerCase();
+        const bySku = candidates.find((c) => c.sku.toLowerCase() === targetSku);
+        if (bySku) {
           results[idx] = {
-            matchedProductId: found.id,
-            matchedProductName: found.name,
-            matchedProductSku: found.sku,
+            matchedProductId: bySku.id,
+            matchedProductName: bySku.name,
+            matchedProductSku: bySku.sku,
             matchStatus: "confirmed",
           };
-          return;
+          continue;
         }
       }
 
-      // Check exact name match, space-stripped alnum match, or abbreviation-expanded match
+      // 1b. Exact name or space-stripped alphanumeric match
       const lineAlnum = normalizeAlnum(lineName);
-      const lineExpanded = normalizeWithAbbreviations(lineName);
-
-      const exact =
-        candidates.find((c) => c.name.toLowerCase().trim() === lowerLine || c.alnum === lineAlnum) ||
-        candidates.find((c) => c.expandedAlnum === lineExpanded);
-
-      if (exact) {
+      const exactAlnum = candidates.find(
+        (c) => c.name.toLowerCase().trim() === lowerLine || c.alnum === lineAlnum
+      );
+      if (exactAlnum) {
         results[idx] = {
-          matchedProductId: exact.id,
-          matchedProductName: exact.name,
-          matchedProductSku: exact.sku,
+          matchedProductId: exactAlnum.id,
+          matchedProductName: exactAlnum.name,
+          matchedProductSku: exactAlnum.sku,
           matchStatus: "confirmed",
         };
-        return;
+        continue;
       }
 
-      const prefixMatch = candidates.find((c) => {
-        const cLower = c.name.toLowerCase().trim();
-        return (cLower.length >= 5 && lowerLine.startsWith(cLower)) || (lowerLine.length >= 5 && cLower.startsWith(lowerLine));
-      });
+      // 1c. Order-independent Structured Bicycle Fingerprint match
+      //     (e.g. "DAUNTLESS21S29TYELLOW BLUE" === "DAUNTLESS 29T MS YELLOW BLU")
+      const qFp = lineFps[idx];
+      const exactFpHits: Array<{ c: IndexedCandidate; score: number }> = [];
+      for (const c of candidates) {
+        const cmp = compareProductFingerprints(qFp, c.fp, {
+          candidateSku: c.sku,
+          isVendorMatch: c.isVendorMatch,
+        });
+        if (cmp.exact) {
+          exactFpHits.push({ c, score: cmp.score });
+        }
+      }
 
-      if (prefixMatch) {
+      if (exactFpHits.length > 0) {
+        exactFpHits.sort((a, b) => b.score - a.score);
+        const best = exactFpHits[0];
+        const tiedSecond =
+          exactFpHits.length > 1 && best.score - exactFpHits[1].score <= 1;
         results[idx] = {
-          matchedProductId: prefixMatch.id,
-          matchedProductName: prefixMatch.name,
-          matchedProductSku: prefixMatch.sku,
-          matchStatus: "uncertain",
+          matchedProductId: best.c.id,
+          matchedProductName: best.c.name,
+          matchedProductSku: best.c.sku,
+          matchStatus: tiedSecond ? "uncertain" : "confirmed",
         };
-        return;
+        continue;
       }
 
       unmatchedIndices.push(idx);
-    });
+    }
 
-    // If all matched or no candidates available, return early
     if (unmatchedIndices.length === 0 || candidates.length === 0) {
       return results;
     }
 
-    // 3. AI Semantic Matching for remaining unmatched items — rank candidates by token overlap
-    const unmatchedTokens = new Set(
-      unmatchedIndices.flatMap((idx) => tokenizeProductText(lineItemNames[idx]))
-    );
-    const rankedCandidates = [...candidates]
-      .map((c) => {
-        const cTokens = tokenizeProductText(c.name);
-        let score = c.isVendorMatch ? 2 : 0;
-        for (const tok of cTokens) {
-          if (unmatchedTokens.has(tok)) score += 3;
-        }
-        return { c, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 100)
-      .map((x) => x.c);
+    // 2. Per-line model-weighted candidate shortlist + AI Semantic Matching
+    // Each unmatched line contributes its OWN top 12 candidates so common color/size words on
+    // a 25-line invoice can NEVER push a line's real model out of the candidate window.
+    const perLineShortlist = new Map<string, ProductCandidate>();
+    for (const idx of unmatchedIndices) {
+      const qFp = lineFps[idx];
+      const topForLine = candidates
+        .map((c) => ({
+          c,
+          score: compareProductFingerprints(qFp, c.fp, {
+            candidateSku: c.sku,
+            isVendorMatch: c.isVendorMatch,
+          }).score,
+        }))
+        .filter((x) => x.score >= 12)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 12);
 
-    if (rankedCandidates.length === 0) {
+      for (const { c } of topForLine) {
+        if (!perLineShortlist.has(c.id)) {
+          perLineShortlist.set(c.id, { id: c.id, name: c.name, sku: c.sku });
+        }
+      }
+    }
+
+    if (perLineShortlist.size === 0) {
       return results;
     }
 
     const unmatchedItems = unmatchedIndices.map((idx) => ({
       index: idx,
       name: lineItemNames[idx],
+      parsed: {
+        model: lineFps[idx].modelTokens.join(" "),
+        wheelSize: lineFps[idx].wheelSize,
+        speed: lineFps[idx].speed,
+        colors: lineFps[idx].colors,
+      },
     }));
 
-    const candidateList = rankedCandidates.map((c) => ({
-      id: c.id,
-      name: c.name,
-      sku: c.sku,
-    }));
+    const candidateList = Array.from(perLineShortlist.values()).slice(0, 160);
 
     const prompt = `${DEFAULT_PRODUCT_MATCH_PROMPT}
 ${additionalPrompt ? `\nAdditional Store / Supplier Matching Rules:\n${additionalPrompt}\n` : ""}
@@ -257,12 +267,13 @@ Return ONLY valid JSON.`;
       });
 
       const parsedMatches: Array<{ index: number; matchedProductId: string | null }> =
-        (aiResponse.json as any) || JSON.parse(aiResponse.text);
+        (aiResponse.json as Array<{ index: number; matchedProductId: string | null }>) ||
+        JSON.parse(aiResponse.text);
 
       if (Array.isArray(parsedMatches)) {
         for (const m of parsedMatches) {
           if (m.matchedProductId && typeof m.index === "number" && results[m.index]) {
-            const matchedProd = candidates.find((c) => c.id === m.matchedProductId);
+            const matchedProd = candidateMap.get(m.matchedProductId);
             if (matchedProd) {
               results[m.index] = {
                 matchedProductId: matchedProd.id,

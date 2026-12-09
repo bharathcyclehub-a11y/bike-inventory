@@ -174,15 +174,15 @@ export function BinLabelSheet({
           : label.barcode
             ? `<img src="${label.barcode}" alt="${escapeHtml(label.barcodeText)}" />`
             : `<div class="nobarcode">${escapeHtml(label.barcodeText)}</div>`;
-        const loc = [label.floor ? `Fl ${label.floor}` : null, label.zone]
-          .filter(Boolean)
-          .join(" · ");
+        // Bins carry one name (= code) and a floor now; zone / directions are no longer printed.
+        const loc = label.floor ? `Fl ${label.floor}` : "";
+        const showName = label.name && label.name.trim().toUpperCase() !== label.code.toUpperCase();
         return (
           `<div class="label">` +
           `<div class="wh">${escapeHtml(label.warehouseName)}${loc ? ` · ${escapeHtml(loc)}` : ""}</div>` +
           img +
           `<div class="code">${escapeHtml(label.code)}</div>` +
-          `<div class="name">${escapeHtml(label.name)}</div>` +
+          (showName ? `<div class="name">${escapeHtml(label.name)}</div>` : "") +
           `<div class="rule">${escapeHtml(label.ruleSummary)}</div>` +
           `</div>`
         );

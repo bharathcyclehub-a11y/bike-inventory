@@ -131,21 +131,21 @@ export async function POST(req: NextRequest) {
         const extractedSku = skuMatch ? skuMatch[1] : undefined;
 
         let localProduct = li.matchedProductId
-          ? await prisma.product.findUnique({
-              where: { id: li.matchedProductId },
+          ? await prisma.product.findFirst({
+              where: { id: li.matchedProductId, status: "ACTIVE" },
               select: { id: true, sku: true, name: true, zohoItemId: true },
             })
           : null;
 
         if (!localProduct && extractedSku) {
           localProduct = await prisma.product.findFirst({
-            where: { sku: { equals: extractedSku, mode: "insensitive" } },
+            where: { status: "ACTIVE", sku: { equals: extractedSku, mode: "insensitive" } },
             select: { id: true, sku: true, name: true, zohoItemId: true },
           });
         }
         if (!localProduct) {
           localProduct = await prisma.product.findFirst({
-            where: { name: { equals: li.name.trim(), mode: "insensitive" } },
+            where: { status: "ACTIVE", name: { equals: li.name.trim(), mode: "insensitive" } },
             select: { id: true, sku: true, name: true, zohoItemId: true },
           });
         }

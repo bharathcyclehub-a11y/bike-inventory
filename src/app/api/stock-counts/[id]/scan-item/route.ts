@@ -278,7 +278,7 @@ export async function POST(
     let product =
       unit?.product ??
       (await prisma.product.findFirst({
-        where: { sku: { equals: rawCode, mode: "insensitive" } },
+        where: { status: "ACTIVE", sku: { equals: rawCode, mode: "insensitive" } },
         select: productSelect,
       }));
 

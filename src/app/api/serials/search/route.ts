@@ -50,6 +50,7 @@ export async function GET(req: NextRequest) {
       }),
       prisma.product.findMany({
         where: {
+          status: "ACTIVE",
           OR: [
             { sku: { contains: cleanCode, mode: "insensitive" } },
             { name: { contains: cleanCode, mode: "insensitive" } },
