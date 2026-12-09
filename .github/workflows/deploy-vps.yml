@@ -4,6 +4,7 @@ name: Deploy to VPS
 #
 # Runs automatically whenever commits land on `main` (direct push or PR merge), and can also
 # be triggered manually:
+
 #   Actions ▸ "Deploy to VPS" ▸ Run workflow ▸ branch: main ▸ Run.
 # main is production. The first step of the build job refuses every other branch, so a manual
 # run started from `test` or a feature branch fails before anything is built, migrated or shipped.
