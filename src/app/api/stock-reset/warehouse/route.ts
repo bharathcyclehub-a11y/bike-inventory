@@ -16,7 +16,7 @@ const log = createLogger("stock-reset:warehouse");
 const bodySchema = z.object({
   warehouseId: z.string().min(1, "Choose a warehouse"),
   confirm: z.literal("RESET_STOCK", { error: "Type RESET_STOCK to confirm" }),
-  wipeAuditHistory: z.boolean().optional().default(false),
+  wipeAuditHistory: z.boolean().optional().default(true),
 });
 
 /**
@@ -65,6 +65,11 @@ export async function POST(req: NextRequest) {
           select: { productId: true, quantity: true, reservedQuantity: true },
         });
 
+        // Delete unarrived pre-generated EXPECTED stickers in this warehouse so no ghost labels remain
+        const expectedRemoved = await tx.inventoryUnit.deleteMany({
+          where: { warehouseId, status: "EXPECTED" },
+        });
+
         // Units first: retiring them recounts their bins, and the blanket zero below then
         // clears what untracked products had typed into those bins.
         const units = await tx.inventoryUnit.findMany({
@@ -72,6 +77,16 @@ export async function POST(req: NextRequest) {
           select: { id: true, productId: true },
         });
         const unitsReset = await retireUnits(tx, units.map((u) => u.id), "RESET");
+
+        // Clear any leftover priority unit holds and floor delivery reservations pointing to this warehouse
+        await tx.inventoryUnit.updateMany({
+          where: { warehouseId, OR: [{ reservedForDeliveryId: { not: null } }, { reservedAt: { not: null } }] },
+          data: { reservedForDeliveryId: null, reservedAt: null },
+        });
+        await tx.delivery.updateMany({
+          where: { warehouseId, stockReservedAt: { not: null } },
+          data: { stockReservedAt: null },
+        });
 
         const binStock = await tx.binStock.updateMany({
           where: { bin: { warehouseId }, quantity: { not: 0 } },
@@ -157,6 +172,25 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        // Reconcile ANY global Product.currentStock / reservedStock drift (e.g. legacy imported
+        // products that had currentStock > 0 with zero StockLevel rows anywhere) so stock totals
+        // always equal SUM(StockLevel.quantity) after a reset.
+        const driftedProductsFixed = await tx.$executeRaw`
+          UPDATE "Product" p
+          SET "currentStock" = s.qty, "reservedStock" = s.reserved, "updatedAt" = NOW()
+          FROM (
+            SELECT p2.id,
+                   COALESCE(SUM(sl.quantity), 0)::int AS qty,
+                   COALESCE(SUM(sl."reservedQuantity"), 0)::int AS reserved
+            FROM "Product" p2
+            LEFT JOIN "StockLevel" sl ON sl."productId" = p2.id
+            GROUP BY p2.id
+            HAVING p2."currentStock" <> COALESCE(SUM(sl.quantity), 0)::int
+                OR p2."reservedStock" <> COALESCE(SUM(sl."reservedQuantity"), 0)::int
+          ) s
+          WHERE p.id = s.id
+        `;
+
         const summary = {
           warehouseId,
           warehouse: warehouse.name,
@@ -166,6 +200,8 @@ export async function POST(req: NextRequest) {
           stockLevelRows: zeroed.count,
           binStockRows: binStock.count,
           unitRecordsReset: unitsReset,
+          expectedUnitsRemoved: expectedRemoved.count,
+          driftedProductsFixed: Number(driftedProductsFixed),
           openAuditsCleared,
           approvedAuditsCleared,
           auditsCleared: auditIds.length,

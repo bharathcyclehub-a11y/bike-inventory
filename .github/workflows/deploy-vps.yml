@@ -400,7 +400,7 @@ jobs:
           echo "ENV_FILE carried $old NEXTAUTH_URL line(s); .env gets NEXTAUTH_URL=$APP_URL"
 
           sshpass -e ssh -p "$SSH_PORT" "$VPS_USER@$VPS_HOST" \
-            "umask 077 && cat > '$DEPLOY_PATH/.env'" < env.deploy
+            "umask 077 && cat > '$DEPLOY_PATH/.env' && if [ \"\$(id -u)\" = 0 ]; then chown \"\$(stat -c '%U:%G' '$DEPLOY_PATH')\" '$DEPLOY_PATH/.env'; fi" < env.deploy
           rm -f env.deploy
 
           echo "wrote $DEPLOY_PATH/.env (mode 600)"
@@ -461,6 +461,10 @@ jobs:
           fi
 
           npx prisma generate
+          if [ "$(id -u)" = 0 ]; then
+            OWNER_GROUP=$(stat -c '%U:%G' "$DEPLOY_PATH")
+            chown -R "$OWNER_GROUP" node_modules .deploy-lock-hash 2>/dev/null || true
+          fi
           REMOTE
 
       # GATE 2 — the database. `migrate status` exits non-zero when migrations are pending,
@@ -609,7 +613,7 @@ jobs:
           echo "ENV_FILE carried $old NEXTAUTH_URL line(s); .env gets NEXTAUTH_URL=$APP_URL"
 
           sshpass -e ssh -p "$SSH_PORT" "$VPS_USER@$VPS_HOST" \
-            "umask 077 && cat > '$DEPLOY_PATH/.env'" < env.deploy
+            "umask 077 && cat > '$DEPLOY_PATH/.env' && if [ \"\$(id -u)\" = 0 ]; then chown \"\$(stat -c '%U:%G' '$DEPLOY_PATH')\" '$DEPLOY_PATH/.env'; fi" < env.deploy
           rm -f env.deploy
 
           echo "wrote $DEPLOY_PATH/.env (mode 600)"
@@ -654,7 +658,7 @@ jobs:
             "$VPS_USER@$VPS_HOST:$DEPLOY_PATH/"
 
           sshpass -e ssh -p "$SSH_PORT" "$VPS_USER@$VPS_HOST" \
-            "chmod -R a+rX '$DEPLOY_PATH/.next' '$DEPLOY_PATH/public'"
+            "chmod -R a+rX '$DEPLOY_PATH/.next' '$DEPLOY_PATH/public' && if [ \"\$(id -u)\" = 0 ]; then chown -R \"\$(stat -c '%U:%G' '$DEPLOY_PATH')\" '$DEPLOY_PATH/.next' '$DEPLOY_PATH/public' '$DEPLOY_PATH/prisma' '$DEPLOY_PATH/package.json' '$DEPLOY_PATH/package-lock.json' '$DEPLOY_PATH/next.config.ts' '$DEPLOY_PATH/tsconfig.json'; fi"
 
       - name: Install dependencies on the VPS (only if the lockfile changed)
         env:
@@ -681,6 +685,10 @@ jobs:
           fi
 
           npx prisma generate
+          if [ "$(id -u)" = 0 ]; then
+            OWNER_GROUP=$(stat -c '%U:%G' "$DEPLOY_PATH")
+            chown -R "$OWNER_GROUP" node_modules .deploy-lock-hash 2>/dev/null || true
+          fi
           REMOTE
 
       # pm2 in FORK mode — one process, no cluster. Fork is pm2's default, so the absence of
@@ -703,6 +711,50 @@ jobs:
             "DEPLOY_PATH='$DEPLOY_PATH' PM2_APP_NAME='$PM2_APP_NAME' APP_PORT='$APP_PORT' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "$DEPLOY_PATH"
+
+          APP_USER=$(stat -c '%U' "$DEPLOY_PATH")
+          if [ "$APP_USER" = "root" ] && id -u deploy >/dev/null 2>&1; then
+            APP_USER="deploy"
+            chown -R deploy:deploy "$DEPLOY_PATH"
+          fi
+
+          # If VPS_USER connected as root while the app belongs to a non-root service user
+          # (e.g. `deploy`), remove any accidental root-owned PM2 duplicate that would fight
+          # for APP_PORT and run PM2 strictly inside APP_USER's daemon (`/home/$APP_USER/.pm2`).
+          if [ "$(id -u)" = 0 ] && [ "$APP_USER" != "root" ]; then
+            if pm2 describe "$PM2_APP_NAME" >/dev/null 2>&1; then
+              echo "removing stray root-owned pm2 entry '$PM2_APP_NAME' so '$APP_USER' owns port $APP_PORT"
+              pm2 delete "$PM2_APP_NAME" >/dev/null 2>&1 || true
+              pm2 save >/dev/null 2>&1 || true
+            fi
+
+            echo "restarting '$PM2_APP_NAME' under user '$APP_USER' on port $APP_PORT"
+            sudo -u "$APP_USER" -i env \
+              DEPLOY_PATH="$DEPLOY_PATH" \
+              PM2_APP_NAME="$PM2_APP_NAME" \
+              APP_PORT="$APP_PORT" \
+              bash -s <<'AS_OWNER'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+          set -a
+          . ./.env
+          set +a
+          export NODE_ENV=production
+          export PORT="$APP_PORT"
+
+          if pm2 describe "$PM2_APP_NAME" > /dev/null 2>&1; then
+            echo "restarting the existing pm2 process ($USER) on port $PORT"
+            pm2 restart "$PM2_APP_NAME" --update-env
+          else
+            echo "first run — starting pm2 ($USER) in fork mode on port $PORT"
+            pm2 start npm --name "$PM2_APP_NAME" --cwd "$DEPLOY_PATH" -- run start
+          fi
+
+          pm2 save
+          pm2 list
+          AS_OWNER
+            exit 0
+          fi
 
           set -a
           . ./.env
@@ -771,6 +823,26 @@ jobs:
               exit 1
               ;;
           esac
+
+          # Verify every `/_next/static/...` CSS & JS asset referenced by /login actually returns
+          # HTTP 200. Catches stale Next.js in-memory manifest mismatches (e.g. if PM2 failed to
+          # reload after `.next` changed on disk).
+          login_html=$(curl -sL --max-time 10 "http://127.0.0.1:${APP_PORT}/login" || true)
+          assets=$(printf '%s' "$login_html" | grep -oE '/_next/static/[^"'\''[:space:]>\\]+' | sort -u || true)
+          if [ -z "$assets" ]; then
+            echo "::error::/login returned no /_next/static/ assets — app did not render expected Next.js HTML."
+            exit 1
+          fi
+          asset_count=0
+          for asset in $assets; do
+            acode=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${APP_PORT}${asset}" || echo 000)
+            if [ "$acode" != "200" ]; then
+              echo "::error::static asset ${asset} returned HTTP ${acode} (expected 200) — running process does not match .next on disk."
+              exit 1
+            fi
+            asset_count=$((asset_count + 1))
+          done
+          echo "verified ${asset_count} static CSS/JS/font assets on /login — all HTTP 200"
           REMOTE
 
       # LAST. This is what gate 1 of the next run diffs against, so it is written only after
@@ -787,6 +859,6 @@ jobs:
 
           printf '%s\n' "${{ github.sha }}" | \
             sshpass -e ssh -p "$SSH_PORT" "$VPS_USER@$VPS_HOST" \
-              "cat > '$DEPLOY_PATH/.deploy-sha'"
+              "cat > '$DEPLOY_PATH/.deploy-sha' && if [ \"\$(id -u)\" = 0 ]; then chown \"\$(stat -c '%U:%G' '$DEPLOY_PATH')\" '$DEPLOY_PATH/.deploy-sha'; fi"
 
           echo "recorded ${{ github.sha }} as the deployed commit"

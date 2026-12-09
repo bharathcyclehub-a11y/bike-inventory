@@ -5,7 +5,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { deductAnywhere, addAnywhere } from "@/lib/stock-location";
+import { deductAnywhere, addAnywhere, recomputeCurrentStock } from "@/lib/stock-location";
 import { retireUnits, FINAL_UNIT_STATUSES } from "@/lib/units";
 import { createLogger } from "@/lib/logger";
 
@@ -27,20 +27,6 @@ export async function DELETE(req: NextRequest) {
     let unitsRetired = 0;
 
     if (reverseStock) {
-      // ── REVERSE IN CHUNKS, EACH ITS OWN TRANSACTION (plan 1709, P4) ──
-      //
-      // This ran on the root client with no transaction: a failure half-way left some
-      // reversals applied and the rest not, and a re-run reversed the first half again.
-      //
-      // Now each chunk of 100 ledger rows is one transaction that (1) reverses the stock,
-      // (2) retires the units those inwards created as RESET — history kept, bins recounted —
-      // and (3) DELETES the rows it reversed. Because the delete commits with the reversal, a
-      // failure rolls back only its own chunk and a re-run picks up exactly where it stopped:
-      // a row is never reversed twice.
-      //
-      // Reversing an INWARD takes units out; reversing an OUTWARD puts them back. Neither
-      // records the warehouse it touched, so both go through the "anywhere" helpers — see
-      // their notes in stock-location.ts.
       for (;;) {
         const chunk = await prisma.inventoryTransaction.findMany({
           where: VERIFIED_ZOHO,
@@ -55,7 +41,19 @@ export async function DELETE(req: NextRequest) {
             let retired = 0;
             for (const txn of chunk) {
               if (txn.type === "INWARD") {
-                await deductAnywhere(tx, txn.productId, txn.quantity);
+                // Clamp deduction to actual remaining StockLevel sum so post-reset (0 stock)
+                // cleanups never fail with "Insufficient stock Available: 0".
+                const agg = await tx.stockLevel.aggregate({
+                  where: { productId: txn.productId },
+                  _sum: { quantity: true },
+                });
+                const available = Math.max(0, agg._sum.quantity ?? 0);
+                const toDeduct = Math.min(txn.quantity, available);
+                if (toDeduct > 0) {
+                  await deductAnywhere(tx, txn.productId, toDeduct);
+                } else {
+                  await recomputeCurrentStock(tx, txn.productId);
+                }
                 const units = await tx.inventoryUnit.findMany({
                   where: { sourceTransactionId: txn.id, status: { notIn: FINAL_UNIT_STATUSES } },
                   select: { id: true },
@@ -77,15 +75,42 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    // Delete all Zoho transactions
+    // Delete all remaining Zoho transactions (InventoryUnit.sourceTransactionId is onDelete: SetNull)
     const zohoTransactions = await prisma.inventoryTransaction.deleteMany({
       where: { notes: { contains: "[ZOHO]" } },
     });
 
-    // Delete vendor bills
-    const zohoBills = await prisma.vendorBill.deleteMany({
-      where: { billNo: { not: "" } },
-    });
+    // Safely delete unpaid vendor bills by unlinking nullable FKs first so Postgres never throws P2003
+    const zohoBills = await prisma.$transaction(
+      async (tx) => {
+        const unpaidBills = await tx.vendorBill.findMany({
+          where: { billNo: { not: "" }, payments: { none: {} } },
+          select: { id: true },
+        });
+        const billIds = unpaidBills.map((b) => b.id);
+        if (billIds.length === 0) return { count: 0 };
+
+        await tx.inboundShipment.updateMany({
+          where: { vendorBillId: { in: billIds } },
+          data: { vendorBillId: null },
+        });
+        await tx.vendorIssue.updateMany({
+          where: { billId: { in: billIds } },
+          data: { billId: null },
+        });
+        await tx.bankTransaction.updateMany({
+          where: { suggestedBillId: { in: billIds } },
+          data: { suggestedBillId: null },
+        });
+        await tx.brandLedgerEntry.updateMany({
+          where: { billId: { in: billIds } },
+          data: { billId: null },
+        });
+
+        return tx.vendorBill.deleteMany({ where: { id: { in: billIds } } });
+      },
+      { timeout: 45_000 }
+    );
 
     // Clean up pull previews and logs
     const previews = await prisma.zohoPullPreview.deleteMany({});
@@ -101,7 +126,6 @@ export async function DELETE(req: NextRequest) {
 
     return successResponse({
       deleted: {
-        // The reversed rows were deleted chunk by chunk, with their reversal.
         transactions: zohoTransactions.count + stockReversals,
         vendorBills: zohoBills.count,
         previews: previews.count,
@@ -131,7 +155,6 @@ export async function GET() {
       where: VERIFIED_ZOHO,
     });
 
-    // The units a reversing cleanup would retire, and the bins whose stock it would recount.
     const unitScope = {
       status: { notIn: FINAL_UNIT_STATUSES },
       sourceTransaction: { type: "INWARD" as const, ...VERIFIED_ZOHO },
@@ -145,7 +168,7 @@ export async function GET() {
       }),
     ]);
 
-    const vendorBills = await prisma.vendorBill.count();
+    const vendorBills = await prisma.vendorBill.count({ where: { payments: { none: {} } } });
     const previews = await prisma.zohoPullPreview.count();
 
     return successResponse({

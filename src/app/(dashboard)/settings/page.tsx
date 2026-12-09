@@ -117,6 +117,14 @@ const ENTRIES: Entry[] = [
     icon: "MessageSquare",
     module: "whatsapp_templates",
   },
+  {
+    href: "/settings/data-reset",
+    title: "Clear Operational Data",
+    description: "Admin blank-slate reset for test stock, serial stickers, audits, inwards, transfers, and POs",
+    icon: "RotateCcw",
+    module: "settings",
+    action: "edit",
+  },
 ];
 
 export default function SettingsPage() {

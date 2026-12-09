@@ -43,8 +43,13 @@ body {
   overscroll-behavior-y: contain;
 }
 
-h1, h2, h3 {
-  text-wrap: balance;
+/* Must live in the base layer: an unlayered rule beats every Tailwind utility, so
+   `text-wrap: balance` (which resets text-wrap-mode to `wrap`) silently cancelled
+   `truncate` / `whitespace-nowrap` on headings and broke names one word per line. */
+@layer base {
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
 }
 
 /* PWA safe area padding */

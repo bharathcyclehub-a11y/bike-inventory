@@ -256,6 +256,17 @@ function WarehouseResetCard({ onResetDone }: { onResetDone: () => void }) {
               </Link>
             </div>
           )}
+          <div className="pt-2 border-t border-red-200/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-600">
+              Need to clear all warehouses, stickers, audits, inwards, transfers &amp; POs at once?
+            </span>
+            <Link
+              href="/settings/data-reset"
+              className="font-bold text-red-700 hover:text-red-800 underline"
+            >
+              Open Admin Clear Operational Data →
+            </Link>
+          </div>
         </div>
       )}
     </div>
@@ -769,9 +780,13 @@ export default function StockAuditPage() {
     return true;
   });
 
-  const handleDeleteDraft = async (auditId: string, label: string) => {
+  const handleDeleteDraft = async (auditId: string, label: string, status?: string) => {
     if (deletingAuditId) return;
-    if (!window.confirm(`Delete unapproved stock audit "${label}"?`)) return;
+    const promptText =
+      status === "APPROVED"
+        ? `Delete approved stock audit record "${label}"? (Current live stock levels will remain unchanged; use Reset Warehouse Stock to zero stock.)`
+        : `Delete stock audit "${label}"?`;
+    if (!window.confirm(promptText)) return;
     setDeletingAuditId(auditId);
     const { error } = await apiTry(`/api/stock-counts/${auditId}`, { method: "DELETE" });
     setDeletingAuditId(null);
@@ -1640,7 +1655,7 @@ export default function StockAuditPage() {
 
                 const mayDeleteHere =
                   Boolean(payload.permissions.canDelete) &&
-                  a.status !== "APPROVED" &&
+                  (a.status !== "APPROVED" || payload.permissions.canResetWarehouse) &&
                   (a.status !== "COMPLETED" || payload.permissions.canApprove);
 
                 return (
@@ -1738,9 +1753,9 @@ export default function StockAuditPage() {
                             type="button"
                             disabled={deletingAuditId === a.id}
                             onClick={() =>
-                              void handleDeleteDraft(a.id, a.countNo ?? displayTitle)
+                              void handleDeleteDraft(a.id, a.countNo ?? displayTitle, a.status)
                             }
-                            aria-label={`Delete unapproved audit ${a.countNo ?? displayTitle}`}
+                            aria-label={`Delete audit ${a.countNo ?? displayTitle}`}
                             className="relative z-10 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] rounded-lg border border-slate-200 bg-white hover:border-red-200 hover:bg-red-50 text-slate-400 hover:text-red-600 inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />

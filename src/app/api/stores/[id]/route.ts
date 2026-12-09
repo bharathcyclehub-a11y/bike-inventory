@@ -87,27 +87,29 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
             warehouses: true,
             users: true,
             countEvents: true,
+            agentHeartbeats: true,
             analyticsDevices: true,
             deliveries: true,
             stockCounts: true,
             expenses: true,
+            transfersFrom: true,
+            transfersTo: true,
           },
         },
       },
     });
     if (!store) return errorResponse("Store not found", 404);
 
+    const storeTransfers = store._count.transfersFrom + store._count.transfersTo;
     const blockers: string[] = [];
     if (store._count.warehouses) blockers.push(`${store._count.warehouses} warehouse(s)`);
     if (store._count.countEvents) blockers.push(`${store._count.countEvents} footfall event(s)`);
+    if (store._count.agentHeartbeats) blockers.push(`${store._count.agentHeartbeats} device heartbeat(s)`);
     if (store._count.analyticsDevices) blockers.push(`${store._count.analyticsDevices} counting device(s)`);
-    // Both added by MIG-1a as Restrict foreign keys. Without them on this list the database
-    // still refuses the delete, but with a constraint-violation string instead of the
-    // sentence this route exists to produce.
     if (store._count.deliveries) blockers.push(`${store._count.deliveries} delivery/deliveries`);
     if (store._count.stockCounts) blockers.push(`${store._count.stockCounts} stock audit(s)`);
-    // Expense.storeId is Restrict too (plan 1210-expense-store, A3) — same reason as above.
     if (store._count.expenses) blockers.push(`${store._count.expenses} expense(s)`);
+    if (storeTransfers) blockers.push(`${storeTransfers} transfer order(s)`);
     // Users are NOT a blocker: User.storeId is SetNull, so deleting a store unassigns staff
     // rather than destroying them. Mentioned in the message so the effect is not a surprise.
 
