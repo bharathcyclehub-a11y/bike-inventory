@@ -52,7 +52,7 @@ async function resolveZohoVendorId(
  * serial numbers) cleanly to Zoho/Zakya and persist the exact push outcome on `InboundShipment`.
  *
  * Strategy:
- * 1. Prefer serial-capable client (`ZOHO_INVENTORY` else `ZAKYA_POS`), falling back to `ZOHO_BOOKS`
+ * 1. Prefer serial-capable client (`ZAKYA_POS` else `ZOHO_INVENTORY`), falling back to `ZOHO_BOOKS`
  *    when only Books is connected.
  * 2. Check for duplicate existing bill number first so a retry links cleanly instead of failing.
  * 3. Persist `zohoPushStatus`, `zohoPushProvider`, `zohoBillId`, `zohoBillNumber`, and any
@@ -100,7 +100,9 @@ export async function pushInboundShipmentToZoho(
     };
   }
 
-  // Prefer Zoho Inventory -> Zakya POS (serial-capable), else Zoho Books.
+  // Prefer Zakya POS -> Zoho Inventory (serial-capable), else Zoho Books. Zakya first: same Zoho
+  // organization, but its plan is PAID while Zoho Inventory's is FREE, and the free plan refuses
+  // serial numbers with code 9210 (9 Dec 2026).
   const [invClient, zakyaClient, booksClient] = await Promise.all([
     getInventory(),
     getZakya(),
@@ -109,12 +111,12 @@ export async function pushInboundShipmentToZoho(
 
   let client: IntegrationClient | null = null;
   let provider: ProviderKey | null = null;
-  if (invClient) {
-    client = invClient;
-    provider = "ZOHO_INVENTORY";
-  } else if (zakyaClient) {
+  if (zakyaClient) {
     client = zakyaClient;
     provider = "ZAKYA_POS";
+  } else if (invClient) {
+    client = invClient;
+    provider = "ZOHO_INVENTORY";
   } else if (booksClient) {
     client = booksClient;
     provider = "ZOHO_BOOKS";
