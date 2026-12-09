@@ -179,6 +179,7 @@ export async function POST(req: NextRequest) {
         sku: string;
         productName: string;
         wantsSerials: boolean;
+        zohoSerialTracked: boolean;
         serialNumbers: string[];
       }
     > = [];
@@ -188,9 +189,14 @@ export async function POST(req: NextRequest) {
 
     for (const [index, li] of body.lineItems.entries()) {
       const local = li.matchedProductId
-        ? await prisma.product.findUnique({ where: { id: li.matchedProductId }, include: { brand: true } })
+        ? await prisma.product.findFirst({
+            where: { id: li.matchedProductId, status: "ACTIVE" },
+            include: { brand: true },
+          })
         : null;
-      if (li.matchedProductId && !local) throw new ImportError(`Line ${index + 1}: matched product no longer exists`, 409);
+      if (li.matchedProductId && !local) {
+        throw new ImportError(`Line ${index + 1}: matched product is inactive or no longer exists. Re-match the line first.`, 409);
+      }
       if (local) preloadedProducts.set(local.id, local);
 
       if (!local?.zohoItemId) {
@@ -271,6 +277,9 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        let zohoSerialTracked = false;
+        let createdNewSkuNum: number | null = null;
+
         if (!itemId) {
           const skuNumMatch = /^(?:[A-Z0-9]+-)?([1-9][0-9]*)$/i.exec(sku);
           if (!skuNumMatch) {
@@ -284,15 +293,7 @@ export async function POST(req: NextRequest) {
             const skuOwner = await prisma.product.findUnique({ where: { sku }, select: { id: true, name: true } });
             if (skuOwner) throw new ImportError(`Line ${index + 1}: SKU ${sku} already belongs to local product ${skuOwner.name}`, 409);
             if (!li.brandId || !li.categoryId) throw new ImportError(`Line ${index + 1}: choose a brand and category for the new product`);
-            const skuNum = Number(skuNumMatch[1]);
-            await prisma.$executeRaw(Prisma.sql`
-              INSERT INTO counter (key, current) VALUES (${SKU_KEY}, ${skuNum - 1})
-              ON CONFLICT (key) DO NOTHING
-            `);
-            const claimed = await prisma.counter.updateMany({
-              where: { key: SKU_KEY, current: skuNum - 1 }, data: { current: skuNum },
-            });
-            if (claimed.count !== 1) throw new ImportError(`Line ${index + 1}: SKU ${sku} is no longer the next available number. Reload the review.`, 409);
+            createdNewSkuNum = Number(skuNumMatch[1]);
           }
           const brand = local?.brand || (li.brandId
             ? await prisma.brand.findUnique({ where: { id: li.brandId } }) : null);
@@ -316,6 +317,7 @@ export async function POST(req: NextRequest) {
               product_type: "goods",
             });
             itemId = created.item?.item_id || null;
+            zohoSerialTracked = Boolean(itemId);
           } else {
             const created = await books.createItem({
               name: local?.name || li.name.trim(), sku, unit: body.unit!.trim(),
@@ -330,16 +332,24 @@ export async function POST(req: NextRequest) {
           }
           if (!itemId) throw new ImportError(`Line ${index + 1}: Zoho did not return an item ID for ${sku}`, 502);
         } else if (wantsSerials && serialClient) {
-          // Best-effort: ensure the existing Zoho item has serial tracking enabled.
+          // Verify or enable serial tracking on the existing Zoho item. If Zoho refuses (e.g.
+          // legacy item with prior non-serial transactions), keep `zohoSerialTracked = false` so
+          // `POST /bills` does not fail while BCH OPS still generates local cycle stickers.
           const invDetail = await serialClient.getItem(itemId).catch(() => null);
-          if (invDetail?.item && invDetail.item.track_serial_number !== true) {
-            await serialClient.updateItem(itemId, { track_serial_number: true }).catch((err) => {
-              log.warn("could not enable track_serial_number on existing Zoho item", {
-                itemId,
-                provider: serialProvider,
-                error: err instanceof Error ? err.message : String(err),
+          if (invDetail?.item?.track_serial_number === true) {
+            zohoSerialTracked = true;
+          } else if (invDetail?.item) {
+            const updated = await serialClient
+              .updateItem(itemId, { track_serial_number: true })
+              .catch((err) => {
+                log.warn("could not enable track_serial_number on existing Zoho item", {
+                  itemId,
+                  provider: serialProvider,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                return null;
               });
-            });
+            zohoSerialTracked = Boolean(updated?.item);
           }
         }
 
@@ -364,7 +374,20 @@ export async function POST(req: NextRequest) {
           });
           productId = product.id;
           productName = product.name;
+
+          // Advance PRODUCT_SKU_NUMBER *after* both Zoho item and local Product succeed, using
+          // GREATEST so retrying after an error or matching middle lines never fails on gaps.
+          if (createdNewSkuNum !== null) {
+            await prisma.$executeRaw(Prisma.sql`
+              INSERT INTO counter (key, current) VALUES (${SKU_KEY}, ${createdNewSkuNum})
+              ON CONFLICT (key) DO UPDATE SET current = GREATEST(counter.current, EXCLUDED.current)
+            `);
+          }
         }
+        const customSerials =
+          Array.isArray(li.serialNumbers) && li.serialNumbers.length > 0
+            ? li.serialNumbers
+            : [];
         processed.push({
           ...li,
           productId: productId!,
@@ -372,7 +395,8 @@ export async function POST(req: NextRequest) {
           sku,
           productName,
           wantsSerials,
-          serialNumbers: [],
+          zohoSerialTracked,
+          serialNumbers: customSerials,
         });
         resolvedDuringRun.push({
           id: li.id,
@@ -387,7 +411,10 @@ export async function POST(req: NextRequest) {
     }
 
     // Allocate or validate serial numbers for lines with serial tracking enabled.
+    // 1) First validate and reserve any manually edited serial numbers across all lines.
     const seenSerials = new Set<string>();
+    const zohoMaxByPrefix = new Map<string, number>();
+
     for (const [index, li] of processed.entries()) {
       if (!li.wantsSerials) continue;
       if (Array.isArray(li.serialNumbers) && li.serialNumbers.length > 0) {
@@ -396,10 +423,11 @@ export async function POST(req: NextRequest) {
           throw new ImportError(`Line ${index + 1}: provide exactly ${li.quantity} serial number(s)`, 400);
         }
         for (const sn of cleaned) {
-          if (seenSerials.has(sn)) {
+          const upper = sn.toUpperCase();
+          if (seenSerials.has(upper)) {
             throw new ImportError(`Line ${index + 1}: duplicate serial number "${sn}" on this invoice`, 409);
           }
-          seenSerials.add(sn);
+          seenSerials.add(upper);
         }
         const existingUnits = await prisma.inventoryUnit.findMany({
           where: { unitCode: { in: cleaned } },
@@ -412,18 +440,41 @@ export async function POST(req: NextRequest) {
           );
         }
         li.serialNumbers = cleaned;
-      } else {
-        const prefix = serialPrefixFromSku(li.sku, li.productId);
-        const zohoMax = serialClient
-          ? await serialClient.getLastSerialNumberForPrefix(li.zohoItemId, prefix)
-          : 0;
-        li.serialNumbers = await allocateProductSerialCodes(prisma, li.productId, li.quantity, zohoMax);
       }
     }
 
-    const hasSerials = processed.some((p) => p.serialNumbers.length > 0);
-    const billClient = hasSerials && serialClient ? serialClient : books;
-    const zohoPushProvider = hasSerials && serialClient ? serialProvider : "ZOHO_BOOKS";
+    // 2) Then allocate sequential blocks for auto lines (advancing cleanly when two lines share the same SKU).
+    for (const li of processed) {
+      if (!li.wantsSerials) continue;
+      if (Array.isArray(li.serialNumbers) && li.serialNumbers.length > 0) continue;
+
+      const prefix = serialPrefixFromSku(li.sku, li.productId);
+      let zohoMax = zohoMaxByPrefix.get(prefix);
+      if (zohoMax === undefined) {
+        zohoMax = serialClient
+          ? await serialClient.getLastSerialNumberForPrefix(li.zohoItemId, prefix)
+          : 0;
+        zohoMaxByPrefix.set(prefix, zohoMax);
+      }
+
+      const allocated: string[] = [];
+      while (allocated.length < li.quantity) {
+        const need = li.quantity - allocated.length;
+        const batch = await allocateProductSerialCodes(prisma, li.productId, need, zohoMax);
+        for (const code of batch) {
+          const upper = code.toUpperCase();
+          if (!seenSerials.has(upper)) {
+            seenSerials.add(upper);
+            allocated.push(code);
+          }
+        }
+      }
+      li.serialNumbers = allocated;
+    }
+
+    const hasZohoSerials = processed.some((p) => p.zohoSerialTracked && p.serialNumbers.length > 0);
+    const billClient = hasZohoSerials && serialClient ? serialClient : books;
+    const zohoPushProvider = hasZohoSerials && serialClient ? serialProvider : "ZOHO_BOOKS";
 
     // Link an existing remote bill on retry, rather than posting it twice.
     const matches = await billClient.searchBills({ billNumber: invoiceNumber, vendorId: zohoVendorId });
@@ -443,7 +494,7 @@ export async function POST(req: NextRequest) {
         name: li.name.trim(), itemId: li.zohoItemId,
         quantity: li.quantity, rate: li.rate,
         gstPercent: li.gstPercent || 0, hsn: li.hsn || undefined,
-        serialNumbers: zohoPushProvider !== "ZOHO_BOOKS" && li.serialNumbers.length > 0
+        serialNumbers: zohoPushProvider !== "ZOHO_BOOKS" && li.zohoSerialTracked && li.serialNumbers.length > 0
           ? li.serialNumbers
           : undefined,
       })),
@@ -513,16 +564,35 @@ export async function POST(req: NextRequest) {
         (line) => line.isSerialized && line.productId && line.serialNumbers.length > 0
       );
       if (hasAnySerializedLine) {
+        const primaryOrder = [
+          { store: { sortOrder: "asc" as const } },
+          { store: { createdAt: "asc" as const } },
+          { sortOrder: "asc" as const },
+          { createdAt: "asc" as const },
+        ];
         const defaultWarehouse =
+          (user.warehouseId
+            ? await tx.warehouse.findFirst({
+                where: { id: user.warehouseId, isActive: true },
+                select: { id: true },
+              })
+            : null) ??
+          (user.storeId
+            ? await tx.warehouse.findFirst({
+                where: { storeId: user.storeId, isActive: true, kind: "GODOWN" },
+                select: { id: true },
+                orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
+              })
+            : null) ??
           (await tx.warehouse.findFirst({
             where: { isActive: true, kind: "GODOWN" },
             select: { id: true },
-            orderBy: { name: "asc" },
+            orderBy: primaryOrder,
           })) ??
           (await tx.warehouse.findFirst({
             where: { isActive: true },
             select: { id: true },
-            orderBy: { name: "asc" },
+            orderBy: primaryOrder,
           }));
         if (!defaultWarehouse) {
           throw new ImportError("No active warehouse found to assign expected serial units", 409);
@@ -549,15 +619,7 @@ export async function POST(req: NextRequest) {
     });
 
     if (createdBill && fileBytes.length) {
-      const resolvedDuringRun: Array<{
-    id?: string;
-    productId: string;
-    productName: string;
-    sku: string;
-    zohoItemId: string;
-  }> = [];
-
-  try { await books.attachFileToBill(zohoBillId, body.fileName, fileBytes); }
+      try { await books.attachFileToBill(zohoBillId, body.fileName, fileBytes); }
       catch (error) { log.warn("bill created but attachment failed", { zohoBillId, error: error instanceof Error ? error.message : String(error) }); }
     }
     log.info("invoice imported to inbound", { shipmentId: result.shipment.id, zohoBillId, vendorBillId: result.vendorBill.id });

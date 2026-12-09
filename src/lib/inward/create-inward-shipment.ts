@@ -66,8 +66,8 @@ export async function createInwardShipmentWithSerials(input: CreateInwardShipmen
         }
       }
       if (li.sku) {
-        const bySku = await prisma.product.findUnique({
-          where: { sku: li.sku },
+        const bySku = await prisma.product.findFirst({
+          where: { sku: li.sku, status: "ACTIVE" },
           select: { id: true, sku: true, brandId: true, categoryId: true },
         });
         if (bySku) {
@@ -81,7 +81,7 @@ export async function createInwardShipmentWithSerials(input: CreateInwardShipmen
         }
       }
       const byName = await prisma.product.findMany({
-        where: { name: { contains: li.productName.substring(0, 20), mode: "insensitive" } },
+        where: { status: "ACTIVE", name: { contains: li.productName.substring(0, 20), mode: "insensitive" } },
         select: { id: true, sku: true, brandId: true, categoryId: true },
         take: 1,
       });

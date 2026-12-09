@@ -97,7 +97,6 @@ type QuickFilter =
   | "IN_STOCK"
   | "NO_STOCK"
   | "LOW_STOCK"
-  | "INACTIVE"
   | "NEEDS_DETAILS"
   | "NO_ASSEMBLY";
 
@@ -106,7 +105,6 @@ const QUICK_KEYS = new Set<string>([
   "IN_STOCK",
   "NO_STOCK",
   "LOW_STOCK",
-  "INACTIVE",
   "NEEDS_DETAILS",
   "NO_ASSEMBLY",
 ]);
@@ -468,25 +466,17 @@ function StockScreen() {
       });
       if (withCounts) params.set("includeCounts", "1");
       if (debouncedSearch) params.set("search", debouncedSearch);
-      if (quickFilter === "INACTIVE") {
-        params.set("status", "INACTIVE");
-      } else if (quickFilter === "IN_STOCK") {
-        params.set("status", "ACTIVE");
+      params.set("status", "ACTIVE");
+      if (quickFilter === "IN_STOCK") {
         params.set("minStock", "1");
       } else if (quickFilter === "NO_STOCK") {
-        params.set("status", "ACTIVE");
         params.set("maxStock", "0");
       } else if (quickFilter === "NEEDS_DETAILS") {
-        params.set("status", "ACTIVE");
         params.set("needsDetails", "true");
       } else if (quickFilter === "NO_ASSEMBLY") {
-        params.set("status", "ACTIVE");
         params.set("condition", "no-assembly");
       } else if (quickFilter === "LOW_STOCK") {
-        params.set("status", "ACTIVE");
         params.set("lowStock", "1");
-      } else {
-        params.set("status", "ACTIVE");
       }
       if (selectedBrand) params.set("brandId", selectedBrand);
       if (selectedCategory) params.set("categoryId", selectedCategory);
@@ -776,7 +766,7 @@ function StockScreen() {
     (tabCounts?.needsDetails ?? 0) > 0;
 
   const secondaryFilterActive =
-    quickFilter === "NEEDS_DETAILS" || quickFilter === "NO_ASSEMBLY" || quickFilter === "INACTIVE";
+    quickFilter === "NEEDS_DETAILS" || quickFilter === "NO_ASSEMBLY";
 
   return (
     <div className="space-y-3 pb-4">
@@ -1437,9 +1427,7 @@ function StockScreen() {
                   ? "Needs details"
                   : quickFilter === "NO_ASSEMBLY"
                     ? "No assembly"
-                    : quickFilter === "INACTIVE"
-                      ? "Inactive"
-                      : "More views"}
+                    : "More views"}
               </span>
               <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -1480,17 +1468,6 @@ function StockScreen() {
                     className="w-full px-3 py-2 text-left font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
                   >
                     No assembly required
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setQuickFilter("INACTIVE");
-                      setMoreViewsOpen(false);
-                    }}
-                    className="w-full px-3 py-2 text-left font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
-                  >
-                    Inactive products
                   </button>
                   {(canView("categories") || canView("brands")) && (
                     <div className="my-1 border-t border-slate-100" />

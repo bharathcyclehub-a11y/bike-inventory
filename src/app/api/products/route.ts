@@ -34,7 +34,8 @@ export async function GET(req: NextRequest) {
 
     const categoryId = searchParams.get("categoryId") || undefined;
     const brandId = searchParams.get("brandId") || undefined;
-    const status = searchParams.get("status") || "ACTIVE";
+    // Inactive products are never surfaced in the application — every product list returns ACTIVE SKUs only.
+    const status = "ACTIVE";
     const minStock = searchParams.get("minStock") ? parseInt(searchParams.get("minStock")!) : undefined;
     const maxStock = searchParams.get("maxStock") ? parseInt(searchParams.get("maxStock")!) : undefined;
     // "Needs details" — products the import could not describe. See the note on the clause below.

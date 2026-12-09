@@ -396,9 +396,10 @@ export async function GET(req: NextRequest) {
       for (const item of searchRes.items) {
         const zohoId = item.item_id;
         if (!zohoId) continue;
+        // Never surface inactive Zoho items in the app — only active SKUs are shown.
+        if (item.status?.toLowerCase() !== "active") continue;
 
-        const zohoStatus: "active" | "inactive" =
-          item.status?.toLowerCase() === "active" ? "active" : "inactive";
+        const zohoStatus = "active" as const;
         const modDate = item.last_modified_time ? item.last_modified_time.slice(0, 10) : "";
         const crDate = item.created_time ? item.created_time.slice(0, 10) : "";
         const itemDate =

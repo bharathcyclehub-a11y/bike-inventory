@@ -229,7 +229,7 @@ export const ENDPOINTS = {
     key: "items.list.inventory",
     method: "GET",
     path: "/items?page&per_page&filter_by&last_modified_time",
-    providers: INVENTORY_ONLY,
+    providers: INVENTORY_AND_ZAKYA,
     owner: "InventoryClient.listItems / listAllItems / listAllActiveItems",
     purpose:
       "item_id -> category_id for every item, so the category import files each product under its Zoho category (plan 1709, R47). Read only",
@@ -238,7 +238,7 @@ export const ENDPOINTS = {
     key: "items.search.inventory",
     method: "GET",
     path: "/items?search_text|sku&filter_by=Status.All&per_page",
-    providers: INVENTORY_ONLY,
+    providers: INVENTORY_AND_ZAKYA,
     owner: "InventoryClient.searchItems",
     purpose:
       "Direct SKU or name lookup across all Zoho items (including inactive items) when a searched SKU is absent from the active catalog",

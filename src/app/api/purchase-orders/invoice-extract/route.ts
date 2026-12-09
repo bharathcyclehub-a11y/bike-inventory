@@ -9,6 +9,7 @@ import { createLogger } from "@/lib/logger";
 import { toAiErrorResponse, aiErrorKind } from "@/lib/ai";
 import { parseVendorInvoiceWithAI } from "@/lib/invoice-extraction/parse";
 import { matchLineItemsToProducts } from "@/lib/invoice-extraction/match-products";
+import { ensureRecentZohoCatalogSync } from "@/lib/zoho/catalog-sync";
 
 const log = createLogger("purchase-orders:invoice-extract");
 
@@ -37,7 +38,13 @@ export async function POST(req: NextRequest) {
 
     let extracted;
     try {
-      extracted = await parseVendorInvoiceWithAI(bytes, file.name);
+      // Run AI extraction and Zoho->OPS delta catalog sync in parallel so any item recently
+      // added/renamed in Zoho is already in local `Product` before local matching begins.
+      const [parsed] = await Promise.all([
+        parseVendorInvoiceWithAI(bytes, file.name),
+        ensureRecentZohoCatalogSync(5),
+      ]);
+      extracted = parsed;
     } catch (e) {
       const aiRes = toAiErrorResponse(e);
       if (aiRes) return aiRes;

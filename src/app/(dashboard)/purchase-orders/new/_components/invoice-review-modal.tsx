@@ -16,12 +16,14 @@ import {
   Search,
   Check,
   Tag,
+  RefreshCw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { formatCleanProductQuery } from "@/lib/invoice-extraction/product-fingerprint";
 import type { ExtractedVendorInvoice, ExtractedInvoiceLineItem, InvoiceLineMatchStatus } from "@/lib/invoice-extraction/types";
 import type { VendorOption } from "./vendor-section";
 
@@ -33,6 +35,28 @@ interface ItemSetupData {
   brands: Array<{ id: string; name: string }>;
   categories: Array<{ id: string; name: string; skuPrefix?: string | null }>;
   nextSku: string | null;
+}
+
+interface ZohoSyncIssueRow {
+  kind: "MISSING_SKU_IN_ZOHO" | "DUPLICATE_SKU_CONFLICT" | "INACTIVE_WITH_LOCAL_STOCK";
+  zohoItemId: string;
+  zohoName: string;
+  zohoSku: string | null;
+  opsSku: string;
+  detail: string;
+}
+
+interface ZohoCatalogSyncStatus {
+  lastSyncedAt: string | null;
+  lastFullSyncedAt: string | null;
+  provider: "ZAKYA_POS" | "ZOHO_INVENTORY" | null;
+  zohoActiveCount: number;
+  opsActiveCount: number;
+  lastRunCreated: number;
+  lastRunUpdated: number;
+  lastRunDeactivated: number;
+  issuesCount: number;
+  issues: ZohoSyncIssueRow[];
 }
 
 interface Props {
@@ -157,6 +181,7 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [searchResults, setSearchResults] = useState<Array<{ id: string; name: string; sku: string }>>([]);
   const [searchingProduct, setSearchingProduct] = useState(false);
+  const searchSeqRef = useRef(0);
   const [editingSerialLineId, setEditingSerialLineId] = useState<string | null>(null);
   const [customSerialLines, setCustomSerialLines] = useState<Record<string, boolean>>({});
   const [showPromptPanel, setShowPromptPanel] = useState(false);
@@ -164,6 +189,40 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
   const [additionalPrompt, setAdditionalPrompt] = useState("");
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [promptNotice, setPromptNotice] = useState<string | null>(null);
+  const [zohoSyncState, setZohoSyncState] = useState<ZohoCatalogSyncStatus | null>(null);
+  const [syncingZohoCatalog, setSyncingZohoCatalog] = useState(false);
+  const [showSyncIssues, setShowSyncIssues] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    apiTry<ZohoCatalogSyncStatus>("/api/zoho/catalog-sync").then(({ data }) => {
+      if (cancelled || !data) return;
+      setZohoSyncState(data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  const handleSyncZohoCatalog = async (mode: "delta" | "full") => {
+    setSyncingZohoCatalog(true);
+    setError(null);
+    const { data, error: syncErr } = await apiTry<ZohoCatalogSyncStatus>("/api/zoho/catalog-sync", {
+      method: "POST",
+      json: { mode },
+    });
+    setSyncingZohoCatalog(false);
+    if (syncErr || !data) {
+      setError(syncErr || "Could not sync Zoho catalog into BCH OPS");
+      return;
+    }
+    setZohoSyncState(data);
+    // If invoice lines are already on screen, re-match locally against the freshly synced OPS catalog!
+    if (lineItems.length > 0) {
+      await handleSavePrompt(true);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -230,21 +289,29 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
   };
 
   const handleOpenProductSearch = (lineId: string, currentName: string) => {
+    const cleanQ = formatCleanProductQuery(currentName);
     setActiveSearchLineId(lineId);
-    setSearchQuery(currentName.slice(0, 25));
+    setSearchQuery(cleanQ);
     setSearchResults([]);
-    void triggerProductSearch(currentName.slice(0, 25));
+    void triggerProductSearch(cleanQ);
   };
 
   const triggerProductSearch = async (query: string) => {
     if (!query || query.trim().length < 2) {
+      searchSeqRef.current += 1;
       setSearchResults([]);
+      setSearchingProduct(false);
       return;
     }
+    const seq = ++searchSeqRef.current;
     setSearchingProduct(true);
     try {
-      const res = await fetch(`/api/products/search?q=${encodeURIComponent(query.trim())}`);
+      const vendorParam = selectedVendorId ? `&vendorId=${encodeURIComponent(selectedVendorId)}` : "";
+      const res = await fetch(
+        `/api/products/search?q=${encodeURIComponent(query.trim())}${vendorParam}`
+      );
       const json = await res.json();
+      if (seq !== searchSeqRef.current) return;
       if (json.data && Array.isArray(json.data)) {
         setSearchResults(
           json.data.map((p: { id: string; name: string; sku: string }) => ({
@@ -255,9 +322,9 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
         );
       }
     } catch {
-      setSearchResults([]);
+      if (seq === searchSeqRef.current) setSearchResults([]);
     } finally {
-      setSearchingProduct(false);
+      if (seq === searchSeqRef.current) setSearchingProduct(false);
     }
   };
 
@@ -382,10 +449,11 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
   const hasNewItems = lineItems.some((li) => !li.matchedProductId);
 
   const serialFingerprint = lineItems
-    .map(
-      (li) =>
-        `${li.id ?? ""}:${li.matchedProductId ?? ""}:${li.proposedSku ?? ""}:${li.hsn ?? ""}:${li.categoryId ?? ""}:${li.quantity}:${li.generateSerials ?? "auto"}`
-    )
+    .map((li) => {
+      const customKey =
+        li.id && customSerialLines[li.id] ? (li.serialNumbers || []).join(",") : "";
+      return `${li.id ?? ""}:${li.matchedProductId ?? ""}:${li.proposedSku ?? ""}:${li.hsn ?? ""}:${li.categoryId ?? ""}:${li.quantity}:${li.generateSerials ?? "auto"}:${customKey}`;
+    })
     .join("|");
 
   useEffect(() => {
@@ -410,6 +478,8 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
             categoryId: li.categoryId || null,
             quantity: li.quantity || 1,
             generateSerials: li.generateSerials,
+            customSerialNumbers:
+              li.id && customSerialLines[li.id] ? li.serialNumbers : undefined,
           })),
         },
       });
@@ -484,7 +554,13 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
         invoiceDate,
         dueDate: dueDate || invoiceDate,
         referenceNumber,
-        lineItems,
+        lineItems: lineItems.map((li) => ({
+          ...li,
+          // Only lock explicit serials when manually edited via "Edit serials"; otherwise let
+          // the backend allocate sequential atomic blocks after item matching/creation finishes.
+          serialNumbers:
+            li.id && customSerialLines[li.id] ? li.serialNumbers : undefined,
+        })),
         taxType: invoiceData?.invoice?.taxType,
         totals: {
           subTotal,
@@ -636,6 +712,79 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
 
             {/* Modal Body */}
             <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5">
+              {/* Fast Local OPS Catalog & Zoho Sync Health Bar */}
+              <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-slate-700">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                      OPS Catalog: {(zohoSyncState?.opsActiveCount ?? 0).toLocaleString("en-IN")} items
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-slate-500">
+                      {zohoSyncState?.lastSyncedAt
+                        ? `Zoho synced ${new Date(zohoSyncState.lastSyncedAt).toLocaleString("en-IN", {
+                            day: "2-digit",
+                            month: "short",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}`
+                        : "Zoho catalog not yet full-synced"}
+                    </span>
+                    {(zohoSyncState?.issuesCount ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSyncIssues((prev) => !prev)}
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                      >
+                        <AlertTriangle className="h-3 w-3" />
+                        {zohoSyncState!.issuesCount} Zoho Sync Issue{zohoSyncState!.issuesCount === 1 ? "" : "s"}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={syncingZohoCatalog}
+                      onClick={() => void handleSyncZohoCatalog("delta")}
+                      className="h-7 px-2.5 text-[11px] gap-1 bg-white"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${syncingZohoCatalog ? "animate-spin" : ""}`} />
+                      {syncingZohoCatalog ? "Syncing Zoho…" : "Sync New Zoho Items"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={syncingZohoCatalog}
+                      onClick={() => void handleSyncZohoCatalog("full")}
+                      className="h-7 px-2.5 text-[11px] bg-white text-slate-600"
+                    >
+                      Full Zoho Sync
+                    </Button>
+                  </div>
+                </div>
+
+                {showSyncIssues && zohoSyncState && zohoSyncState.issues.length > 0 && (
+                  <div className="rounded-md border border-amber-200 bg-white p-2.5 space-y-1.5 max-h-40 overflow-y-auto">
+                    <div className="text-[11px] font-bold text-amber-900">
+                      Zoho ↔ BCH OPS Catalog Issues (auto-handled safely in OPS so matching stays fast):
+                    </div>
+                    {zohoSyncState.issues.map((iss) => (
+                      <div
+                        key={`${iss.kind}:${iss.zohoItemId}`}
+                        className="flex flex-wrap items-baseline justify-between gap-2 border-t border-slate-100 pt-1 text-[11px]"
+                      >
+                        <span className="font-medium text-slate-800">{iss.zohoName}</span>
+                        <span className="text-slate-500">{iss.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               {showPromptPanel && (
                 <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1175,10 +1324,10 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                                     {searchingProduct ? (
                                       <div className="py-2 text-center text-slate-400 flex items-center justify-center gap-1">
                                         <Loader2 className="h-3 w-3 animate-spin" />
-                                        <span>Searching catalog...</span>
+                                        <span>Searching catalog &amp; Zoho...</span>
                                       </div>
                                     ) : searchResults.length > 0 ? (
-                                      <div className="max-h-36 overflow-y-auto divide-y divide-slate-100">
+                                      <div className="max-h-44 overflow-y-auto divide-y divide-slate-100">
                                         {searchResults.map((p) => (
                                           <button
                                             key={p.id}
@@ -1186,8 +1335,10 @@ export function InvoiceReviewModal({ vendors, mode = "po", onSuccess }: Props) {
                                             onClick={() => selectMatchedProduct(li.id!, p)}
                                             className="w-full text-left p-1.5 hover:bg-blue-50 rounded flex items-center justify-between gap-2"
                                           >
-                                            <span className="truncate">{p.name}</span>
-                                            <span className="font-mono text-[10px] text-slate-500">{p.sku}</span>
+                                            <span className="truncate font-medium text-slate-800">{p.name}</span>
+                                            <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                              {p.sku}
+                                            </span>
                                           </button>
                                         ))}
                                       </div>

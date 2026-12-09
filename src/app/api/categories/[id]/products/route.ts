@@ -19,7 +19,6 @@ export async function GET(
     await requireFeature("categories", "view");
     const { id } = await params;
     const sp = req.nextUrl.searchParams;
-    const status = sp.get("status") || "ALL"; // ACTIVE | INACTIVE | ALL
     const q = (sp.get("q") || "").trim();
     const includeSubtree = sp.get("includeSubtree") === "1";
     const limit = Math.min(100, Math.max(10, parseInt(sp.get("limit") || "50", 10) || 50));
@@ -27,9 +26,10 @@ export async function GET(
 
     const catIds = includeSubtree ? await categorySubtreeIds(prisma, id) : [id];
 
+    // Never surface inactive products anywhere in the app — only active SKUs are listed.
     const baseWhere = {
       categoryId: { in: catIds },
-      ...(status === "ACTIVE" || status === "INACTIVE" ? { status: status as "ACTIVE" | "INACTIVE" } : {}),
+      status: "ACTIVE" as const,
       ...(q
         ? {
             OR: [
@@ -41,7 +41,7 @@ export async function GET(
         : {}),
     };
 
-    const [products, total, activeCount, inactiveCount] = await Promise.all([
+    const [products, total, activeCount] = await Promise.all([
       prisma.product.findMany({
         where: baseWhere,
         select: {
@@ -55,20 +55,19 @@ export async function GET(
           category: { select: { id: true, name: true } },
           brand: { select: { id: true, name: true } },
         },
-        orderBy: [{ status: "asc" }, { name: "asc" }],
+        orderBy: [{ name: "asc" }],
         take: limit,
         skip: offset,
       }),
       prisma.product.count({ where: baseWhere }),
       prisma.product.count({ where: { categoryId: { in: catIds }, status: "ACTIVE" } }),
-      prisma.product.count({ where: { categoryId: { in: catIds }, status: "INACTIVE" } }),
     ]);
 
     return successResponse({
       products,
       total,
       activeCount,
-      inactiveCount,
+      inactiveCount: 0,
       limit,
       offset,
     });

@@ -4,14 +4,12 @@ import { useState, useEffect, useMemo } from "react";
 import { usePermissions } from "@/lib/use-permissions";
 import {
   Boxes,
-  MapPin,
   Plus,
   ArrowRightLeft,
   Printer,
   Search,
   Wrench,
   Bike,
-  Layers,
   Sparkles,
   Info,
   X,
@@ -33,8 +31,41 @@ import { BinLabelSheet } from "@/components/bins/bin-label-sheet";
 import { DeleteBinDialog } from "@/components/bins/delete-bin-dialog";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { siteLabelMap } from "@/lib/warehouses/site-label";
 
 const log = createLogger("bins:manager");
+
+/**
+ * A bin is identified by ONE name, and that name is its code: it is what the 100×50 bin sticker
+ * prints in large type next to the barcode. Display name, zone and landmark directions were
+ * dropped from the forms (owner, 9 Dec 2026); old values stay in the database, just unused here.
+ */
+const BIN_NAME_MAX = 20; // binSchema.code max
+const FLOOR_OPTIONS = [
+  { value: "Ground", label: "Ground Floor" },
+  { value: "First", label: "First Floor" },
+] as const;
+type FloorValue = (typeof FLOOR_OPTIONS)[number]["value"];
+
+/** Maps any saved floor text ("Ground", "1st Floor", "First") onto a dropdown value. */
+function toFloorValue(raw?: string | null): FloorValue {
+  return /\b(1st|first)\b/i.test(raw ?? "") ? "First" : "Ground";
+}
+
+/** "Ground Floor" / "First Floor" for known values; anything else saved earlier is shown as-is. */
+function floorLabel(raw?: string | null): string | null {
+  const v = (raw ?? "").trim();
+  if (!v) return null;
+  if (/\bground\b/i.test(v)) return "Ground Floor";
+  if (/\b(1st|first)\b/i.test(v)) return "First Floor";
+  return v;
+}
+
+/** Older bins carry a separate descriptive name; show it only when it differs from the code. */
+function extraName(bin: { code: string; name: string }): string | null {
+  const n = bin.name?.trim();
+  return n && n.toUpperCase() !== bin.code.toUpperCase() ? n : null;
+}
 
 interface Warehouse {
   id: string;
@@ -130,12 +161,10 @@ interface CategoryRow {
  * of Admin › Settings › Store management (/stores?tab=bins). Part H extends it.
  */
 export function BinsManager() {
-  const { canView, canCreate, canEdit, canDelete } = usePermissions();
+  const { canCreate, canEdit, canDelete } = usePermissions();
 
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>("ALL");
-  const [selectedStoreFilter, setSelectedStoreFilter] = useState<string>("ALL");
-  const [selectedKindFilter, setSelectedKindFilter] = useState<string>("ALL");
   const [bins, setBins] = useState<BinSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
@@ -153,25 +182,18 @@ export function BinsManager() {
 
   // Add Bin Form State
   const [newBinWarehouseId, setNewBinWarehouseId] = useState("");
-  const [newBinCode, setNewBinCode] = useState("");
   const [newBinName, setNewBinName] = useState("");
-  const [newBinDirections, setNewBinDirections] = useState("");
-  const [newBinFloor, setNewBinFloor] = useState("");
-  const [newBinZone, setNewBinZone] = useState("");
+  const [newBinFloor, setNewBinFloor] = useState<FloorValue>("Ground");
   const [newBinIsAssembly, setNewBinIsAssembly] = useState(false);
   // R42, P6a: set here and nowhere else — the edit form shows it read-only.
   const [newBinNonAssemblable, setNewBinNonAssemblable] = useState(false);
   const [newBinSaving, setNewBinSaving] = useState(false);
-  const [newBinCodeTouched, setNewBinCodeTouched] = useState(false);
   const [formError, setFormError] = useState("");
 
   // Edit Bin Form State
   const [editingBin, setEditingBin] = useState<BinSummary | null>(null);
-  const [editBinCode, setEditBinCode] = useState("");
   const [editBinName, setEditBinName] = useState("");
-  const [editBinDirections, setEditBinDirections] = useState("");
-  const [editBinFloor, setEditBinFloor] = useState("");
-  const [editBinZone, setEditBinZone] = useState("");
+  const [editBinFloor, setEditBinFloor] = useState<FloorValue>("Ground");
   const [editBinCapacity, setEditBinCapacity] = useState("");
   const [editBinIsAssembly, setEditBinIsAssembly] = useState(false);
   // The Active checkbox is gone (plan 0310, Q11): Delete is the one way to retire a bin.
@@ -293,17 +315,6 @@ export function BinsManager() {
     await fetchBins();
   }
 
-  // Pre-select warehouse for new bin modal or rules modal
-  useEffect(() => {
-    if (selectedWarehouseId !== "ALL") {
-      setNewBinWarehouseId(selectedWarehouseId);
-      setRulesWarehouseId(selectedWarehouseId);
-    } else if (warehouses.length > 0 && !newBinWarehouseId) {
-      setNewBinWarehouseId(warehouses[0].id);
-      setRulesWarehouseId(warehouses[0].id);
-    }
-  }, [selectedWarehouseId, warehouses, newBinWarehouseId]);
-
   // Load Rules and Bins for Rules modal
   useEffect(() => {
     if (!showRulesModal || !rulesWarehouseId) return;
@@ -357,16 +368,17 @@ export function BinsManager() {
     setBinDetailsLoading(false);
   }
 
-  // Create Bin
+  // Create Bin — one name, which is also the code printed on the sticker.
   async function handleCreateBin(e: React.FormEvent) {
     e.preventDefault();
-    if (!newBinCode.trim() || !newBinName.trim()) {
-      setFormError("Code and Name are required");
+    const binName = newBinName.trim().toUpperCase();
+    if (!binName) {
+      setFormError("Enter a bin name, e.g. A1");
       return;
     }
     const targetWhId = newBinWarehouseId || (selectedWarehouseId !== "ALL" ? selectedWarehouseId : warehouses[0]?.id);
     if (!targetWhId) {
-      setFormError("Please select a target warehouse");
+      setFormError("Please pick a location");
       return;
     }
 
@@ -376,29 +388,23 @@ export function BinsManager() {
     const { error } = await apiTry<BinSummary>("/api/bins", {
       method: "POST",
       json: {
-        code: newBinCode.trim(),
-        name: newBinName.trim(),
+        code: binName,
+        name: binName,
         warehouseId: targetWhId,
-        directions: newBinDirections.trim() || undefined,
-        floor: newBinFloor.trim() || undefined,
-        zone: newBinZone.trim() || undefined,
+        floor: newBinFloor,
         isAssemblyArea: newBinIsAssembly,
         // R42, P6a: the ONLY place this is ever sent — the edit route refuses a change.
         nonAssemblable: newBinNonAssemblable,
       },
     });
     if (error) {
-      log.error("bin create failed", { code: newBinCode.trim(), warehouseId: targetWhId, message: error });
+      log.error("bin create failed", { code: binName, warehouseId: targetWhId, message: error });
       setFormError(error);
     } else {
-      log.info("bin created", { code: newBinCode.trim(), nonAssemblable: newBinNonAssemblable });
+      log.info("bin created", { code: binName, nonAssemblable: newBinNonAssemblable });
       setShowAddModal(false);
-      setNewBinCode("");
-      setNewBinCodeTouched(false);
       setNewBinName("");
-      setNewBinDirections("");
-      setNewBinFloor("");
-      setNewBinZone("");
+      setNewBinFloor("Ground");
       setNewBinIsAssembly(false);
       setNewBinNonAssemblable(false);
       fetchBins();
@@ -409,11 +415,8 @@ export function BinsManager() {
   // Open Edit Bin Modal
   function openEditModal(bin: BinSummary) {
     setEditingBin(bin);
-    setEditBinCode(bin.code);
-    setEditBinName(bin.name);
-    setEditBinDirections(bin.directions || "");
-    setEditBinFloor(bin.floor || "");
-    setEditBinZone(bin.zone || "");
+    setEditBinName(bin.code);
+    setEditBinFloor(toFloorValue(bin.floor));
     setEditBinCapacity(bin.capacity !== null && bin.capacity !== undefined ? String(bin.capacity) : "");
     setEditBinIsAssembly(Boolean(bin.isAssemblyArea));
     setEditFormError("");
@@ -423,23 +426,22 @@ export function BinsManager() {
   async function handleUpdateBin(e: React.FormEvent) {
     e.preventDefault();
     if (!editingBin) return;
-    if (!editBinCode.trim() || !editBinName.trim()) {
-      setEditFormError("Bin code and name are required");
+    const binName = editBinName.trim().toUpperCase();
+    if (!binName) {
+      setEditFormError("Bin name is required");
       return;
     }
 
     setEditBinSaving(true);
     setEditFormError("");
     // `nonAssemblable` is deliberately NOT sent: it is fixed at creation (P6a) and the route
-    // refuses a change.
+    // refuses a change. Directions / zone are not sent either, so old values are left untouched.
     const { data, error } = await apiTry<BinSummary>(`/api/bins/${editingBin.id}`, {
       method: "PATCH",
       json: {
-        code: editBinCode.trim().toUpperCase(),
-        name: editBinName.trim(),
-        directions: editBinDirections.trim() || null,
-        floor: editBinFloor.trim() || null,
-        zone: editBinZone.trim() || null,
+        code: binName,
+        name: binName,
+        floor: editBinFloor,
         capacity: editBinCapacity.trim() ? Number(editBinCapacity) : null,
         isAssemblyArea: editBinIsAssembly,
       },
@@ -633,50 +635,26 @@ export function BinsManager() {
     setReopenDeleteFor(null);
   }
 
-  // Unique Stores for filtering
-  const uniqueStores = useMemo(() => {
-    const storeMap = new Map<string, string>();
-    warehouses.forEach((w) => {
-      if (w.store) {
-        storeMap.set(w.store.id, w.store.name);
-      }
-    });
-    return Array.from(storeMap.entries()).map(([id, name]) => ({ id, name }));
-  }, [warehouses]);
+  // Short location names ("BCH Floor", "BCC Warehouse") for every picker and heading.
+  const siteNames = useMemo(() => siteLabelMap(warehouses), [warehouses]);
+  const siteName = (w: { id: string; name: string }) => siteNames.get(w.id) ?? w.name;
 
-  // Warehouses matching Store and Kind filter
-  const selectableWarehouses = useMemo(() => {
-    return warehouses.filter((w) => {
-      const matchesStore = selectedStoreFilter === "ALL" || w.storeId === selectedStoreFilter;
-      const matchesKind = selectedKindFilter === "ALL" || w.kind === selectedKindFilter;
-      return matchesStore && matchesKind;
-    });
-  }, [warehouses, selectedStoreFilter, selectedKindFilter]);
+  const selectableWarehouses = warehouses;
 
   // Filtered Bins
   const filteredBins = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return bins.filter((b) => {
-      const binWarehouse = warehouses.find((w) => w.id === b.warehouseId);
-
-      // Warehouse filter
+      // Location filter
       if (selectedWarehouseId !== "ALL" && b.warehouseId !== selectedWarehouseId) {
-        return false;
-      }
-      // Store filter
-      if (selectedStoreFilter !== "ALL" && binWarehouse && binWarehouse.storeId !== selectedStoreFilter) {
-        return false;
-      }
-      // Kind filter
-      if (selectedKindFilter !== "ALL" && binWarehouse && binWarehouse.kind !== selectedKindFilter) {
         return false;
       }
 
       const matchesSearch =
-        b.code.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (b.directions && b.directions.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (b.zone && b.zone.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (binWarehouse && binWarehouse.name.toLowerCase().includes(searchQuery.toLowerCase()));
+        !q ||
+        b.code.toLowerCase().includes(q) ||
+        b.name.toLowerCase().includes(q) ||
+        (siteNames.get(b.warehouseId) ?? b.warehouse.name).toLowerCase().includes(q);
 
       const matchesAssembly = !filterAssemblyOnly || b.isAssemblyArea;
       return matchesSearch && matchesAssembly;
@@ -685,9 +663,9 @@ export function BinsManager() {
         const diff = (b.unitCounts?.total ?? 0) - (a.unitCounts?.total ?? 0);
         if (diff !== 0) return diff;
       }
-      return a.code.localeCompare(b.code);
+      return a.code.localeCompare(b.code, undefined, { numeric: true });
     });
-  }, [bins, warehouses, selectedWarehouseId, selectedStoreFilter, selectedKindFilter, searchQuery, filterAssemblyOnly, sortBy]);
+  }, [bins, siteNames, selectedWarehouseId, searchQuery, filterAssemblyOnly, sortBy]);
 
   // Group filtered bins by warehouse for directory view
   const warehousesWithBins = useMemo(() => {
@@ -768,29 +746,12 @@ export function BinsManager() {
     } else if (warehouses.length > 0) {
       setNewBinWarehouseId(warehouses[0].id);
     }
-    setNewBinCode("");
-    setNewBinCodeTouched(false);
     setNewBinName("");
-    setNewBinDirections("");
-    setNewBinFloor("");
-    setNewBinZone("");
+    setNewBinFloor("Ground");
     setNewBinIsAssembly(false);
     setNewBinNonAssemblable(false);
     setFormError("");
     setShowAddModal(true);
-  }
-
-  function handleNewBinNameChange(val: string) {
-    setNewBinName(val);
-    if (!newBinCodeTouched) {
-      const slug = val
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "")
-        .slice(0, 12);
-      setNewBinCode(slug);
-    }
   }
 
   function renderBinCard(bin: BinSummary) {
@@ -807,51 +768,38 @@ export function BinsManager() {
           : "border-slate-200 bg-white"
           }`}
       >
-        <CardContent className="p-5">
+        <CardContent className="p-4">
           <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-xl font-bold tracking-tight text-slate-900">
-                  {bin.code}
-                </span>
-                {bin.isAssemblyArea && (
-                  <Badge variant="warning" className="gap-1 font-semibold">
-                    <Wrench className="h-3 w-3" /> Assembly
-                  </Badge>
-                )}
-                {bin.nonAssemblable && (
-                  <Badge variant="default" className="gap-1 font-semibold">
-                    <ShieldOff className="h-3 w-3" /> No assembly
-                  </Badge>
-                )}
-              </div>
-              <div className="text-sm font-medium text-slate-700">{bin.name}</div>
-            </div>
-
-            <div className="flex items-center gap-1">
-              {bin.floor && (
-                <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                  {bin.floor}
-                </span>
-              )}
-              {bin.zone && (
-                <span className="rounded bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700">
-                  {bin.zone}
-                </span>
+            <div className="min-w-0">
+              <span className="block font-mono text-2xl font-extrabold leading-none tracking-tight text-slate-900 break-all">
+                {bin.code}
+              </span>
+              {extraName(bin) && (
+                <div className="mt-1 text-xs text-slate-500 line-clamp-1">{extraName(bin)}</div>
               )}
             </div>
-          </div>
 
-          {/* Directions / Landmark Box */}
-          <div className="mt-3 flex items-start gap-2 rounded-lg bg-slate-50 p-2.5 text-xs text-slate-600">
-            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
-            <span className="italic leading-relaxed">
-              {bin.directions || "No physical directions specified. Update landmark description."}
-            </span>
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+              {floorLabel(bin.floor) && (
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                  {floorLabel(bin.floor)}
+                </span>
+              )}
+              {bin.isAssemblyArea && (
+                <Badge variant="warning" className="gap-1 font-semibold">
+                  <Wrench className="h-3 w-3" aria-hidden="true" /> Assembly
+                </Badge>
+              )}
+              {bin.nonAssemblable && (
+                <Badge variant="default" className="gap-1 font-semibold">
+                  <ShieldOff className="h-3 w-3" aria-hidden="true" /> No assembly
+                </Badge>
+              )}
+            </div>
           </div>
 
           {/* Inventory Overview */}
-          <div className="mt-4 flex flex-col gap-2.5 border-t border-slate-100 pt-3">
+          <div className="mt-3 flex flex-col gap-2.5 border-t border-slate-100 pt-3">
             {/* R5 / Q9: Total · Assembled · Unassembled, live items only. A no-assembly bin shows Total only. */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
@@ -919,21 +867,15 @@ export function BinsManager() {
   return (
     <div className="space-y-6 pb-12">
       {/* Header */}
-      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-blue-600">
-            <Boxes className="h-4 w-4" />
-            <span>Warehouse Directory & Landmarks</span>
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Warehouse Bins & Locations
-          </h1>
-          <p className="text-sm text-slate-500">
-            Designate named landmarks, directions for counters, assembly staging areas, and auto-putaway rules.
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">Bins</h1>
+          <p className="text-xs sm:text-sm text-slate-500">
+            Each bin has one name — it is printed big on its barcode sticker.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
             onClick={() =>
@@ -941,304 +883,233 @@ export function BinsManager() {
                 warehouseId: selectedWarehouseId !== "ALL" ? selectedWarehouseId : undefined,
               })
             }
-            className="gap-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+            className="min-h-[44px] gap-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
           >
-            <Printer className="h-4 w-4 text-[#185ad8]" />
-            Print Bin Barcodes
+            <Printer className="h-4 w-4 text-[#185ad8]" aria-hidden="true" />
+            Print Stickers
           </Button>
 
           {canEdit("bins") && (
             <Button
               variant="outline"
-              onClick={() => setShowRulesModal(true)}
-              className="gap-2 border-blue-200 bg-blue-50/70 text-blue-800 hover:bg-blue-100/70"
+              onClick={() => {
+                if (selectedWarehouseId !== "ALL") {
+                  setRulesWarehouseId(selectedWarehouseId);
+                } else if (!rulesWarehouseId && warehouses.length > 0) {
+                  setRulesWarehouseId(warehouses[0].id);
+                }
+                setShowRulesModal(true);
+              }}
+              className="min-h-[44px] gap-2 border-blue-200 bg-blue-50/70 text-blue-800 hover:bg-blue-100/70"
             >
-              <Sparkles className="h-4 w-4 text-blue-600" />
+              <Sparkles className="h-4 w-4 text-blue-600" aria-hidden="true" />
               Home Bin Rules
             </Button>
           )}
-
-          {/* The warehouse "Generate unit codes" button was removed (plan 2109, Q24): existing
-              items get their U- codes from the bin audit (R31). */}
 
           {canCreate("bins") && (
             <Button
               variant="primary"
               onClick={() => openNewBinModal()}
-              className="gap-2 shadow-sm"
+              className="min-h-[44px] gap-2 shadow-sm"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-4 w-4" aria-hidden="true" />
               New Bin
             </Button>
           )}
         </div>
-      </div>
+      </header>
 
-      {/* The "Warehouse Directory" / "Unmatched Inbound" tabs were removed (plan 2109, R29
-          dropped): every inbound line now needs a bin before it is received (R34). */}
-          {/* Search & Filter Bar: Store, Kind, Warehouse & Quick Search */}
-      <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
-        {/* Store Filter */}
-        <div className="flex flex-col min-w-[170px] flex-1">
-          <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Store / Branch
-          </label>
-          <select
-            value={selectedStoreFilter}
-            onChange={(e) => {
-              setSelectedStoreFilter(e.target.value);
-              setSelectedWarehouseId("ALL");
-            }}
-            className="mt-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
-          >
-            <option value="ALL">All Stores ({uniqueStores.length})</option>
-            {uniqueStores.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
+      {/* Location chips + search */}
+      <search className="block space-y-3 rounded-2xl border border-slate-200/80 bg-white p-3 sm:p-4 shadow-sm">
+        <div
+          role="group"
+          aria-label="Location"
+          className="flex gap-2 overflow-x-auto pb-1 [scrollbar-width:thin]"
+        >
+          {[{ id: "ALL", label: "All locations" }, ...selectableWarehouses.map((w) => ({ id: w.id, label: siteName(w) }))].map(
+            (opt) => {
+              const active = selectedWarehouseId === opt.id;
+              const count =
+                opt.id === "ALL" ? bins.length : bins.filter((b) => b.warehouseId === opt.id).length;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setSelectedWarehouseId(opt.id);
+                    if (opt.id !== "ALL") {
+                      setNewBinWarehouseId(opt.id);
+                      setRulesWarehouseId(opt.id);
+                    }
+                  }}
+                  className={`inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors cursor-pointer focus-ring ${
+                    active
+                      ? "border-[#185ad8] bg-[#185ad8] text-white"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {opt.label}
+                  <span
+                    className={`rounded-full px-1.5 text-[10px] tabular-nums ${
+                      active ? "bg-white/20 text-white" : "bg-slate-100 text-slate-500"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            }
+          )}
         </div>
 
-        {/* Kind Filter (Floor vs Godown) */}
-        <div className="flex flex-col min-w-[150px]">
-          <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Site Type
-          </label>
-          <select
-            value={selectedKindFilter}
-            onChange={(e) => {
-              setSelectedKindFilter(e.target.value);
-              setSelectedWarehouseId("ALL");
-            }}
-            className="mt-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
-          >
-            <option value="ALL">All Types (Floor & Godown)</option>
-            <option value="FLOOR">Floor (Showroom/Retail)</option>
-            <option value="GODOWN">Godown (Storage/Warehouse)</option>
-          </select>
-        </div>
-
-        {/* Warehouse Dropdown */}
-        <div className="flex flex-col min-w-[220px] flex-1">
-          <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Warehouse / Site Scope
-          </label>
-          <select
-            value={selectedWarehouseId}
-            onChange={(e) => setSelectedWarehouseId(e.target.value)}
-            className="mt-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
-          >
-            <option value="ALL">🌟 All Warehouses Directory ({selectableWarehouses.length})</option>
-            {selectableWarehouses.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name} ({w.kind}) {w.store ? `- ${w.store.name}` : ""}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Search query input */}
-        <div className="flex flex-col min-w-[200px] flex-1">
-          <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Search Landmarks & Bins
-          </label>
-          <div className="relative mt-1">
-            <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <div className="relative flex-1">
+            <label htmlFor="bin-search" className="sr-only">
+              Search bins
+            </label>
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
             <input
-              type="text"
-              placeholder="Search code, name, directions..."
+              id="bin-search"
+              type="search"
+              placeholder="Search bin name…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="search"
+              className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 text-base sm:text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             />
           </div>
-        </div>
-
-        {/* Sort By (INV-032: largest stock first for audit planning) */}
-        <div className="flex flex-col min-w-[160px]">
-          <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Sort By
-          </label>
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as "code-asc" | "qty-desc")}
-            className="mt-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
-          >
-            <option value="code-asc">Bin Code (A–Z)</option>
-            <option value="qty-desc">Largest Stock First</option>
-          </select>
-        </div>
-
-        {/* Assembly areas toggle */}
-        <div className="flex flex-col justify-end pt-5">
-          <button
-            onClick={() => setFilterAssemblyOnly((prev) => !prev)}
-            className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${filterAssemblyOnly
-              ? "bg-amber-100 text-amber-800"
-              : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+          <div className="flex gap-2">
+            <label htmlFor="bin-sort" className="sr-only">
+              Sort bins
+            </label>
+            <select
+              id="bin-sort"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as "code-asc" | "qty-desc")}
+              className="min-h-[44px] flex-1 sm:flex-none rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="code-asc">Name A–Z</option>
+              <option value="qty-desc">Most stock first</option>
+            </select>
+            <button
+              type="button"
+              aria-pressed={filterAssemblyOnly}
+              onClick={() => setFilterAssemblyOnly((prev) => !prev)}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3 text-sm font-semibold transition-colors cursor-pointer ${
+                filterAssemblyOnly
+                  ? "border-amber-300 bg-amber-100 text-amber-900"
+                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
               }`}
-          >
-            <Wrench className="h-3.5 w-3.5" />
-            <span>Assembly Only</span>
-          </button>
+            >
+              <Wrench className="h-4 w-4" aria-hidden="true" />
+              Assembly
+            </button>
+          </div>
+        </div>
+      </search>
+
+      {/* Summary */}
+      <div className="grid grid-cols-3 gap-2 sm:gap-3">
+        <div className="rounded-xl border border-slate-200 bg-white p-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Bins</div>
+          <div className="mt-0.5 text-xl font-bold tabular-nums text-slate-900">{filteredBins.length}</div>
+        </div>
+        <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">Assembly</div>
+          <div className="mt-0.5 text-xl font-bold tabular-nums text-amber-900">{assemblyBinsCount}</div>
+        </div>
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">Cycles</div>
+          <div className="mt-0.5 text-xl font-bold tabular-nums text-emerald-900">{totalUnits}</div>
         </div>
       </div>
 
-      {/* KPI Stats Banner */}
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-        <Card className="border-slate-200 bg-white">
-          <CardContent className="p-4">
-            <div className="text-xs font-medium text-slate-600">Total Bins</div>
-            <div className="mt-1 text-2xl font-bold text-slate-900">{filteredBins.length}</div>
-            <div className="mt-1 text-xs text-slate-500">Matching landmarks</div>
-          </CardContent>
-        </Card>
-
-        <Card className="border-amber-200 bg-amber-50/60">
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-amber-800">Assembly Staging</span>
-              <Wrench className="h-4 w-4 text-amber-600" />
-            </div>
-            <div className="mt-1 text-2xl font-bold text-amber-900">{assemblyBinsCount}</div>
-            <div className="mt-1 text-xs text-amber-700">Designated build zones</div>
-          </CardContent>
-        </Card>
-
-        <Card className="border-emerald-200 bg-emerald-50/60">
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-emerald-800">Bicycles Shelved</span>
-              <Bike className="h-4 w-4 text-emerald-600" />
-            </div>
-            <div className="mt-1 text-2xl font-bold text-emerald-900">{totalUnits}</div>
-            <div className="mt-1 text-xs text-emerald-700">Coded units in bins</div>
-          </CardContent>
-        </Card>
-        {/* "Loose Parts Stock" is gone (R4): every received product is a coded bicycle, so the
-            count of distinct BinStock rows it showed double-counted the bicycles above. */}
-      </div>
-
-      {/* Directory View / Single Warehouse View */}
+      {/* Bins grouped by location / single location */}
       {loading ? (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="h-44 animate-pulse rounded-xl border border-slate-200 bg-slate-100/80" />
+            <div key={i} className="h-36 animate-pulse rounded-xl border border-slate-200 bg-slate-100/80" />
           ))}
         </div>
       ) : selectedWarehouseId === "ALL" ? (
-        /* ALL WAREHOUSES DIRECTORY VIEW */
-        <div className="space-y-8">
+        <div className="space-y-5">
           {warehousesWithBins.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-12 text-center">
-              <Boxes className="h-10 w-10 text-slate-300" />
-              <h3 className="mt-3 text-base font-semibold text-slate-800">No Warehouses Found</h3>
-              <p className="mt-1 text-xs text-slate-500 max-w-sm">
-                No warehouses match your current store or site filters.
-              </p>
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-10 text-center">
+              <Boxes className="h-10 w-10 text-slate-300" aria-hidden="true" />
+              <h3 className="mt-3 text-base font-semibold text-slate-800">No locations found</h3>
             </div>
           ) : (
             warehousesWithBins.map(({ warehouse: wh, bins: whBins }) => (
-              <div key={wh.id} className="space-y-3 rounded-2xl border border-slate-200/80 bg-slate-50/40 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/60 pb-3">
-                  <div className="flex items-center gap-2.5">
-                    <div className="rounded-lg bg-blue-50 p-2 text-blue-600">
-                      <Building2 className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-base font-bold text-slate-900">
-                          {wh.name}
-                        </span>
-                        <Badge variant="info" className="text-[10px] uppercase font-semibold">
-                          {wh.kind}
-                        </Badge>
-                        {wh.store && (
-                          <span className="text-xs text-slate-500">
-                            • {wh.store.name}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        {whBins.length} landmark bin{whBins.length !== 1 ? "s" : ""} configured
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2">
+              <section key={wh.id} aria-labelledby={`site-${wh.id}`} className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedWarehouseId(wh.id)}
+                    className="flex min-w-0 items-center gap-2 text-left cursor-pointer group"
+                  >
+                    <Building2 className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                    <h2 id={`site-${wh.id}`} className="text-base font-bold text-slate-900 group-hover:text-[#185ad8]">
+                      {siteName(wh)}
+                    </h2>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-slate-500">
+                      {whBins.length}
+                    </span>
+                  </button>
+                  {canCreate("bins") && (
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => setSelectedWarehouseId(wh.id)}
-                      className="h-8 text-xs font-semibold gap-1 border-slate-200 text-slate-700 hover:bg-white"
+                      onClick={() => openNewBinModal(wh.id)}
+                      className="min-h-[36px] shrink-0 gap-1 text-xs font-semibold"
                     >
-                      Focus Site
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      Add Bin
                     </Button>
-                    {canCreate("bins") && (
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        onClick={() => openNewBinModal(wh.id)}
-                        className="h-8 text-xs font-semibold gap-1"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        Add Bin
-                      </Button>
-                    )}
-                  </div>
+                  )}
                 </div>
 
                 {whBins.length === 0 ? (
-                  <div className="flex items-center justify-between rounded-xl border border-dashed border-slate-200 bg-white/50 p-4 text-xs text-slate-500">
-                    <span>
-                      {searchQuery ? "No bins match your search in this warehouse." : "No bins created for this warehouse yet."}
-                    </span>
-                    {canCreate("bins") && !searchQuery && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => openNewBinModal(wh.id)}
-                        className="h-7 text-xs text-blue-600 hover:text-blue-700 hover:bg-blue-50"
-                      >
-                        <Plus className="mr-1 h-3 w-3" /> Create First Bin
-                      </Button>
-                    )}
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-white/60 p-4 text-xs text-slate-500">
+                    {searchQuery ? "No bins match your search here." : "No bins yet."}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3 pt-1">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {whBins.map(renderBinCard)}
                   </div>
                 )}
-              </div>
+              </section>
             ))
           )}
         </div>
       ) : (
-        /* SINGLE WAREHOUSE VIEW */
         <div>
           {filteredBins.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-12 text-center">
-              <Boxes className="h-10 w-10 text-slate-300" />
-              <h3 className="mt-3 text-base font-semibold text-slate-800">No Bins Found</h3>
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-10 text-center">
+              <Boxes className="h-10 w-10 text-slate-300" aria-hidden="true" />
+              <h3 className="mt-3 text-base font-semibold text-slate-800">No bins found</h3>
               <p className="mt-1 text-xs text-slate-500 max-w-sm">
                 {searchQuery
-                  ? "No bins match your search filter."
-                  : `No bins created yet for ${selectedWarehouse?.name || "this warehouse"}.`}
+                  ? "No bins match your search."
+                  : `No bins yet in ${selectedWarehouse ? siteName(selectedWarehouse) : "this location"}.`}
               </p>
               {canCreate("bins") && !searchQuery && (
                 <Button
                   size="sm"
                   variant="primary"
                   onClick={() => openNewBinModal(selectedWarehouseId)}
-                  className="mt-4 gap-1.5"
+                  className="mt-4 min-h-[40px] gap-1.5"
                 >
-                  <Plus className="h-3.5 w-3.5" /> Create First Bin
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add first bin
                 </Button>
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {filteredBins.map(renderBinCard)}
             </div>
           )}
@@ -1248,195 +1119,172 @@ export function BinsManager() {
       {/* ── MODAL 1: ADD BIN ── */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 sm:p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-white p-5 sm:p-6 shadow-2xl animate-in slide-in-from-bottom-5 sm:zoom-in-95 duration-200 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <span className="p-1.5 rounded-lg bg-blue-50 text-blue-600">
-                  <Boxes className="h-5 w-5" />
-                </span>
-                <div>
-                  <h2 className="text-base sm:text-lg font-bold text-slate-900">Create Warehouse Bin</h2>
-                  <p className="text-[11px] text-slate-500">Pick bin purpose, name it, and code auto-fills for you</p>
-                </div>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-bin-title"
+            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white shadow-2xl animate-in slide-in-from-bottom-5 sm:zoom-in-95 duration-200 max-h-[92dvh] overflow-y-auto"
+          >
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-100 bg-white px-5 py-4">
+              <div className="min-w-0">
+                <h2 id="new-bin-title" className="text-lg font-bold text-slate-900">New Bin</h2>
+                <p className="text-xs text-slate-500">The name you type is printed on the sticker.</p>
               </div>
               <button
                 type="button"
                 aria-label="Close"
                 onClick={() => setShowAddModal(false)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
-                <X className="h-5 w-5" />
+                <X className="h-5 w-5" aria-hidden="true" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateBin} className="mt-4 space-y-4">
+            <form onSubmit={handleCreateBin} aria-labelledby="new-bin-title" className="space-y-5 px-5 pb-5 pt-4" noValidate>
               {formError && (
-                <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-700">
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-medium text-red-700">
                   {formError}
                 </div>
               )}
 
-              {/* Step 1: 1-Tap Bin Type Preset */}
-              <div>
-                <p className="text-xs font-semibold text-slate-700 mb-1.5">1. What goes in this bin? *</p>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewBinIsAssembly(false);
-                      setNewBinNonAssemblable(false);
-                    }}
-                    className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
-                      !newBinIsAssembly && !newBinNonAssemblable
-                        ? "border-blue-500 bg-blue-50/70 ring-1 ring-blue-500"
-                        : "border-slate-200 bg-white hover:bg-slate-50"
-                    }`}
-                  >
-                    <p className="text-xs font-bold text-slate-900">Cycle Rack</p>
-                    <p className="text-[10px] text-slate-500 mt-0.5">Standard bicycles</p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewBinIsAssembly(true);
-                      setNewBinNonAssemblable(false);
-                    }}
-                    className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
-                      newBinIsAssembly && !newBinNonAssemblable
-                        ? "border-amber-500 bg-amber-50/80 ring-1 ring-amber-500"
-                        : "border-slate-200 bg-white hover:bg-slate-50"
-                    }`}
-                  >
-                    <p className="text-xs font-bold text-amber-900">Assembly Bay</p>
-                    <p className="text-[10px] text-amber-700 mt-0.5">Mechanic staging</p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewBinIsAssembly(false);
-                      setNewBinNonAssemblable(true);
-                    }}
-                    className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
-                      newBinNonAssemblable
-                        ? "border-slate-700 bg-slate-100 ring-1 ring-slate-700"
-                        : "border-slate-200 bg-white hover:bg-slate-50"
-                    }`}
-                  >
-                    <p className="text-xs font-bold text-slate-900">Parts / Spares</p>
-                    <p className="text-[10px] text-slate-600 mt-0.5">No assembly needed</p>
-                  </button>
-                </div>
-                {newBinNonAssemblable && (
-                  <p className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
-                    No-assembly mode stays off the build line and cannot be changed after creating the bin.
-                  </p>
-                )}
+              {/* 1. Bin name = code */}
+              <div className="space-y-1.5">
+                <label htmlFor="new-bin-name" className="block text-sm font-semibold text-slate-800">
+                  Bin name <span aria-hidden="true" className="text-red-600">*</span>
+                </label>
+                <input
+                  id="new-bin-name"
+                  name="binName"
+                  required
+                  autoFocus
+                  maxLength={BIN_NAME_MAX}
+                  placeholder="e.g. A1"
+                  value={newBinName}
+                  onChange={(e) => {
+                    setNewBinName(e.target.value.toUpperCase());
+                    if (formError) setFormError("");
+                  }}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  enterKeyHint="done"
+                  aria-describedby="new-bin-name-help"
+                  aria-invalid={formError && !newBinName.trim() ? true : undefined}
+                  className="min-h-[52px] w-full rounded-xl border border-slate-400 bg-white px-4 font-mono text-xl font-bold uppercase tracking-wide text-slate-900 placeholder:font-sans placeholder:text-base placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
+                />
+                <p id="new-bin-name-help" className="text-xs text-slate-500">
+                  Short is best — A, A1, B2, RACK-3. Max {BIN_NAME_MAX} characters.
+                </p>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700">
-                  2. Target Warehouse *
+              {/* 2. Location */}
+              <div className="space-y-1.5">
+                <label htmlFor="new-bin-location" className="block text-sm font-semibold text-slate-800">
+                  Location <span aria-hidden="true" className="text-red-600">*</span>
                 </label>
                 <select
+                  id="new-bin-location"
+                  name="location"
                   required
                   value={newBinWarehouseId}
                   onChange={(e) => setNewBinWarehouseId(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+                  className="min-h-[48px] w-full rounded-xl border border-slate-400 bg-white px-3 text-base font-medium text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                 >
                   {warehouses.map((w) => (
                     <option key={w.id} value={w.id}>
-                      {w.name} ({w.kind}) {w.store ? `- ${w.store.name}` : ""}
+                      {siteName(w)}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs font-semibold text-slate-700">
-                    Display Name *
-                  </label>
-                  <Input
-                    required
-                    placeholder="e.g. Kids Cycle Rack 1"
-                    value={newBinName}
-                    onChange={(e) => handleNewBinNameChange(e.target.value)}
-                    className="mt-1"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold text-slate-700">
-                    Bin Code * <span className="font-normal text-slate-400">(auto-filled)</span>
-                  </label>
-                  <Input
-                    required
-                    placeholder="e.g. KIDS_RACK_1"
-                    value={newBinCode}
-                    onChange={(e) => {
-                      setNewBinCodeTouched(true);
-                      setNewBinCode(e.target.value.toUpperCase());
-                    }}
-                    className="mt-1 font-mono uppercase"
-                  />
-                </div>
+              {/* 3. Floor */}
+              <div className="space-y-1.5">
+                <label htmlFor="new-bin-floor" className="block text-sm font-semibold text-slate-800">
+                  Floor <span aria-hidden="true" className="text-red-600">*</span>
+                </label>
+                <select
+                  id="new-bin-floor"
+                  name="floor"
+                  required
+                  value={newBinFloor}
+                  onChange={(e) => setNewBinFloor(e.target.value as FloorValue)}
+                  className="min-h-[48px] w-full rounded-xl border border-slate-400 bg-white px-3 text-base font-medium text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
+                >
+                  {FLOOR_OPTIONS.map((f) => (
+                    <option key={f.value} value={f.value}>
+                      {f.label}
+                    </option>
+                  ))}
+                </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs font-semibold text-slate-700">Floor</label>
-                  <Input
-                    placeholder="e.g. Ground Floor"
-                    value={newBinFloor}
-                    onChange={(e) => setNewBinFloor(e.target.value)}
-                    className="mt-1 text-xs"
-                  />
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {["Ground", "1st Floor", "Godown"].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setNewBinFloor(preset)}
-                        className={`rounded px-2 py-0.5 text-[10px] font-medium border cursor-pointer ${
-                          newBinFloor === preset
-                            ? "bg-blue-50 border-blue-300 text-blue-700"
-                            : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+              {/* 4. What goes in this bin */}
+              <fieldset className="space-y-1.5">
+                <legend className="text-sm font-semibold text-slate-800">What goes in this bin?</legend>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { key: "rack", title: "Cycle Rack", sub: "Bicycles", isAsm: false, nonAsm: false, tone: "blue" },
+                      { key: "asm", title: "Assembly", sub: "Mechanic bay", isAsm: true, nonAsm: false, tone: "amber" },
+                      { key: "parts", title: "Parts", sub: "No assembly", isAsm: false, nonAsm: true, tone: "slate" },
+                    ] as const
+                  ).map((opt) => {
+                    const checked = newBinIsAssembly === opt.isAsm && newBinNonAssemblable === opt.nonAsm;
+                    const toneOn =
+                      opt.tone === "amber"
+                        ? "border-amber-500 bg-amber-50 ring-1 ring-amber-500"
+                        : opt.tone === "slate"
+                          ? "border-slate-700 bg-slate-100 ring-1 ring-slate-700"
+                          : "border-blue-600 bg-blue-50 ring-1 ring-blue-600";
+                    return (
+                      <label
+                        key={opt.key}
+                        className={`flex min-h-[64px] cursor-pointer flex-col justify-center rounded-xl border p-2.5 transition-colors has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-blue-600 ${
+                          checked ? toneOn : "border-slate-200 bg-white hover:bg-slate-50"
                         }`}
                       >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
+                        <input
+                          type="radio"
+                          name="binKind"
+                          value={opt.key}
+                          checked={checked}
+                          onChange={() => {
+                            setNewBinIsAssembly(opt.isAsm);
+                            setNewBinNonAssemblable(opt.nonAsm);
+                          }}
+                          className="sr-only"
+                        />
+                        <span className="text-sm font-bold text-slate-900">{opt.title}</span>
+                        <span className="text-[11px] text-slate-500">{opt.sub}</span>
+                      </label>
+                    );
+                  })}
                 </div>
-                <div>
-                  <label className="text-xs font-semibold text-slate-700">Zone</label>
-                  <Input
-                    placeholder="e.g. Zone A"
-                    value={newBinZone}
-                    onChange={(e) => setNewBinZone(e.target.value)}
-                    className="mt-1 text-xs"
-                  />
-                </div>
-              </div>
+                {newBinNonAssemblable && (
+                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-900">
+                    &ldquo;Parts&rdquo; bins stay off the build line. This can&apos;t be changed later.
+                  </p>
+                )}
+              </fieldset>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700">
-                  Landmark Directions <span className="font-normal text-slate-400">(optional, helps counters)</span>
-                </label>
-                <textarea
-                  rows={2}
-                  placeholder="e.g. Left of main entrance, top steel rack"
-                  value={newBinDirections}
-                  onChange={(e) => setNewBinDirections(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 p-2.5 text-xs text-slate-900 shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 focus:outline-none"
+              {/* Sticker preview */}
+              <div className="flex items-center gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Sticker</span>
+                <span className="font-mono text-2xl font-extrabold text-slate-900">{newBinName.trim() || "—"}</span>
+                <span
+                  aria-hidden="true"
+                  className="ml-auto h-8 w-24 rounded-sm bg-[repeating-linear-gradient(90deg,#0f172a_0_2px,transparent_2px_4px,#0f172a_4px_5px,transparent_5px_8px)] opacity-80"
                 />
               </div>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <Button type="button" variant="outline" onClick={() => setShowAddModal(false)}>
+              <div className="flex gap-2 pt-1">
+                <Button type="button" variant="outline" onClick={() => setShowAddModal(false)} className="min-h-[48px] flex-1">
                   Cancel
                 </Button>
-                <Button type="submit" variant="primary" disabled={newBinSaving}>
-                  {newBinSaving ? "Saving..." : "Create Bin"}
+                <Button type="submit" variant="primary" disabled={newBinSaving} className="min-h-[48px] flex-[2]">
+                  {newBinSaving ? "Saving…" : "Create Bin"}
                 </Button>
               </div>
             </form>
@@ -1447,152 +1295,125 @@ export function BinsManager() {
       {/* ── MODAL: EDIT BIN ── */}
       {editingBin && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 sm:p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white p-6 shadow-2xl animate-in slide-in-from-bottom-5 sm:zoom-in-95 duration-200">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <div className="p-1.5 bg-blue-50 text-blue-600 rounded-lg">
-                  <Pencil className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                    Edit Warehouse Bin
-                  </h2>
-                  <p className="text-[11px] text-slate-500">{editingBin.warehouse.name}</p>
-                </div>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-bin-title"
+            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white shadow-2xl animate-in slide-in-from-bottom-5 sm:zoom-in-95 duration-200 max-h-[92dvh] overflow-y-auto"
+          >
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-100 bg-white px-5 py-4">
+              <div className="min-w-0">
+                <h2 id="edit-bin-title" className="text-lg font-bold text-slate-900">Edit Bin</h2>
+                <p className="text-xs text-slate-500">{siteName(editingBin.warehouse)}</p>
               </div>
               <button
+                type="button"
+                aria-label="Close"
                 onClick={() => setEditingBin(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
+                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
-                <X className="h-5 w-5" />
+                <X className="h-5 w-5" aria-hidden="true" />
               </button>
             </div>
 
-            <form onSubmit={handleUpdateBin} className="mt-4 space-y-4 text-xs">
+            <form onSubmit={handleUpdateBin} aria-labelledby="edit-bin-title" className="space-y-5 px-5 pb-5 pt-4" noValidate>
               {editFormError && (
-                <div className="rounded-lg bg-red-50 p-3 text-xs font-medium text-red-700">
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-medium text-red-700">
                   {editFormError}
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="font-semibold text-slate-700">
-                    Bin Code *
-                  </label>
-                  <Input
-                    required
-                    placeholder="e.g. BCG_BIN_1"
-                    value={editBinCode}
-                    onChange={(e) => setEditBinCode(e.target.value.toUpperCase())}
-                    className="mt-1 font-mono uppercase text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">
-                    Display Name *
-                  </label>
-                  <Input
-                    required
-                    placeholder="e.g. Rack A Shelf 1"
-                    value={editBinName}
-                    onChange={(e) => setEditBinName(e.target.value)}
-                    className="mt-1 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="font-semibold text-slate-700">
-                  Landmark Directions (Plain Language Description)
+              <div className="space-y-1.5">
+                <label htmlFor="edit-bin-name" className="block text-sm font-semibold text-slate-800">
+                  Bin name <span aria-hidden="true" className="text-red-600">*</span>
                 </label>
-                <textarea
-                  rows={2}
-                  placeholder="e.g. Left side after entrance, second metal rack on upper tier"
-                  value={editBinDirections}
-                  onChange={(e) => setEditBinDirections(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 p-2.5 text-xs text-slate-900 shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                <input
+                  id="edit-bin-name"
+                  name="binName"
+                  required
+                  maxLength={BIN_NAME_MAX}
+                  value={editBinName}
+                  onChange={(e) => {
+                    setEditBinName(e.target.value.toUpperCase());
+                    if (editFormError) setEditFormError("");
+                  }}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  enterKeyHint="done"
+                  aria-describedby="edit-bin-name-help"
+                  className="min-h-[52px] w-full rounded-xl border border-slate-400 bg-white px-4 font-mono text-xl font-bold uppercase tracking-wide text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                 />
+                <p id="edit-bin-name-help" className="text-xs text-slate-500">
+                  Changing the name changes the sticker — reprint it after saving.
+                </p>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="font-semibold text-slate-700">Floor</label>
-                  <Input
-                    placeholder="Ground / 1st"
-                    value={editBinFloor}
-                    onChange={(e) => setEditBinFloor(e.target.value)}
-                    className="mt-1 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">Zone</label>
-                  <Input
-                    placeholder="Zone A"
-                    value={editBinZone}
-                    onChange={(e) => setEditBinZone(e.target.value)}
-                    className="mt-1 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">Capacity</label>
-                  <Input
-                    type="number"
-                    min="0"
-                    placeholder="Units"
-                    value={editBinCapacity}
-                    onChange={(e) => setEditBinCapacity(e.target.value)}
-                    className="mt-1 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-2 pt-1">
-                <div className="flex items-center gap-2 rounded-lg border border-slate-200 p-2.5">
-                  <input
-                    type="checkbox"
-                    id="editAssemblyAreaCheck"
-                    checked={editBinIsAssembly}
-                    onChange={(e) => setEditBinIsAssembly(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                  />
-                  <label htmlFor="editAssemblyAreaCheck" className="text-xs font-medium text-slate-700">
-                    This is an <strong>Assembly Area</strong> (Mechanics stage bikes here)
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="edit-bin-floor" className="block text-sm font-semibold text-slate-800">
+                    Floor
                   </label>
+                  <select
+                    id="edit-bin-floor"
+                    name="floor"
+                    value={editBinFloor}
+                    onChange={(e) => setEditBinFloor(e.target.value as FloorValue)}
+                    className="min-h-[48px] w-full rounded-xl border border-slate-400 bg-white px-3 text-base font-medium text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
+                  >
+                    {FLOOR_OPTIONS.map((f) => (
+                      <option key={f.value} value={f.value}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-
-                {/* The Active checkbox was removed (plan 0310, Q11): it retired a bin with no
-                    emptiness check. Delete on the card is the one way now. */}
-
-                {/* Read-only: the flag is fixed when the bin is created (R42, P6a). */}
-                <div className="flex items-center gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50 p-2.5">
-                  <ShieldOff className="h-4 w-4 shrink-0 text-slate-400" />
-                  <div className="text-xs text-slate-600">
-                    {editingBin.nonAssemblable ? (
-                      <>
-                        Items here <strong>need no assembly</strong>.
-                      </>
-                    ) : (
-                      <>
-                        Items here <strong>need assembly</strong>.
-                      </>
-                    )}{" "}
-                    Set when the bin was created and cannot be changed.
-                  </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="edit-bin-capacity" className="block text-sm font-semibold text-slate-800">
+                    Capacity <span className="font-normal text-slate-400">(optional)</span>
+                  </label>
+                  <input
+                    id="edit-bin-capacity"
+                    name="capacity"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    placeholder="Cycles"
+                    value={editBinCapacity}
+                    onChange={(e) => setEditBinCapacity(e.target.value.replace(/\D/g, ""))}
+                    className="min-h-[48px] w-full rounded-xl border border-slate-400 bg-white px-3 text-base text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
+                  />
                 </div>
               </div>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <Button type="button" variant="outline" onClick={() => setEditingBin(null)} className="h-9 text-xs">
+              <label className="flex min-h-[48px] cursor-pointer items-center gap-3 rounded-xl border border-slate-200 p-3">
+                <input
+                  type="checkbox"
+                  checked={editBinIsAssembly}
+                  onChange={(e) => setEditBinIsAssembly(e.target.checked)}
+                  className="h-5 w-5 rounded border-slate-400 accent-blue-600"
+                />
+                <span className="text-sm text-slate-700">
+                  <strong>Assembly bay</strong> — mechanics build cycles here
+                </span>
+              </label>
+
+              {/* Read-only: the flag is fixed when the bin is created (R42, P6a). */}
+              <div className="flex items-start gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                <ShieldOff className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                <span>
+                  Items here {editingBin.nonAssemblable ? <strong>need no assembly</strong> : <strong>need assembly</strong>}. Set
+                  when the bin was created and cannot be changed.
+                </span>
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <Button type="button" variant="outline" onClick={() => setEditingBin(null)} className="min-h-[48px] flex-1">
                   Cancel
                 </Button>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  disabled={editBinSaving}
-                  className="h-9 text-xs shadow-sm"
-                >
-                  {editBinSaving ? "Saving..." : "Save Changes"}
+                <Button type="submit" variant="primary" disabled={editBinSaving} className="min-h-[48px] flex-[2]">
+                  {editBinSaving ? "Saving…" : "Save Changes"}
                 </Button>
               </div>
             </form>
@@ -1612,9 +1433,11 @@ export function BinsManager() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-base sm:text-lg font-bold text-slate-900 truncate">
-                      {selectedBinForDetail.name}
-                    </h2>
+                    {extraName(selectedBinForDetail) && (
+                      <h2 className="text-base sm:text-lg font-bold text-slate-900 truncate">
+                        {extraName(selectedBinForDetail)}
+                      </h2>
+                    )}
                     {selectedBinForDetail.isAssemblyArea && (
                       <Badge variant="warning" className="text-[10px] gap-1 font-semibold">
                         <Wrench className="h-3 w-3" /> Assembly Staging
@@ -1625,20 +1448,15 @@ export function BinsManager() {
                         <ShieldOff className="h-3 w-3" /> No assembly
                       </Badge>
                     )}
-                    {selectedBinForDetail.floor && (
-                      <span className="text-[11px] font-medium text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
-                        {selectedBinForDetail.floor}
-                      </span>
-                    )}
-                    {selectedBinForDetail.zone && (
-                      <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded">
-                        {selectedBinForDetail.zone}
+                    {floorLabel(selectedBinForDetail.floor) && (
+                      <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-full">
+                        {floorLabel(selectedBinForDetail.floor)}
                       </span>
                     )}
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
-                    <MapPin className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                    <span>{selectedBinForDetail.directions || "No physical directions specified"}</span>
+                    <Building2 className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                    <span>{siteName(selectedBinForDetail.warehouse)}</span>
                   </p>
                   {/* R5 / Q9: live items only; a no-assembly bin shows Total only. */}
                   {detailCounts && (
@@ -1952,7 +1770,9 @@ export function BinsManager() {
                     )
                     .map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.code} - {b.name} ({b.directions || "No directions"})
+                        {b.code}
+                        {extraName(b) ? ` — ${extraName(b)}` : ""}
+                        {floorLabel(b.floor) ? ` · ${floorLabel(b.floor)}` : ""}
                       </option>
                     ))}
                 </select>
@@ -2038,10 +1858,7 @@ export function BinsManager() {
                               : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
                           }`}
                         >
-                          {w.name}
-                          <span className={`ml-1.5 text-[10px] ${active ? "text-blue-100" : "text-slate-400"}`}>
-                            {w.store ? w.store.name : w.kind}
-                          </span>
+                          {siteName(w)}
                         </button>
                       );
                     })}
@@ -2054,7 +1871,7 @@ export function BinsManager() {
                   >
                     {warehouses.map((w) => (
                       <option key={w.id} value={w.id}>
-                        {w.name} ({w.kind}) {w.store ? `- ${w.store.name}` : ""}
+                        {siteName(w)}
                       </option>
                     ))}
                   </select>
@@ -2117,7 +1934,7 @@ export function BinsManager() {
                         <option value="">Select destination bin...</option>
                         {ruleBins.map((b) => (
                           <option key={b.id} value={b.id}>
-                            {b.code} — {b.name}{b.nonAssemblable ? " (no assembly)" : ""}
+                            {b.code}{extraName(b) ? ` — ${extraName(b)}` : ""}{b.nonAssemblable ? " (no assembly)" : ""}
                           </option>
                         ))}
                       </select>
@@ -2242,7 +2059,9 @@ export function BinsManager() {
                             <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
                               {bin.code}
                             </span>
-                            <span className="font-semibold text-slate-900 truncate">{bin.name}</span>
+                            {extraName(bin) && (
+                              <span className="font-semibold text-slate-900 truncate">{extraName(bin)}</span>
+                            )}
                             {bin.nonAssemblable && (
                               <Badge variant="default" className="gap-1 text-[10px]">
                                 <ShieldOff className="h-3 w-3" /> No assembly
@@ -2302,18 +2121,13 @@ export function BinsManager() {
                             <span className="font-mono font-bold text-blue-700">
                               {r.bin.code}
                             </span>
-                            <span className="text-slate-500">({r.bin.name})</span>
+                            {extraName(r.bin) && <span className="text-slate-500">({extraName(r.bin)})</span>}
                             {r.bin.nonAssemblable && (
                               <Badge variant="default" className="gap-1 text-[10px]">
                                 <ShieldOff className="h-3 w-3" /> No assembly
                               </Badge>
                             )}
                           </div>
-                          {r.bin.directions && (
-                            <div className="mt-0.5 text-[11px] italic text-slate-400">
-                              {r.bin.directions}
-                            </div>
-                          )}
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">

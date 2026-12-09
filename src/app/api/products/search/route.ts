@@ -6,22 +6,21 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { categorySubtreeIds } from "@/lib/categories/tree";
-import { tokenizeProductText } from "@/lib/invoice-extraction/match-products";
+import {
+  parseProductFingerprint,
+  compareProductFingerprints,
+  expandSearchTokenSynonyms,
+} from "@/lib/invoice-extraction/match-products";
 
 /**
- * Product typeahead, used by /purchase-orders/new and /stock-audit/brand-count.
+ * Product typeahead, used by /inbound (InvoiceReviewModal), /purchase-orders/new, and /stock-audit.
  *
- * P8 widened the select, and that was a BUG FIX, not a convenience. `/purchase-orders/new`
- * declares its rows as `{ id, name, sku, costPrice: number, gstRate: number }` — both
- * non-optional, so TypeScript never complained — while this route returned neither. The two
- * fields arrived `undefined` and rendered as **₹NaN in five places**: the dropdown row before
- * the item is even added, the line total, and all three of subtotal, GST and grand total.
- * They also flowed into the line item as `unitPrice`/`gstRate`, so the PO was built on them.
- *
- * `costPrice` is gated behind the `cost_price` module, the same way `api/products/route.ts`
- * does it: a boolean in the Prisma select, so an ungranted caller never has the number in the
- * response at all rather than having it stripped afterwards. Callers must therefore treat it
- * as possibly absent — see the ₹0 handling on the PO screen.
+ * Understands Indian bicycle supplier abbreviations & word-order differences:
+ *   - `21S / 24S / 27S / 7S` <-> `MS`
+ *   - `BLU / BLE` <-> `BLUE`, `YLW` <-> `YELLOW`, `BLK` <-> `BLACK`, `SLR` <-> `SILVER`, `GRN` <-> `GREEN`
+ *   - Concatenated supplier strings (`DAUNTLESS21S29TYELLOW BLUE` -> `DAUNTLESS 29T MS YELLOW BLU`)
+ *   - Optional `includeZoho=1`: live Zakya/Zoho fallback auto-sync when an active item exists in Zoho
+ *     but has not yet been pulled into the local `Product` table.
  */
 export async function GET(req: NextRequest) {
   try {
@@ -30,7 +29,6 @@ export async function GET(req: NextRequest) {
       { module: "purchase_orders", action: "view" },
       { module: "inbound", action: "view" },
     ]);
-    // The route used to discard requireFeature's return, so there was no user to check with.
     const canSeeCost = await userCan(user.id, "cost_price", "view");
     const params = new URL(req.url).searchParams;
     const q = (params.get("q") || "").trim();
@@ -38,75 +36,133 @@ export async function GET(req: NextRequest) {
     const categoryId = params.get("categoryId") || undefined;
     const activeCategoryOnly = params.get("activeCategoryOnly") === "1";
 
-    // Allow browsing active products by Category (or Vendor) without typing 2 characters.
     if (!categoryId && q.length < 2) {
       return successResponse([]);
     }
 
     const catIds = categoryId ? await categorySubtreeIds(prisma, categoryId) : null;
-    const qTokens = q.length >= 2 ? tokenizeProductText(q).slice(0, 5) : [];
+    const qFp = q.length >= 2 ? parseProductFingerprint(q) : null;
+    const allTokens = qFp ? qFp.allTokens.slice(0, 6) : [];
+    const modelTokens = qFp ? qFp.modelTokens.slice(0, 4) : [];
+
+    const buildWhere = () => ({
+      status: "ACTIVE" as const,
+      ...(activeCategoryOnly ? { category: { isActive: true } } : {}),
+      ...(catIds ? { categoryId: { in: catIds } } : {}),
+      AND: [
+        ...(q.length >= 2
+          ? [
+              {
+                OR: [
+                  { name: { contains: q, mode: "insensitive" as const } },
+                  { sku: { contains: q, mode: "insensitive" as const } },
+                  { brand: { name: { contains: q, mode: "insensitive" as const } } },
+                  { category: { name: { contains: q, mode: "insensitive" as const } } },
+                  { bin: { code: { contains: q, mode: "insensitive" as const } } },
+                  // All tokens matched with synonym expansion (e.g. BLUE -> BLUE|BLU|BLE, 21S -> MS|21S)
+                  ...(allTokens.length >= 2
+                    ? [
+                        {
+                          AND: allTokens.map((tok) => {
+                            const syns = expandSearchTokenSynonyms(tok);
+                            return syns.length === 1
+                              ? { name: { contains: syns[0], mode: "insensitive" as const } }
+                              : {
+                                  OR: syns.map((s) => ({
+                                    name: { contains: s, mode: "insensitive" as const },
+                                  })),
+                                };
+                          }),
+                        },
+                      ]
+                    : []),
+                  // Model-first recall so all variants of e.g. "DAUNTLESS" are fetched and scored
+                  // even if one color/speed abbreviation differs on the supplier invoice
+                  ...(modelTokens.length >= 1 && modelTokens[0].length >= 3
+                    ? [
+                        {
+                          AND: modelTokens.map((mt) => ({
+                            OR: [
+                              { name: { contains: mt, mode: "insensitive" as const } },
+                              { sku: { contains: mt, mode: "insensitive" as const } },
+                            ],
+                          })),
+                        },
+                      ]
+                    : []),
+                ],
+              },
+            ]
+          : []),
+        ...(vendorId
+          ? [
+              {
+                OR: [
+                  { reorderVendorId: vendorId },
+                  { brand: { vendors: { some: { vendorId } } } },
+                ],
+              },
+            ]
+          : []),
+      ],
+    });
+
+    const selectShape = {
+      id: true,
+      sku: true,
+      name: true,
+      currentStock: true,
+      reorderLevel: true,
+      costPrice: canSeeCost,
+      gstRate: true,
+      brandId: true,
+      categoryId: true,
+      reorderQty: true,
+      reorderVendorId: true,
+      bin: { select: { code: true, location: true } },
+      category: { select: { id: true, name: true } },
+      brand: { select: { name: true } },
+    } as const;
 
     const products = await prisma.product.findMany({
-      where: {
-        status: "ACTIVE",
-        ...(activeCategoryOnly ? { category: { isActive: true } } : {}),
-        ...(catIds ? { categoryId: { in: catIds } } : {}),
-        AND: [
-          ...(q.length >= 2
-            ? [
-                {
-                  OR: [
-                    { name: { contains: q, mode: "insensitive" as const } },
-                    { sku: { contains: q, mode: "insensitive" as const } },
-                    { brand: { name: { contains: q, mode: "insensitive" as const } } },
-                    { category: { name: { contains: q, mode: "insensitive" as const } } },
-                    { bin: { code: { contains: q, mode: "insensitive" as const } } },
-                    ...(qTokens.length >= 2
-                      ? [
-                          {
-                            AND: qTokens.map((tok) => ({
-                              name: { contains: tok, mode: "insensitive" as const },
-                            })),
-                          },
-                        ]
-                      : []),
-                  ],
-                },
-              ]
-            : []),
-          ...(vendorId
-            ? [
-                {
-                  OR: [
-                    { reorderVendorId: vendorId },
-                    { brand: { vendors: { some: { vendorId } } } },
-                  ],
-                },
-              ]
-            : []),
-        ],
-      },
-      select: {
-        id: true,
-        sku: true,
-        name: true,
-        currentStock: true,
-        reorderLevel: true,
-        costPrice: canSeeCost,
-        gstRate: true,
-        brandId: true,
-        categoryId: true,
-        reorderQty: true,
-        reorderVendorId: true,
-        bin: { select: { code: true, location: true } },
-        category: { select: { id: true, name: true } },
-        brand: { select: { name: true } },
-      },
-      take: categoryId ? 50 : 20,
+      where: buildWhere(),
+      select: selectShape,
+      take: q.length >= 2 ? 80 : 50,
       orderBy: { name: "asc" },
     });
 
-    return successResponse(products);
+    if (q.length >= 2 && qFp && products.length > 1) {
+      const qLower = q.toLowerCase();
+      const queryMentionsOld = /\bold\b/i.test(q);
+      const scored = products.map((p) => {
+        const skuLower = p.sku.toLowerCase();
+        const nameLower = p.name.toLowerCase();
+        let rank = 0;
+
+        if (skuLower === qLower) rank += 250;
+        else if (skuLower.startsWith(qLower) || skuLower.endsWith(`-${qLower}`)) rank += 140;
+        else if (skuLower.includes(qLower)) rank += 70;
+
+        if (nameLower === qLower) rank += 200;
+        else if (nameLower.includes(qLower)) rank += 45;
+
+        const pFp = parseProductFingerprint(p.name, p.brand?.name ? [p.brand.name] : undefined);
+        const cmp = compareProductFingerprints(qFp, pFp, { candidateSku: p.sku });
+        if (cmp.exact) rank += 120;
+        rank += cmp.score;
+
+        if (!queryMentionsOld && /^old\//i.test(p.name)) {
+          rank -= 30;
+        }
+
+        return { p, rank };
+      });
+
+      scored.sort((a, b) => b.rank - a.rank || a.p.name.localeCompare(b.p.name));
+      return successResponse(scored.slice(0, categoryId ? 50 : 25).map((s) => s.p));
+    }
+
+    return successResponse(products.slice(0, categoryId ? 50 : 25));
   } catch (error) {
     if (error instanceof AuthError) {
       return errorResponse(error.message, error.status);
