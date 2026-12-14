@@ -1,13 +1,13 @@
 "use client";
 
 import { use, useState, useEffect } from "react";
-import Link from "next/link";
-import { QrCode, Boxes, CheckCircle2, ShoppingBag, Package, Wrench } from "lucide-react";
+import { QrCode, Boxes, CheckCircle2, ShoppingBag, Package, Printer, Wrench } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ErrorBanner } from "@/components/ui/error-banner";
 import { WorkbenchHeader, KpiTile } from "@/components/ui/workbench";
+import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 
@@ -37,6 +37,11 @@ export default function SerialsPage({ params }: { params: Promise<{ id: string }
   const [productSku, setProductSku] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [printTarget, setPrintTarget] = useState<{
+    unitIds?: string[];
+    productId?: string;
+    heading: string;
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -83,13 +88,21 @@ export default function SerialsPage({ params }: { params: Promise<{ id: string }
           )
         }
         actions={
-          <Link
-            href={`/stock/${id}/barcode`}
-            className="min-h-[44px] inline-flex items-center gap-1.5 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] px-3.5 text-xs font-semibold text-white transition-colors focus-ring"
-          >
-            <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Barcodes</span>
-          </Link>
+          inStock > 0 ? (
+            <button
+              type="button"
+              onClick={() =>
+                setPrintTarget({
+                  productId: id,
+                  heading: `${productName || "Product"} · ${inStock} in-stock cycle${inStock === 1 ? "" : "s"}`,
+                })
+              }
+              className="min-h-[44px] inline-flex items-center gap-1.5 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] px-3.5 text-xs font-semibold text-white transition-colors focus-ring cursor-pointer"
+            >
+              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Print Labels ({inStock})</span>
+            </button>
+          ) : undefined
         }
       />
 
@@ -203,6 +216,21 @@ export default function SerialsPage({ params }: { params: Promise<{ id: string }
                       <p className="text-[11px] font-medium text-slate-500 mt-1 uppercase tracking-wide">
                         {s.condition.replace(/_/g, " ")}
                       </p>
+                      {s.status === "IN_STOCK" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPrintTarget({
+                              unitIds: [s.id],
+                              heading: `${s.serialCode} · ${productName || s.product.name}`,
+                            })
+                          }
+                          className="mt-2 min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:border-[#185ad8] hover:text-[#185ad8] text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <Printer className="h-3 w-3" aria-hidden="true" />
+                          <span>Print Label</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </CardContent>
@@ -210,6 +238,15 @@ export default function SerialsPage({ params }: { params: Promise<{ id: string }
             );
           })}
         </div>
+      )}
+
+      {printTarget && (
+        <UnitLabelSheet
+          unitIds={printTarget.unitIds}
+          productId={printTarget.productId}
+          heading={printTarget.heading}
+          onClose={() => setPrintTarget(null)}
+        />
       )}
 
       {!loading && serials.length === 0 && (

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
 import { Loader2, QrCode, UserCheck } from "lucide-react";
@@ -8,6 +8,7 @@ import { ActionConfirmation } from "@/components/ui/action-confirmation";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 import { LocationIconBox } from "@/components/ui/location-badge";
 import { useStores } from "@/hooks/use-sites";
+import { usePermissions } from "@/lib/use-permissions";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 
@@ -33,9 +34,12 @@ interface User {
 
 export default function NewStockAuditPage() {
   const { stores, loading: storesLoading } = useStores();
+  const { canApprove, loading: permissionsLoading } = usePermissions();
+  const canAssignOthers = canApprove("stock_audit");
   const router = useRouter();
   const { data: session } = useSession();
   const currentUser = session?.user as { userId?: string; name?: string } | undefined;
+  const autoStartedRef = useRef(false);
 
   const [storeId, setStoreId] = useState("");
   const [warehouseId, setWarehouseId] = useState("");
@@ -45,6 +49,7 @@ export default function NewStockAuditPage() {
 
   const [bins, setBins] = useState<Bin[]>([]);
   const [binsLoading, setBinsLoading] = useState(true);
+  const [binsLoadError, setBinsLoadError] = useState("");
   const [users, setUsers] = useState<User[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -63,7 +68,9 @@ export default function NewStockAuditPage() {
       if (cancelled) return;
       if (binsRes.error) {
         log.warn("bins load failed", { message: binsRes.error });
+        setBinsLoadError(binsRes.error);
       } else {
+        setBinsLoadError("");
         setBins(binsRes.data ?? []);
       }
       setBinsLoading(false);
@@ -74,7 +81,7 @@ export default function NewStockAuditPage() {
   }, []);
 
   useEffect(() => {
-    if (assignMode !== "team" || users.length > 0) return;
+    if (!canAssignOthers || assignMode !== "team" || users.length > 0) return;
     let cancelled = false;
     (async () => {
       const usersRes = await apiTry<User[]>("/api/users");
@@ -88,7 +95,7 @@ export default function NewStockAuditPage() {
     return () => {
       cancelled = true;
     };
-  }, [assignMode, users.length]);
+  }, [canAssignOthers, assignMode, users.length]);
 
   const effectiveStoreId = storeId || (stores.length === 1 ? stores[0].id : "");
   const selectedStore = stores.find((s) => s.id === effectiveStoreId) ?? null;
@@ -99,6 +106,47 @@ export default function NewStockAuditPage() {
   const warehouseBins = bins
     .filter((b) => b.warehouse?.id === effectiveWarehouseId)
     .sort((a, b) => a.code.localeCompare(b.code));
+
+  // Staff-level users (without `stock_audit.approve`) never see the manager assignment screen:
+  // auto-start/join their assigned location's audit and open Step 1: Scan Bin directly.
+  useEffect(() => {
+    if (permissionsLoading || canAssignOthers) return;
+    if (storesLoading || binsLoading) return;
+    if (!effectiveStoreId || !effectiveWarehouseId || warehouseBins.length === 0) return;
+    if (autoStartedRef.current) return;
+    autoStartedRef.current = true;
+
+    let cancelled = false;
+    (async () => {
+      const { data, error: err } = await apiTry<{ id: string }>("/api/stock-counts", {
+        method: "POST",
+        json: {
+          storeId: effectiveStoreId,
+          warehouseId: effectiveWarehouseId,
+          selfCount: true,
+        },
+      });
+      if (cancelled) return;
+      if (err || !data) {
+        autoStartedRef.current = false;
+        setError(err || "Failed to start stock audit");
+        return;
+      }
+      router.replace(`/stock-audit/${data.id}`);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    permissionsLoading,
+    canAssignOthers,
+    storesLoading,
+    binsLoading,
+    effectiveStoreId,
+    effectiveWarehouseId,
+    warehouseBins.length,
+    router,
+  ]);
 
   const selectStore = (id: string) => {
     setStoreId(id);
@@ -124,8 +172,9 @@ export default function NewStockAuditPage() {
       setError("This warehouse has no active bins yet. Add bins on /bins first.");
       return;
     }
-    const targetAssignee = assignMode === "self" ? currentUser?.userId : assignedTo;
-    if (!targetAssignee) {
+    const isSelf = !canAssignOthers || assignMode === "self";
+    const targetAssignee = isSelf ? currentUser?.userId : assignedTo;
+    if (!isSelf && !targetAssignee) {
       setError("Select who will scan this audit");
       return;
     }
@@ -140,11 +189,11 @@ export default function NewStockAuditPage() {
     }>("/api/stock-counts", {
       method: "POST",
       json: {
-        notes: notes.trim() || undefined,
+        notes: isSelf && !canAssignOthers ? undefined : notes.trim() || undefined,
         storeId: effectiveStoreId,
         warehouseId: effectiveWarehouseId,
-        assignedToId: targetAssignee,
-        selfCount: assignMode === "self",
+        ...(targetAssignee ? { assignedToId: targetAssignee } : {}),
+        selfCount: isSelf,
       },
     });
     setSubmitting(false);
@@ -155,9 +204,9 @@ export default function NewStockAuditPage() {
       return;
     }
 
-    // If counting self right now on phone PWA, jump straight into Step 1: Scan Bin!
-    if (assignMode === "self") {
-      router.push(`/stock-audit/${data.id}`);
+    // If counting self right now on phone PWA, replace history so Back returns cleanly to /stock-audit!
+    if (isSelf) {
+      router.replace(`/stock-audit/${data.id}`);
       return;
     }
 
@@ -174,16 +223,42 @@ export default function NewStockAuditPage() {
     });
   };
 
+  const isStoreFloor = selectedWarehouse?.kind === "FLOOR";
+  const siteNoun = isStoreFloor ? "store" : "warehouse";
+
   const missing: string[] = [];
   if (!effectiveStoreId) missing.push("store");
-  if (!effectiveWarehouseId) missing.push("warehouse");
-  else if (!binsLoading && warehouseBins.length === 0) missing.push("active bins in warehouse");
-  if (assignMode === "team" && !assignedTo) missing.push("team member");
+  if (!effectiveWarehouseId) missing.push("location");
+  else if (!binsLoading && warehouseBins.length === 0) missing.push(`active bins in ${siteNoun}`);
+  if (canAssignOthers && assignMode === "team" && !assignedTo) missing.push("team member");
+
+  // While staff-level auto-start is launching into Step 1: Scan Bin, show a clean direct loader
+  // instead of flashing the manager assignment screen.
+  if (
+    !error &&
+    !binsLoadError &&
+    (permissionsLoading ||
+      (!canAssignOthers &&
+        (storesLoading ||
+          binsLoading ||
+          (Boolean(effectiveStoreId) && Boolean(effectiveWarehouseId) && warehouseBins.length > 0))))
+  ) {
+    return (
+      <div className="py-16 flex flex-col items-center justify-center gap-3 text-center">
+        <Loader2 className="h-6 w-6 animate-spin text-[#185ad8]" aria-hidden="true" />
+        <p className="text-sm font-semibold text-slate-800">Opening Bin Scanner…</p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4 pb-12">
       <WorkbenchHeader
-        title="Start Whole-Warehouse Audit"
+        title={
+          selectedWarehouse
+            ? `Start ${isStoreFloor ? "Store" : "Warehouse"} Audit`
+            : "Start Stock Audit"
+        }
         backHref="/stock-audit"
         backLabel="Back to audits"
       />
@@ -260,13 +335,23 @@ export default function NewStockAuditPage() {
           </div>
         )}
 
-        {!binsLoading && selectedWarehouse && warehouseBins.length === 0 && (
+        {!binsLoading && binsLoadError ? (
+          <p className="text-xs font-semibold text-red-700">
+            Could not load bins: {binsLoadError}
+          </p>
+        ) : !binsLoading && selectedWarehouse && warehouseBins.length === 0 ? (
           <p className="text-xs font-semibold text-red-700">
             No active bins exist in {selectedWarehouse.name}. Create bins on /bins first.
           </p>
-        )}
+        ) : !binsLoading && selectedWarehouse ? (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-800">{selectedWarehouse.name}</span>
+            <span className="font-semibold text-[#185ad8]">{warehouseBins.length} active bins ready</span>
+          </div>
+        ) : null}
 
-        {/* Lead & Parallel Scanning */}
+        {/* Lead & Parallel Scanning (Manager / Admin level only) */}
+        {canAssignOthers && (
         <div className="space-y-3">
           <div>
             <label className="block text-xs font-bold uppercase tracking-[0.04em] text-slate-600 mb-2">
@@ -299,7 +384,7 @@ export default function NewStockAuditPage() {
               </button>
             </div>
             <p className="text-[11px] text-slate-500 mt-1.5">
-              2 or more warehouse staff can scan different bins at the same time in parallel.
+              2 or more {siteNoun} staff can scan different bins at the same time in parallel.
             </p>
           </div>
 
@@ -339,6 +424,7 @@ export default function NewStockAuditPage() {
             />
           </div>
         </div>
+        )}
 
         {error && (
           <div role="alert" className="bg-red-50 border border-red-200 rounded-lg p-3">
@@ -357,7 +443,7 @@ export default function NewStockAuditPage() {
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               <span>Starting Audit…</span>
             </>
-          ) : assignMode === "self" ? (
+          ) : !canAssignOthers || assignMode === "self" ? (
             <>
               <QrCode className="h-4 w-4" aria-hidden="true" />
               <span>Start Audit &amp; Open Bin Scanner →</span>
@@ -377,7 +463,7 @@ export default function NewStockAuditPage() {
         onClose={() => {
           const redirectTo = confirmation?.redirectTo;
           setConfirmation(null);
-          if (redirectTo) router.push(redirectTo);
+          if (redirectTo) router.replace(redirectTo);
         }}
         type={confirmation?.type || "success"}
         title={confirmation?.title || ""}

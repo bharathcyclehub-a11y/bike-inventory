@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Camera, Keyboard } from "lucide-react";
 import dynamic from "next/dynamic";
 import { Input } from "@/components/ui/input";
+import { apiTry } from "@/lib/api-client";
 import { unlockScanAudio } from "@/lib/scan-sound";
 
 const FastVideoScanner = dynamic(
@@ -11,11 +12,21 @@ const FastVideoScanner = dynamic(
   { ssr: false }
 );
 
+interface UnitSuggestion {
+  id: string;
+  unitCode: string;
+  status: string;
+  binCode: string | null;
+  sku: string;
+  name: string;
+}
+
 interface LiveBarcodeCameraProps {
   placeholder: string;
   paused?: boolean;
   busy?: boolean;
   autoStartCamera?: boolean;
+  stockCountId?: string;
   onScan: (code: string) => void;
 }
 
@@ -30,6 +41,7 @@ export function LiveBarcodeCamera({
   paused = false,
   busy = false,
   autoStartCamera = false,
+  stockCountId,
   onScan,
 }: LiveBarcodeCameraProps) {
   const lastScanRef = useRef<{ code: string; at: number }>({ code: "", at: 0 });
@@ -45,6 +57,28 @@ export function LiveBarcodeCamera({
   const [cameraError, setCameraError] = useState("");
   const [showManual, setShowManual] = useState(true);
   const [manualValue, setManualValue] = useState("");
+  const [suggestions, setSuggestions] = useState<UnitSuggestion[]>([]);
+
+  useEffect(() => {
+    const q = manualValue.trim();
+    if (!stockCountId || q.length < 2) {
+      setSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const { data } = await apiTry<UnitSuggestion[]>(
+        `/api/stock-counts/${stockCountId}/scan-item?mode=units&q=${encodeURIComponent(q)}`
+      );
+      if (!cancelled) {
+        setSuggestions(data ?? []);
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [manualValue, stockCountId]);
 
   const handleDetected = useCallback((decodedText: string) => {
     if (pausedRef.current) return;
@@ -125,29 +159,66 @@ export function LiveBarcodeCamera({
       )}
 
       {showManual && (
-        <form
-          onSubmit={handleManualSubmit}
-          className="p-2.5 bg-slate-900 border-t border-slate-800 flex items-center gap-2"
-        >
-          <Input
-            value={manualValue}
-            onChange={(e) => setManualValue(e.target.value)}
-            placeholder={placeholder}
-            autoCapitalize="characters"
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            disabled={busy}
-            className="min-h-[44px] bg-slate-950 border-slate-700 text-white placeholder:text-slate-400 font-mono text-sm"
-          />
-          <button
-            type="submit"
-            disabled={busy || !manualValue.trim()}
-            className="shrink-0 min-h-[44px] px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] disabled:opacity-50 text-xs font-bold text-white cursor-pointer"
+        <div className="bg-slate-900 border-t border-slate-800">
+          <form
+            onSubmit={handleManualSubmit}
+            className="p-2.5 flex items-center gap-2"
           >
-            {busy ? "…" : "Scan"}
-          </button>
-        </form>
+            <Input
+              value={manualValue}
+              onChange={(e) => setManualValue(e.target.value)}
+              placeholder={placeholder}
+              autoCapitalize="characters"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={busy}
+              className="min-h-[44px] bg-slate-950 border-slate-700 text-white placeholder:text-slate-400 font-mono text-sm"
+            />
+            <button
+              type="submit"
+              disabled={busy || !manualValue.trim()}
+              className="shrink-0 min-h-[44px] px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] disabled:opacity-50 text-xs font-bold text-white cursor-pointer"
+            >
+              {busy ? "…" : "Scan"}
+            </button>
+          </form>
+
+          {suggestions.length > 0 && (
+            <div className="max-h-56 overflow-y-auto border-t border-slate-800 divide-y divide-slate-800">
+              {suggestions.map((u) => (
+                <button
+                  key={u.id}
+                  type="button"
+                  onClick={() => {
+                    unlockScanAudio();
+                    setManualValue("");
+                    setSuggestions([]);
+                    onScan(u.unitCode);
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-slate-800/90 active:bg-slate-700 flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <p className="font-mono text-xs font-bold text-emerald-300 truncate">
+                      {u.unitCode}
+                      {u.binCode ? (
+                        <span className="ml-2 text-[10px] font-sans font-semibold text-slate-400">
+                          {u.binCode}
+                        </span>
+                      ) : null}
+                    </p>
+                    <p className="text-[11px] text-slate-300 truncate">
+                      {u.sku} · {u.name}
+                    </p>
+                  </div>
+                  <span className="shrink-0 rounded-md bg-[#185ad8] px-2 py-1 text-[10px] font-bold text-white">
+                    Tap
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

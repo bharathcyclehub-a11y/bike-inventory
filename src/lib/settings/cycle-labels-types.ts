@@ -16,7 +16,7 @@ export interface CycleLabelSettings {
 export const DEFAULT_CYCLE_LABEL_SETTINGS: CycleLabelSettings = {
   format: "roll_40x30_2ac",
   copiesPerCycle: 6,
-  serviceLine: "Service: 88920 31492",
+  serviceLine: "Service: 9844223174",
   promoLine: "",
   qrTargetUrl: "https://bharathcyclehub.store",
   brandLine1: "Free Gift",

@@ -118,6 +118,16 @@ const NOISE_WORDS = new Set([
   "bicycles",
   "bike",
   "bikes",
+  "complete",
+  "packaging",
+  "package",
+  "packed",
+  "skd",
+  "ckd",
+  "semi",
+  "knocked",
+  "down",
+  "carton",
   "inch",
   "inches",
   "matte",
@@ -143,8 +153,10 @@ const FULL_COLOR_SPLIT_RE =
 function preSplitSupplierText(raw: string): string {
   let s = raw
     .toLowerCase()
+    // Strip assembly percentage boilerplate like "50% SKD", "85% SKD", "100% CKD" before splitting digits
+    .replace(/\b\d{1,3}\s*%\s*(?:skd|ckd)?\b/gi, " ")
     // Strip quotes/brackets/slashes into clean spaces, preserving decimal point in 27.5
-    .replace(/['"`()[\]{},;:+|]+/g, " ")
+    .replace(/['"`()[\]{},;:+%|]+/g, " ")
     .replace(/[/_\\-]+/g, " ");
 
   // 1. Protect 700c wheel size
@@ -336,19 +348,35 @@ export function expandSearchTokenSynonyms(token: string): string[] {
  *     speed matches (when both specify speed, or catalog SKU encodes MS/SS) AND colors match!
  *   - `score`: numeric ranking score used for per-line AI candidate selection and search results.
  */
+export function effectiveCandidateSpeed(
+  candFp: ProductFingerprint,
+  candidateSku?: string | null
+): "ms" | "ss" | null {
+  // Product name speed ("MS" / "21S" / "SS") always takes priority over category SKU prefix
+  // (e.g. Zoho item C275SS-5072 is named "DAUNTLESS 27.5T MS SLR BLK" -> truly Multi-Speed "ms").
+  if (candFp.speed) return candFp.speed;
+  const skuUpper = (candidateSku || "").toUpperCase();
+  if (/^[A-Z0-9]*MS-/.test(skuUpper)) return "ms";
+  if (/^[A-Z0-9]*SS-/.test(skuUpper)) return "ss";
+  return null;
+}
+
 export function compareProductFingerprints(
   queryFp: ProductFingerprint,
   candFp: ProductFingerprint,
   options?: {
     candidateSku?: string;
     isVendorMatch?: boolean;
+    /**
+     * When true (default for supplier invoice matching, false for free-text user search),
+     * a bicycle line with a wheelSize and NO speed/gear marker (no 21S/24S/7S/MS) is Single-Speed
+     * and will never match a Multi-Speed ("ms") catalog product.
+     */
+    unlabeledBicycleIsSingleSpeed?: boolean;
   }
 ): { exact: boolean; score: number } {
   const skuUpper = (options?.candidateSku || "").toUpperCase();
-  // Many catalog SKUs encode speed directly in prefix ("C29MS-5082", "C26SS-6550") even when name omitted it!
-  const candEffectiveSpeed: "ms" | "ss" | null =
-    candFp.speed ??
-    (/^[A-Z0-9]*MS-/.test(skuUpper) ? "ms" : /^[A-Z0-9]*SS-/.test(skuUpper) ? "ss" : null);
+  const candEffectiveSpeed = effectiveCandidateSpeed(candFp, skuUpper);
 
   let score = options?.isVendorMatch ? 10 : 0;
 
@@ -389,8 +417,14 @@ export function compareProductFingerprints(
     sizeExact = false;
   }
 
-  // 3. Speed check (MS vs SS — hard penalty on mismatch: 21S/MS is NEVER Single Speed!)
+  // 3. Speed check (MS vs SS — hard penalty on mismatch: 21S/MS is NEVER Single Speed,
+  //    and on supplier invoices an unlabeled bicycle without 21S/7S/MS is Single Speed, NEVER MS!)
   let speedExact = true;
+  const inferSsForUnlabeledBike =
+    Boolean(options?.unlabeledBicycleIsSingleSpeed) &&
+    !queryFp.speed &&
+    Boolean(queryFp.wheelSize);
+
   if (queryFp.speed && candEffectiveSpeed) {
     if (queryFp.speed === candEffectiveSpeed) {
       score += 16;
@@ -399,8 +433,15 @@ export function compareProductFingerprints(
       speedExact = false;
     }
   } else if (queryFp.speed && !candEffectiveSpeed) {
-    // Query asked for 21S/MS or SS, candidate doesn't specify -> not guaranteed exact
+    // Query explicitly asked for 21S/MS or SS, candidate doesn't specify -> not guaranteed exact
     speedExact = false;
+  } else if (inferSsForUnlabeledBike) {
+    if (candEffectiveSpeed === "ms") {
+      score -= 35;
+      speedExact = false;
+    } else if (candEffectiveSpeed === "ss") {
+      score += 16;
+    }
   }
 
   // 4. Color check

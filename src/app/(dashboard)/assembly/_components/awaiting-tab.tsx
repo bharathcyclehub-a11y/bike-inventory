@@ -86,13 +86,6 @@ export function AwaitingTab({ mechanics, initialProductId, initialWarehouseId, o
 
   return (
     <div role="tabpanel" className="space-y-3 pb-20">
-      <div>
-        <h2 className="text-sm font-bold text-slate-900">Unassembled Inventory Awaiting Assignment</h2>
-        <p className="text-[11px] text-slate-500">
-          Received or put-away bicycles ready to be assigned to workshop mechanics. ★ bicycles are held for a priority delivery.
-        </p>
-      </div>
-
       <UnitFilterBar filters={filters} options={list.options} selectedProduct={list.selectedProduct} onChange={changeFilters} />
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
@@ -170,6 +163,15 @@ export function AwaitingTab({ mechanics, initialProductId, initialWarehouseId, o
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-xs font-bold text-[#185ad8]">{unit.unitCode}</span>
+                    {unit.receivedAt ? (
+                      <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-800">
+                        {Math.max(0, Math.floor((Date.now() - new Date(unit.receivedAt).getTime()) / 86_400_000))}d
+                      </span>
+                    ) : (
+                      <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                        Age Unknown
+                      </span>
+                    )}
                     <StarChip reservedFor={unit.reservedFor} />
                     <LevelChip level={unit.product.assemblyLevel} />
                   </div>
@@ -247,7 +249,7 @@ export function AwaitingTab({ mechanics, initialProductId, initialWarehouseId, o
               </button>
               <Button onClick={() => setAssignIds([...selected])} className="min-h-[44px] gap-1 bg-[#185ad8] font-bold text-white hover:bg-[#1047b3]">
                 <Plus className="h-4 w-4" />
-                Assign {selected.size}
+                Assign {selected.size} Box{selected.size === 1 ? "" : "es"} →
               </Button>
             </div>
           </div>

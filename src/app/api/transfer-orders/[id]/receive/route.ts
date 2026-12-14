@@ -323,16 +323,59 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             where: { id: { in: tuList.map((tu) => tu.id) } },
             data: { receivedAt: new Date() },
           });
-          // Group by per-unit scanned bin if set, else targetBinId
+          // Boxed unassembled store transfers (FLOOR) MUST route into the configured Assembly Bin.
+          const destWh = await tx.warehouse.findUnique({
+            where: { id: destId },
+            select: { kind: true, name: true, assemblyBinId: true },
+          });
+          const rawUnits = await tx.inventoryUnit.findMany({
+            where: { id: { in: tuList.map((tu) => tu.unitId) } },
+            select: { id: true, assembledAt: true, nonAssemblable: true, binId: true },
+          });
+          const unitMeta = new Map(rawUnits.map((u) => [u.id, u]));
+
           const byBin = new Map<string | null, string[]>();
+          const routedToAssemblyIds: string[] = [];
           for (const tu of tuList) {
-            const bId = tu.receivedBinId || targetBinId;
+            const meta = unitMeta.get(tu.unitId);
+            const isBoxedAssemblable = Boolean(meta && !meta.assembledAt && !meta.nonAssemblable);
+            const explicitBin = tu.receivedBinId || targetBinId;
+            if (isBoxedAssemblable && destWh?.kind === "FLOOR") {
+              if (!destWh.assemblyBinId) {
+                throw new Error(
+                  `Assembly Bin is not configured for ${destWh.name}. Configure it before receiving boxed bicycles.`
+                );
+              }
+              routedToAssemblyIds.push(tu.unitId);
+              const arr = byBin.get(destWh.assemblyBinId) ?? [];
+              arr.push(tu.unitId);
+              byBin.set(destWh.assemblyBinId, arr);
+              continue;
+            }
+            const bId = explicitBin ?? (isBoxedAssemblable ? destWh?.assemblyBinId ?? null : null);
+            if (!explicitBin && bId && bId === destWh?.assemblyBinId) {
+              routedToAssemblyIds.push(tu.unitId);
+            }
             const arr = byBin.get(bId) ?? [];
             arr.push(tu.unitId);
             byBin.set(bId, arr);
           }
           for (const [bId, uIds] of byBin) {
             await moveUnits(tx, uIds, destId, bId);
+          }
+          if (routedToAssemblyIds.length > 0 && destWh?.assemblyBinId) {
+            await tx.binMovementLog.createMany({
+              data: routedToAssemblyIds.map((uid) => ({
+                warehouseId: destId,
+                unitId: uid,
+                productId: item.productId,
+                quantity: 1,
+                fromBinId: unitMeta.get(uid)?.binId ?? null,
+                toBinId: destWh.assemblyBinId!,
+                reason: `Boxed Transfer In (${order.orderNo}) routed to Assembly Bin`,
+                movedById: user.id,
+              })),
+            });
           }
         }
         if (targetBinId && received > 0) {

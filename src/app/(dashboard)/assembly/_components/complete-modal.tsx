@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Camera, CheckCircle, X } from "lucide-react";
+import { AlertTriangle, Camera, CheckCircle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { FINAL_QC_CHECKLIST, type FinalQcChecklistPayload } from "@/lib/units/qc-checklist";
 import type { AssemblyTask, Bin } from "./types";
 
 const log = createLogger("assembly:complete-modal");
@@ -16,8 +17,27 @@ interface CompleteModalProps {
   onCompleted: (unitCode: string) => void;
 }
 
-/** Finish a build: photo (required), frame number, destination bin. */
+/** Finish Assembly / Display Prep (Pedal Fixing) / Final QC (6-point checklist). */
 export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps) {
+  const activity = task.activityType ?? "ASSEMBLY";
+  const isFinalQc = activity === "FINAL_QC";
+  const isDisplayPrep = activity === "DISPLAY_PREP";
+  const prodName = task.unit.product.name.toLowerCase();
+  const catName = task.unit.product.category.name.toLowerCase();
+  const [isEcycle, setIsEcycle] = useState(
+    catName.includes("e-cycle") || catName.includes("electric") || prodName.includes("emotorad")
+  );
+  const [qcChecklist, setQcChecklist] = useState<FinalQcChecklistPayload>({
+    brakes: false,
+    gears_drivetrain: false,
+    stem_handlebar_axles: false,
+    tyres_wheels: false,
+    bell_stand_accessories: false,
+    ecycle_power: false,
+  });
+  const [qcFailMode, setQcFailMode] = useState(false);
+  const [evidencePending, setEvidencePending] = useState(false);
+  const [scannedCode, setScannedCode] = useState("");
   const [photoDataUrl, setPhotoDataUrl] = useState<string>("");
   const [frameNumber, setFrameNumber] = useState<string>("");
   const [destinationBinId, setDestinationBinId] = useState<string>("");
@@ -58,8 +78,17 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!photoDataUrl.trim()) {
-      setErrorMsg("A build photo is required to complete assembly.");
+    const cleaned = scannedCode.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
+    const matchesUnit =
+      cleaned.length > 0 &&
+      (cleaned === task.unit.unitCode.toUpperCase() ||
+        (task.unit.frameNumber ? cleaned === task.unit.frameNumber.trim().toUpperCase() : false));
+    if (!matchesUnit) {
+      setErrorMsg(`Scan the exact barcode for ${task.unit.unitCode} to confirm completion.`);
+      return;
+    }
+    if (isFinalQc && qcFailMode && !photoDataUrl.trim() && !evidencePending) {
+      setErrorMsg("A defect photo (or Evidence Pending) is required when Final QC fails.");
       return;
     }
     setCompleting(true);
@@ -67,9 +96,18 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
     const { error, status } = await apiTry(`/api/assembly/tasks/${task.id}/complete`, {
       method: "POST",
       json: {
-        photoUrl: photoDataUrl,
+        scannedCode: cleaned,
+        photoUrl: photoDataUrl || undefined,
+        evidencePending: qcFailMode ? evidencePending : undefined,
         destinationBinId: destinationBinId || undefined,
         frameNumber: frameNumber.trim() || undefined,
+        ...(isFinalQc
+          ? {
+              qcChecklist,
+              qcPassed: !qcFailMode,
+              isEcycle,
+            }
+          : {}),
       },
     });
     setCompleting(false);
@@ -87,19 +125,106 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
         <div className="flex items-center justify-between">
           <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
             <CheckCircle className="h-4 w-4 text-emerald-600" />
-            Finish Assembly & Verification
+            {isFinalQc
+              ? "Final QC (6-Point Safety Check)"
+              : isDisplayPrep
+                ? "Complete Display Prep (Pedal Fixing)"
+                : "Complete Assembly"}
           </h3>
           <button type="button" onClick={onClose} aria-label="Close" className="text-slate-400 hover:text-slate-600">
             <X className="h-4 w-4" />
           </button>
         </div>
         <p className="mt-1 text-xs text-slate-500">
-          Verify bike build for <strong>{task.unit.unitCode}</strong>.
+          Unit <strong className="font-mono text-slate-900">{task.unit.unitCode}</strong> · {task.unit.product.name}
         </p>
+        {isDisplayPrep && (
+          <p className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+            Pedal fixing only — Store Staff will scan this bike into a Showroom Display Bin afterward.
+          </p>
+        )}
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5 text-xs">
           <div>
-            <label className="mb-1 block font-semibold text-slate-700">1. Bicycle Build Photo (Required)</label>
+            <label className="mb-1 block font-semibold text-slate-700">
+              Scan Unit Barcode to Complete (Required: <span className="font-mono">{task.unit.unitCode}</span>)
+            </label>
+            <Input
+              autoFocus
+              value={scannedCode}
+              onChange={(e) => {
+                setScannedCode(e.target.value);
+                setErrorMsg("");
+              }}
+              placeholder={`Scan ${task.unit.unitCode}...`}
+              className="h-11 font-mono text-xs uppercase"
+            />
+          </div>
+          {isFinalQc && (
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-800">6-Point Final QC Checklist</span>
+                <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={isEcycle}
+                    onChange={(e) => setIsEcycle(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded"
+                  />
+                  E-cycle
+                </label>
+              </div>
+              {FINAL_QC_CHECKLIST.map((item, idx) => {
+                const disabled = !item.requiredForAll && !isEcycle;
+                const checked = Boolean(qcChecklist[item.key]);
+                return (
+                  <label
+                    key={item.key}
+                    className={`flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-1.5 ${
+                      disabled
+                        ? "border-slate-100 bg-slate-100/60 text-slate-400"
+                        : checked
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                          : "border-slate-200 bg-white text-slate-800"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={disabled}
+                      checked={disabled ? false : checked}
+                      onChange={(e) =>
+                        setQcChecklist((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                      }
+                      className="h-4 w-4 rounded"
+                    />
+                    <span className="text-xs font-medium">
+                      {idx + 1}. {item.label}
+                      {disabled ? " (N/A)" : ""}
+                    </span>
+                  </label>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setQcFailMode((v) => !v)}
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${
+                  qcFailMode
+                    ? "border-rose-300 bg-rose-50 text-rose-700"
+                    : "border-slate-200 bg-white text-slate-600"
+                }`}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {qcFailMode ? "QC Failed — Defect Photo Required" : "Mark Final QC Failed (Report Defect)"}
+              </button>
+            </div>
+          )}
+
+          {(!isFinalQc || qcFailMode) && (
+          <div>
+            <label className="mb-1 block font-semibold text-slate-700">
+              {qcFailMode ? "Defect Photo (Required for QC Failure)" : "Photo (Optional — not required for normal work)"}
+            </label>
             <input
               type="file"
               accept="image/*"
@@ -130,7 +255,19 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
                 <span className="font-medium text-slate-600">Take Photo or Upload</span>
               </button>
             )}
+            {qcFailMode && (
+              <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={evidencePending}
+                  onChange={(e) => setEvidencePending(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded"
+                />
+                Camera/upload issue? Mark Evidence Pending
+              </label>
+            )}
           </div>
+          )}
 
           <div>
             <label className="mb-1 block font-semibold text-slate-700">2. Frame Number (Engraved on BB / Headtube)</label>
@@ -171,10 +308,22 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
             <Button
               size="sm"
               type="submit"
-              disabled={completing || !photoDataUrl}
+              disabled={
+                completing ||
+                !scannedCode.trim() ||
+                (isFinalQc && qcFailMode && !photoDataUrl.trim() && !evidencePending)
+              }
               className="min-h-[44px] bg-emerald-600 font-bold text-white hover:bg-emerald-700"
             >
-              {completing ? "Completing..." : "Complete Build"}
+              {completing
+                ? "Completing..."
+                : isFinalQc
+                  ? qcFailMode
+                    ? "Submit QC Failure"
+                    : "Confirm Final QC Passed"
+                  : isDisplayPrep
+                    ? "Complete Pedal Fixing"
+                    : "Complete Build"}
             </Button>
           </div>
         </form>

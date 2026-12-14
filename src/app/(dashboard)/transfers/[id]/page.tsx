@@ -103,8 +103,16 @@ function formatWhen(iso: string | null): string {
   return new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
 }
 
-export default function TransferDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default function TransferDetailPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ returnTo?: string }>;
+}) {
   const { id } = use(params);
+  const sp = use(searchParams);
+  const backHref = sp?.returnTo && sp.returnTo.startsWith("/transfers") ? sp.returnTo : "/transfers";
 
   const [order, setOrder] = useState<TransferDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -167,7 +175,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
       <div className="max-w-xl mx-auto pb-24 space-y-3">
         <ErrorBanner message={loadError ?? "Transfer not found"} onRetry={() => void refresh()} />
         <Link
-          href="/transfers"
+          href={backHref}
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back to Stock Transfer
@@ -377,7 +385,7 @@ export default function TransferDetailPage({ params }: { params: Promise<{ id: s
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <Link
-            href="/transfers"
+            href={backHref}
             aria-label="Back to Stock Transfer"
             className="h-10 w-10 -ml-2 rounded-lg inline-flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
           >

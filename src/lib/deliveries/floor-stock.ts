@@ -131,9 +131,10 @@ export function stockLines(lineItems: unknown): DeliveryLine[] {
     if (!sku || !(qty > 0)) continue;
     const cls = classifyInvoiceLine({ name: li.name, sku });
     if (!cls.requiresFloorStockHold) continue;
-    const prev = bySku.get(sku);
+    const key = sku.toLowerCase();
+    const prev = bySku.get(key);
     if (prev) prev.quantity += qty;
-    else bySku.set(sku, { name: String(li.name ?? sku), sku, quantity: qty });
+    else bySku.set(key, { name: String(li.name ?? sku), sku, quantity: qty });
   }
   return [...bySku.values()];
 }
@@ -143,7 +144,10 @@ export function stockLines(lineItems: unknown): DeliveryLine[] {
  * the old "Bharath Cycle Hub bin first, then any" pair of queries could only ever find one row.
  */
 export async function findDeliveryProduct(tx: Tx, sku: string) {
-  return tx.product.findUnique({ where: { sku }, select: { id: true, name: true } });
+  return tx.product.findFirst({
+    where: { sku: { equals: sku.trim(), mode: "insensitive" } },
+    select: { id: true, name: true },
+  });
 }
 
 interface DeliveryForStock {
@@ -522,7 +526,14 @@ export async function reconcileWarehouseReservations(
         await tx.delivery.update({ where: { id: d.id }, data: { stockReservedAt: null } });
         await tx.inventoryUnit.updateMany({
           where: { reservedForDeliveryId: d.id },
-          data: { reservedForDeliveryId: null, reservedAt: null },
+          data: {
+            reservedForDeliveryId: null,
+            reservedAt: null,
+            lastFinalQcAt: null,
+            lastFinalQcById: null,
+            lastFinalQcTaskId: null,
+            lastFinalQcDeliveryId: null,
+          },
         });
         releasedCount += 1;
       }
@@ -552,7 +563,14 @@ export async function reconcileWarehouseReservations(
       await tx.delivery.update({ where: { id: d.id }, data: { stockReservedAt: null } });
       await tx.inventoryUnit.updateMany({
         where: { reservedForDeliveryId: d.id },
-        data: { reservedForDeliveryId: null, reservedAt: null },
+        data: {
+          reservedForDeliveryId: null,
+          reservedAt: null,
+          lastFinalQcAt: null,
+          lastFinalQcById: null,
+          lastFinalQcTaskId: null,
+          lastFinalQcDeliveryId: null,
+        },
       });
       releasedCount += 1;
       const refreshed = await levelOf(tx, productId, warehouseId);

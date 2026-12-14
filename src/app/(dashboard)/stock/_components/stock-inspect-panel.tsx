@@ -9,6 +9,7 @@ import {
   Copy,
   Loader2,
   PackagePlus,
+  Printer,
   QrCode,
   Store,
   Warehouse as WarehouseIcon,
@@ -22,6 +23,8 @@ import { assemblyLevelLabel } from "@/lib/assembly-level";
 import {
   describeCondition,
   formatInr,
+  hasUnits,
+  liveUnitsCount,
   type StockProduct,
 } from "./stock-row";
 
@@ -56,6 +59,7 @@ export function StockInspectPanel({
   canCreateTransfer,
   mayAddStock,
   onAddStock,
+  onPrintLabels,
   onClose,
 }: {
   product: StockProduct;
@@ -64,6 +68,7 @@ export function StockInspectPanel({
   canCreateTransfer: boolean;
   mayAddStock: boolean;
   onAddStock: (p: StockProduct) => void;
+  onPrintLabels?: (p: StockProduct) => void;
   onClose: () => void;
 }) {
   const cacheRef = useRef<Map<string, ProductInspectDetail>>(new Map());
@@ -150,14 +155,26 @@ export function StockInspectPanel({
                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
               )}
             </button>
-            <Link
-              href={`/stock/${product.id}/barcode`}
-              aria-label="Open barcode label"
-              title="Open barcode label"
-              className="p-1 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition-colors"
-            >
-              <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-            </Link>
+            {onPrintLabels && hasUnits(product) ? (
+              <button
+                type="button"
+                onClick={() => onPrintLabels(product)}
+                aria-label="Print cycle barcode labels"
+                title="Print cycle barcode labels"
+                className="p-1 rounded text-[#185ad8] hover:bg-blue-50 transition-colors cursor-pointer"
+              >
+                <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ) : (
+              <Link
+                href={`/stock/${product.id}/barcode`}
+                aria-label="Open barcode label"
+                title="Open barcode label"
+                className="p-1 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition-colors"
+              >
+                <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            )}
             <span className="ml-auto text-xs font-semibold text-slate-700 tabular-nums">
               {formatInr(product.sellingPrice)}
             </span>
@@ -319,6 +336,16 @@ export function StockInspectPanel({
 
       {/* Contextual Action Buttons */}
       <div className="pt-3 flex flex-col gap-2 mt-auto">
+        {onPrintLabels && hasUnits(product) && (
+          <button
+            type="button"
+            onClick={() => onPrintLabels(product)}
+            className="w-full h-10 px-4 rounded-lg border border-blue-200 bg-blue-50/80 hover:bg-blue-100 text-[#185ad8] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Print Cycle Labels ({liveUnitsCount(product)})</span>
+          </button>
+        )}
         <Link
           href={detailHref}
           className="w-full h-11 px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-xs transition-colors focus-visible:outline-2 focus-visible:outline-blue-600"
@@ -327,8 +354,12 @@ export function StockInspectPanel({
           <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
         </Link>
         {(canCreateTransfer || (mayAddStock && product.status === "ACTIVE")) && (
-          <div className="grid grid-cols-2 gap-2">
-            {canCreateTransfer ? (
+          <div
+            className={`grid gap-2 ${
+              canCreateTransfer && mayAddStock && product.status === "ACTIVE" ? "grid-cols-2" : "grid-cols-1"
+            }`}
+          >
+            {canCreateTransfer && (
               <Link
                 href="/transfers/new"
                 className="h-10 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 transition-colors"
@@ -336,8 +367,6 @@ export function StockInspectPanel({
                 <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Log transfer</span>
               </Link>
-            ) : (
-              <div />
             )}
             {mayAddStock && product.status === "ACTIVE" && (
               <button

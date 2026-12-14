@@ -1,262 +1,268 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
+import { useState, useCallback } from "react";
 import Link from "next/link";
-import { Search, QrCode, Camera, Package, AlertCircle, CheckCircle2 } from "lucide-react";
-import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
+import {
+  CheckCircle2,
+  Clock,
+  MapPin,
+  Package,
+  Truck,
+  Wrench,
+  ClipboardCheck,
+  AlertCircle,
+  Loader2,
+  ArrowRight,
+} from "lucide-react";
+import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { Card, CardContent } from "@/components/ui/card";
-import { SkeletonList } from "@/components/ui/skeleton";
-import dynamic from "next/dynamic";
+import { Badge } from "@/components/ui/badge";
 import { apiTry } from "@/lib/api-client";
-import { playScanSound, unlockScanAudio } from "@/lib/scan-sound";
-import { createLogger } from "@/lib/logger";
 
-const FastVideoScanner = dynamic(
-  () => import("@/components/scanner/fast-video-scanner").then((m) => m.FastVideoScanner),
-  { ssr: false }
-);
-
-const log = createLogger("scanner:panel");
-
-interface SerialResult {
+interface UnitDetail {
   id: string;
-  serialCode: string;
+  unitCode: string;
+  frameNumber: string | null;
   status: string;
-  condition: string;
-  receivedAt: string;
-  soldAt: string | null;
-  customerName: string | null;
-  product: { name: string; sku: string; sellingPrice: number; mrp: number };
-  bin: { code: string; location: string } | null;
+  assembled: boolean;
+  nonAssemblable: boolean;
+  assembledAt: string | null;
+  createdAt: string;
+  warehouse: { id: string; name: string; code: string; kind: string };
+  bin: { id: string; code: string; name: string; floor: string | null } | null;
+  product: {
+    id: string;
+    sku: string;
+    name: string;
+    color: string | null;
+    mrp: number | null;
+    sellingPrice: number | null;
+    brand: { name: string } | null;
+    category: { name: string } | null;
+  };
 }
 
-interface ProductResult {
+interface TimelineEvent {
   id: string;
-  sku: string;
-  name: string;
-  currentStock: number;
-  sellingPrice: number;
-  mrp: number;
-  bin: { code: string; location: string } | null;
+  at: string;
+  kind: "CREATED" | "ASSEMBLED" | "BIN_MOVE" | "OUTBOUND" | "AUDIT";
+  title: string;
+  subtitle: string;
+  actor: string | null;
 }
 
-function fmt(val: number) {
-  return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(val);
+interface LookupResponse {
+  found: boolean;
+  code?: string;
+  unit?: UnitDetail;
+  events?: TimelineEvent[];
+}
+
+function fmtINR(val: number | null | undefined) {
+  if (val === null || val === undefined) return "—";
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    maximumFractionDigits: 0,
+  }).format(val);
+}
+
+function eventIcon(kind: TimelineEvent["kind"]) {
+  if (kind === "ASSEMBLED") return <Wrench className="h-4 w-4 text-emerald-600" />;
+  if (kind === "BIN_MOVE") return <ArrowRight className="h-4 w-4 text-blue-600" />;
+  if (kind === "OUTBOUND") return <Truck className="h-4 w-4 text-amber-600" />;
+  if (kind === "AUDIT") return <ClipboardCheck className="h-4 w-4 text-indigo-600" />;
+  return <Package className="h-4 w-4 text-slate-600" />;
 }
 
 /**
- * Barcode scan + search, without a page header. Rendered by `/scanner` and by the Labels tab on
- * `/assembly?tab=labels` (plan 1709, R29), so the two can never drift apart.
+ * Barcode Detail Panel:
+ * Scan any cycle barcode (camera or scanner gun) to view full Product Info + Chronological Timeline.
  */
 export function ScannerPanel() {
-  const [search, setSearch] = useState("");
-  const [serials, setSerials] = useState<SerialResult[]>([]);
-  const [products, setProducts] = useState<ProductResult[]>([]);
   const [loading, setLoading] = useState(false);
-  const [searched, setSearched] = useState(false);
-  const [searchError, setSearchError] = useState("");
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraError, setCameraError] = useState("");
-  const [lastScanned, setLastScanned] = useState("");
-  const lastScanRef = useRef<{ code: string; at: number }>({ code: "", at: 0 });
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<LookupResponse | null>(null);
 
-  const handleSearch = useCallback(async (code: string) => {
-    if (code.length < 2) return;
+  const lookupBarcode = useCallback(async (raw: string): Promise<boolean> => {
+    const code = raw.trim();
+    if (!code) return false;
     setLoading(true);
-    setSearched(true);
-    setSearchError("");
-    const { data, error, status } = await apiTry<{ serials?: SerialResult[]; products?: ProductResult[] }>(
-      `/api/serials/search?code=${encodeURIComponent(code)}`
+    setError("");
+    const res = await apiTry<LookupResponse>(
+      `/api/units/lookup?code=${encodeURIComponent(code)}`
     );
     setLoading(false);
-    if (error || !data) {
-      log.error("search failed", { status, length: code.length });
-      playScanSound("error");
-      setSearchError(error || "Search failed");
-      return;
+    if (res.error || !res.data) {
+      setError(res.error || "Lookup failed");
+      setResult(null);
+      return false;
     }
-    const foundCount = (data.serials?.length ?? 0) + (data.products?.length ?? 0);
-    playScanSound(foundCount > 0 ? "success" : "error");
-    setSerials(data.serials || []);
-    setProducts(data.products || []);
+    setResult(res.data);
+    return res.data.found;
   }, []);
 
-  const handleDetected = useCallback(
-    (decodedText: string) => {
-      const clean = decodedText.trim();
-      if (!clean) return;
-      const now = Date.now();
-      if (
-        lastScanRef.current.code.toUpperCase() === clean.toUpperCase() &&
-        now - lastScanRef.current.at < 1400
-      ) {
-        return;
-      }
-      lastScanRef.current = { code: clean, at: now };
-      setLastScanned(clean);
-      setSearch(clean);
-      void handleSearch(clean);
-    },
-    [handleSearch]
-  );
-
-  const totalResults = serials.length + products.length;
+  const unit = result?.unit;
+  const events = result?.events ?? [];
 
   return (
-    <div>
-      {/* Camera View */}
-      {cameraActive ? (
-        <div className="relative mb-4">
-          <FastVideoScanner
-            paused={loading}
-            onDetected={handleDetected}
-            onClose={() => setCameraActive(false)}
-            onError={(msg) => {
-              setCameraActive(false);
-              setCameraError(msg);
-            }}
-            className="rounded-xl"
+    <div className="max-w-2xl space-y-4">
+      <Card className="border-slate-300 bg-white">
+        <CardContent className="p-4 space-y-2">
+          <p className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700">
+            Scan Cycle Barcode
+          </p>
+          <InlineBarcodeInput
+            label="Scan cycle barcode"
+            placeholder="Scan or type cycle serial (e.g. C275MS-9514-1)"
+            buttonLabel="Lookup"
+            loading={loading}
+            autoFocus
+            onScan={lookupBarcode}
           />
-          {lastScanned && (
-            <div className="flex items-center gap-3 mt-2 bg-green-50 border border-green-200 rounded-xl p-3">
-              <CheckCircle2 className="h-7 w-7 text-green-600 shrink-0" />
-              <div className="flex-1 min-w-0">
-                <p className="text-[11px] font-medium text-green-800 uppercase tracking-wide">Scanned</p>
-                <p className="text-base font-mono font-bold text-green-700 tabular-nums truncate">{lastScanned}</p>
+        </CardContent>
+      </Card>
+
+      {loading && (
+        <div className="flex items-center gap-2 text-xs text-slate-500 px-1">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          <span>Loading product &amp; timeline…</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs font-medium text-red-800 flex items-center gap-2">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {result && !result.found && !loading && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 space-y-1">
+          <p className="font-semibold">Barcode not found: {result.code}</p>
+          <p className="text-amber-800">
+            This serial is not in live/historical unit records yet. If it is a new stray cycle, add it via{" "}
+            <Link href="/stock/temp-entry" className="underline font-semibold">
+              Temp Stock
+            </Link>
+            .
+          </p>
+        </div>
+      )}
+
+      {unit && (
+        <>
+          {/* Product & Current Location Card */}
+          <Card className="border-slate-300 bg-white">
+            <CardContent className="p-4 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="font-mono text-xs font-semibold text-blue-700">
+                    {unit.unitCode}
+                  </p>
+                  <h2 className="text-base font-bold text-slate-900 mt-0.5 leading-snug">
+                    {unit.product.name}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {unit.product.brand?.name ? `${unit.product.brand.name} · ` : ""}
+                    SKU: <span className="font-mono">{unit.product.sku}</span>
+                    {unit.product.color ? ` · ${unit.product.color}` : ""}
+                  </p>
+                </div>
+                <Badge variant="default" className="shrink-0">
+                  {unit.status}
+                </Badge>
               </div>
-            </div>
-          )}
-        </div>
-      ) : (
-        <button
-          onClick={() => {
-            unlockScanAudio();
-            setCameraError("");
-            setCameraActive(true);
-          }}
-          className="w-full min-h-[56px] flex items-center justify-center gap-2 bg-slate-100 rounded-xl py-6 mb-4 font-medium hover:bg-slate-200 transition-colors focus-ring cursor-pointer"
-        >
-          <Camera className="h-6 w-6 text-slate-500" />
-          <span className="text-sm font-medium text-slate-600">Tap to scan barcode</span>
-        </button>
-      )}
 
-      {cameraError && (
-        <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-lg p-3 mb-3">
-          <AlertCircle className="h-5 w-5 text-red-500 shrink-0" />
-          <p className="text-sm text-red-600">{cameraError}</p>
-        </div>
-      )}
-
-      {/* Search */}
-      <div className="relative mb-4">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-        <Input
-          placeholder="Search by serial, SKU, or product name..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") handleSearch(search); }}
-          className="pl-9 pr-16"
-        />
-        <button onClick={() => handleSearch(search)}
-          className="absolute right-1.5 top-1/2 -translate-y-1/2 bg-[#185ad8] hover:bg-[#1047b3] text-white px-3.5 py-2 rounded-md text-xs font-medium transition-colors focus-ring">
-          Search
-        </button>
-      </div>
-
-      {/* Search Error */}
-      {searchError && (
-        <div className="flex items-center gap-2 bg-amber-50 border border-amber-200 rounded-lg p-2.5 mb-3">
-          <AlertCircle className="h-4 w-4 text-amber-500 shrink-0" />
-          <p className="text-xs text-amber-700">{searchError}</p>
-          <button onClick={() => setSearchError("")} className="text-amber-500 ml-auto text-xs underline">dismiss</button>
-        </div>
-      )}
-
-      {/* Results */}
-      {loading ? (
-        <SkeletonList count={3} type="card" />
-      ) : totalResults > 0 ? (
-        <div className="space-y-3">
-          <p className="text-xs text-slate-500">{totalResults} result{totalResults !== 1 ? "s" : ""}</p>
-
-          {/* Product Results */}
-          {products.length > 0 && (
-            <>
-              <p className="text-xs font-semibold text-slate-700 uppercase tracking-wide">Products</p>
-              {products.map((p) => (
-                <Link key={p.id} href={`/stock/${p.id}`}>
-                  <Card className="hover:bg-slate-50 transition-colors">
-                    <CardContent className="p-3">
-                      <div className="flex items-start justify-between mb-1">
-                        <div className="flex-1 min-w-0 mr-2">
-                          <p className="text-sm font-medium text-slate-900">{p.name}</p>
-                          <p className="text-xs text-slate-500">{p.sku}</p>
-                        </div>
-                        <Badge variant={p.currentStock > 0 ? "success" : "danger"}>
-                          {p.currentStock > 0 ? `${p.currentStock} in stock` : "Out of stock"}
-                        </Badge>
-                      </div>
-                      <div className="flex flex-wrap gap-3 text-xs mt-1.5 tabular-nums">
-                        <span className="text-green-600">Sell: {fmt(p.sellingPrice)}</span>
-                        <span className="text-slate-500">MRP: {fmt(p.mrp)}</span>
-                        {p.bin && <span className="text-slate-500">Bin: {p.bin.code} ({p.bin.location})</span>}
-                      </div>
-                    </CardContent>
-                  </Card>
-                </Link>
-              ))}
-            </>
-          )}
-
-          {/* Serial Results */}
-          {serials.length > 0 && (
-            <>
-              <p className="text-xs font-semibold text-slate-700 uppercase tracking-wide mt-2">Serial Items</p>
-              {serials.map((s) => (
-                <Card key={s.id}>
-                  <CardContent className="p-3">
-                    <div className="flex items-start justify-between mb-1.5">
-                      <div className="flex-1 min-w-0 mr-2">
-                        <p className="text-lg font-mono font-bold text-slate-900 tabular-nums break-all">{s.serialCode}</p>
-                        <p className="text-sm text-slate-700">{s.product.name}</p>
-                        <p className="text-xs text-slate-500">{s.product.sku}</p>
-                      </div>
-                      <Badge variant={s.status === "IN_STOCK" ? "success" : s.status === "SOLD" ? "info" : s.status === "DAMAGED" ? "danger" : "warning"}>
-                        {s.status.replace(/_/g, " ")}
-                      </Badge>
-                    </div>
-                    <div className="flex flex-wrap gap-3 text-xs mt-2 tabular-nums">
-                      <span className="text-green-600">Sell: {fmt(s.product.sellingPrice)}</span>
-                      <span className="text-slate-500">MRP: {fmt(s.product.mrp)}</span>
-                      {s.bin && <span className="text-slate-500">Bin: {s.bin.code}</span>}
-                    </div>
-                    {s.customerName && (
-                      <p className="text-xs text-slate-500 mt-1">Customer: {s.customerName}</p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-xs">
+                <div>
+                  <p className="text-[10px] uppercase font-semibold text-slate-500">Location</p>
+                  <p className="font-semibold text-slate-900 mt-0.5 truncate">
+                    {unit.warehouse.name}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase font-semibold text-slate-500">Current Bin</p>
+                  <p className="font-mono font-bold text-slate-900 mt-0.5 flex items-center gap-1">
+                    <MapPin className="h-3 w-3 text-slate-500" />
+                    {unit.bin ? unit.bin.code : "Unassigned"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase font-semibold text-slate-500">Condition</p>
+                  <p className="font-semibold text-slate-900 mt-0.5 flex items-center gap-1">
+                    {unit.assembled ? (
+                      <>
+                        <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                        Built
+                      </>
+                    ) : (
+                      "Unassembled"
                     )}
-                    <p className="text-xs text-slate-400 mt-1">
-                      Received: {new Date(s.receivedAt).toLocaleDateString("en-IN")}
-                      {s.soldAt && ` | Sold: ${new Date(s.soldAt).toLocaleDateString("en-IN")}`}
-                    </p>
-                  </CardContent>
-                </Card>
-              ))}
-            </>
-          )}
-        </div>
-      ) : searched && !loading ? (
-        <div className="text-center py-8">
-          <QrCode className="h-10 w-10 text-slate-300 mx-auto mb-2" />
-          <p className="text-sm text-slate-400">No results found</p>
-          <p className="text-xs text-slate-300">Try a different search term</p>
-        </div>
-      ) : (
-        <div className="text-center py-8">
-          <Package className="h-10 w-10 text-slate-300 mx-auto mb-2" />
-          <p className="text-sm text-slate-500">Scan a barcode or search manually</p>
-          <p className="text-xs text-slate-400 mt-1">Find stock, check location, and view pricing</p>
-        </div>
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase font-semibold text-slate-500">MRP / Price</p>
+                  <p className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {fmtINR(unit.product.sellingPrice ?? unit.product.mrp)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between text-xs pt-0.5">
+                <Link
+                  href={`/stock/${unit.product.id}`}
+                  className="text-blue-700 font-semibold hover:underline"
+                >
+                  Open Product in Stock →
+                </Link>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Product Timeline */}
+          <Card className="border-slate-200 bg-white">
+            <CardContent className="p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 flex items-center gap-1.5">
+                  <Clock className="h-3.5 w-3.5 text-slate-500" />
+                  Product Timeline ({events.length})
+                </h3>
+              </div>
+
+              {events.length === 0 ? (
+                <p className="text-xs text-slate-500">No timeline events recorded yet.</p>
+              ) : (
+                <div className="relative pl-5 space-y-3.5 before:content-[''] before:absolute before:left-[7px] before:top-1.5 before:bottom-1.5 before:w-px before:bg-slate-200">
+                  {events.map((ev) => (
+                    <div key={ev.id} className="relative">
+                      <div className="absolute -left-5 top-0.5 h-4 w-4 rounded-full bg-white border border-slate-200 flex items-center justify-center">
+                        {eventIcon(ev.kind)}
+                      </div>
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-slate-900">{ev.title}</p>
+                          <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                            {new Date(ev.at).toLocaleString("en-IN", {
+                              day: "2-digit",
+                              month: "short",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600">{ev.subtitle}</p>
+                        {ev.actor && (
+                          <p className="text-[11px] text-slate-400">By {ev.actor}</p>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </>
       )}
     </div>
   );

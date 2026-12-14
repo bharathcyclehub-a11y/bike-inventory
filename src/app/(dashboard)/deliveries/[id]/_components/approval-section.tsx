@@ -66,7 +66,11 @@ export function ApprovalSection({ data, deliveryId, canApprove, canRequest, onCh
     onChanged();
   };
 
-  const canAsk = canRequest && REQUEST_STATUSES.includes(data.status);
+  const canAsk =
+    canRequest &&
+    !canApprove &&
+    (state === "none" || state === "returned") &&
+    REQUEST_STATUSES.includes(data.status);
 
   return (
     <Card className="mb-3 rounded-xl border-slate-200 bg-white">

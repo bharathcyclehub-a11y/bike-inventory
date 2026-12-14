@@ -62,6 +62,20 @@ export async function POST(req: NextRequest) {
         ? 2
         : 3;
 
+    const defaultPerms = await prisma.permission.findMany({
+      where: {
+        OR: [
+          { module: { key: "stock_audit" }, action: { in: ["view", "create", "edit"] } },
+          { module: { key: "barcode" }, action: { in: ["view", "create"] } },
+        ],
+      },
+      select: { id: true },
+    });
+
+    const initialPermissionIds = Array.from(
+      new Set([...(data.permissionIds ?? []), ...defaultPerms.map((p) => p.id)]),
+    );
+
     const role = await prisma.role.create({
       data: {
         key,
@@ -71,8 +85,8 @@ export async function POST(req: NextRequest) {
         // so an admin cannot accidentally mint an undeletable role.
         isSystem: false,
         hierarchyLevel: data.hierarchyLevel ?? defaultHierarchyLevel,
-        permissions: data.permissionIds?.length
-          ? { create: data.permissionIds.map((permissionId) => ({ permissionId })) }
+        permissions: initialPermissionIds.length
+          ? { create: initialPermissionIds.map((permissionId) => ({ permissionId })) }
           : undefined,
       },
       select: { id: true, key: true, name: true, description: true, isActive: true, hierarchyLevel: true },

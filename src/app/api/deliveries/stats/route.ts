@@ -44,7 +44,7 @@ export async function GET() {
         COUNT(*) FILTER (WHERE "status" = 'WALK_OUT' AND "deliveredAt" >= ${startOfMonth})::int AS "walkOut",
         COUNT(*) FILTER (WHERE "status" = 'WALK_OUT' AND "deliveredAt" >= ${startOfDay})::int AS "walkOutToday"
       FROM "Delivery"
-      WHERE ("invoiceType" IS NULL OR "invoiceType" <> 'SERVICE')
+      WHERE ("invoiceType" IS NULL OR "invoiceType" NOT IN ('SERVICE', 'NON_BICYCLE'))
     `;
 
     const pending = row?.pending ?? 0;

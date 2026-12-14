@@ -9,7 +9,6 @@ import { apiTry } from "@/lib/api-client";
 import {
   DEFAULT_CYCLE_LABEL_SETTINGS,
   type CycleLabelCopies,
-  type CycleLabelFormat,
   type CycleLabelSettings,
 } from "@/lib/settings/cycle-labels-types";
 
@@ -40,7 +39,7 @@ export default function CycleLabelSettingsPage() {
     setSavedMsg("");
     const { data, error: err } = await apiTry<CycleLabelSettings>("/api/settings/cycle-labels", {
       method: "PUT",
-      json: settings,
+      json: { ...settings, format: "roll_40x30_2ac" },
     });
     setSaving(false);
     if (err || !data) {
@@ -112,50 +111,19 @@ export default function CycleLabelSettingsPage() {
         >
           <Card>
             <CardContent className="p-4 space-y-5">
-              <fieldset className="space-y-2">
-                <legend className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Cycle Label Roll / Print Size
-                </legend>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {(
-                    [
-                      {
-                        value: "roll_40x30_2ac",
-                        title: "40×30 mm 2-Up Roll (Active)",
-                        desc: "84×30 mm silver polyester · 2 across",
-                      },
-                      {
-                        value: "silver_2up",
-                        title: "100×50 mm (2-Up Fallback)",
-                        desc: "2 cards side-by-side on 100×50 roll",
-                      },
-                      {
-                        value: "a4_grid",
-                        title: "A4 Sheet (3 × 7)",
-                        desc: "Standard laser / inkjet printer",
-                      },
-                    ] as { value: CycleLabelFormat; title: string; desc: string }[]
-                  ).map((opt) => {
-                    const active = settings.format === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => setSettings((s) => ({ ...s, format: opt.value }))}
-                        className={`min-h-[56px] rounded-xl border p-3 text-left transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 ${
-                          active
-                            ? "border-2 border-slate-900 bg-slate-50"
-                            : "border-slate-200 bg-white hover:border-slate-300"
-                        }`}
-                      >
-                        <p className="text-xs font-bold text-slate-900">{opt.title}</p>
-                        <p className="text-[11px] text-slate-500 mt-0.5">{opt.desc}</p>
-                      </button>
-                    );
-                  })}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Cycle Label Roll Size
+                  </p>
+                  <p className="text-xs font-bold text-slate-900 mt-0.5">
+                    40×30 mm 2-Up Silver Roll (84×30 mm · 2 across)
+                  </p>
                 </div>
-              </fieldset>
+                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800 shrink-0">
+                  Standard
+                </span>
+              </div>
 
               <fieldset className="space-y-2">
                 <legend className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
@@ -320,7 +288,7 @@ export default function CycleLabelSettingsPage() {
                     Windows Printer: <strong className="font-mono text-slate-950">Cycle Label (40x30)</strong>
                   </p>
                   <p className="text-[11px] text-slate-600">
-                    Page: <span className="font-mono">84 × 30 mm</span> · Ribbon: ON · Darkness: 14 · Margins: <strong>None</strong> · Scale: <strong>100%</strong>
+                    Page: <span className="font-mono">84 × 30 mm</span> · Ribbon: ON · Darkness: <strong>9</strong> · Dithering: <strong>None</strong> · Margins: <strong>None</strong> · Scale: <strong>100%</strong>
                   </p>
                 </div>
                 <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3 space-y-1">
@@ -366,9 +334,6 @@ export default function CycleLabelSettingsPage() {
                               <p className="text-xs font-extrabold text-black leading-tight line-clamp-3">
                                 Trek Marlin 5 Gen 3 (Red)
                               </p>
-                              <p className="text-[10.5px] font-extrabold text-black mt-1 truncate">
-                                {settings.serviceLine || "Service: 88920 31492"}
-                              </p>
                             </div>
                             <div className="flex flex-col items-center shrink-0">
                               <div className="h-7 w-7 border border-black/40 rounded-[2px] flex items-center justify-center bg-slate-50">
@@ -385,6 +350,9 @@ export default function CycleLabelSettingsPage() {
                               </span>
                             </div>
                           </div>
+                          <p className="text-[10.5px] font-extrabold text-black leading-tight whitespace-nowrap">
+                            {settings.serviceLine || "Service: 9844223174"}
+                          </p>
                           {settings.promoLine && (
                             <p className="text-[7.5px] font-extrabold text-black text-center truncate">
                               {settings.promoLine}

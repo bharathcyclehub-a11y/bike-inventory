@@ -34,8 +34,58 @@ export async function GET(req: NextRequest) {
   try {
     await requireFeature("stock_audit", "view");
     const q = (req.nextUrl.searchParams.get("q") ?? "").trim();
+    const mode = req.nextUrl.searchParams.get("mode");
     if (q.length < 2) {
       return successResponse([]);
+    }
+
+    if (mode === "units") {
+      const compact = q.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+      // Pull direct contains matches first, plus any hyphen-stripped match using the trailing digits/number token
+      const digitToken = q.match(/\d{3,}/)?.[0] ?? "";
+      const unitHits = await prisma.inventoryUnit.findMany({
+        where: {
+          status: { notIn: ["SOLD", "EXPECTED"] },
+          OR: [
+            { unitCode: { contains: q, mode: "insensitive" } },
+            { product: { sku: { contains: q, mode: "insensitive" } } },
+            { product: { name: { contains: q, mode: "insensitive" } } },
+            ...(digitToken ? [{ unitCode: { contains: digitToken, mode: "insensitive" as const } }] : []),
+          ],
+        },
+        select: {
+          id: true,
+          unitCode: true,
+          status: true,
+          bin: { select: { code: true } },
+          product: { select: { id: true, sku: true, name: true } },
+        },
+        orderBy: { unitCode: "asc" },
+        take: 40,
+      });
+
+      const scoreUnit = (unitCode: string) => {
+        const raw = unitCode.toUpperCase();
+        const flat = raw.replace(/[^A-Z0-9]/g, "");
+        if (raw === q.toUpperCase() || flat === compact) return 0;
+        if (raw.startsWith(q.toUpperCase()) || flat.startsWith(compact)) return 1;
+        if (raw.includes(q.toUpperCase()) || flat.includes(compact)) return 2;
+        return 3;
+      };
+
+      const ranked = unitHits
+        .sort((a, b) => scoreUnit(a.unitCode) - scoreUnit(b.unitCode) || a.unitCode.localeCompare(b.unitCode))
+        .slice(0, 12)
+        .map((u) => ({
+          id: u.id,
+          unitCode: u.unitCode,
+          status: u.status,
+          binCode: u.bin?.code ?? null,
+          sku: u.product.sku,
+          name: u.product.name,
+        }));
+
+      return successResponse(ranked);
     }
 
     const words = q.split(/\s+/).filter(Boolean);
@@ -43,6 +93,7 @@ export async function GET(req: NextRequest) {
       id: true,
       sku: true,
       name: true,
+      color: true,
       brand: { select: { name: true } },
       category: { select: { name: true } },
     } as const;
@@ -55,7 +106,7 @@ export async function GET(req: NextRequest) {
         },
         select: selectFields,
         orderBy: { sku: "asc" },
-        take: 12,
+        take: 15,
       }),
       prisma.product.findMany({
         where: {
@@ -64,13 +115,14 @@ export async function GET(req: NextRequest) {
             OR: [
               { sku: { contains: w, mode: "insensitive" as const } },
               { name: { contains: w, mode: "insensitive" as const } },
+              { color: { contains: w, mode: "insensitive" as const } },
               { brand: { name: { contains: w, mode: "insensitive" as const } } },
             ],
           })),
         },
         select: selectFields,
         orderBy: { name: "asc" },
-        take: 15,
+        take: 20,
       }),
     ]);
 
@@ -90,11 +142,12 @@ export async function GET(req: NextRequest) {
 
     const sorted = [...merged.values()]
       .sort((a, b) => score(a.sku) - score(b.sku) || a.sku.localeCompare(b.sku))
-      .slice(0, 15)
+      .slice(0, 20)
       .map((p) => ({
         id: p.id,
         sku: p.sku,
         name: p.name,
+        color: p.color ?? null,
         brandName: p.brand?.name ?? null,
         categoryName: p.category?.name ?? null,
       }));
@@ -134,7 +187,17 @@ export async function POST(
       where: { id },
       include: {
         warehouse: { select: { id: true, name: true } },
-        stockCountBins: { select: { id: true, binId: true, status: true } },
+        stockCountBins: {
+          select: {
+            id: true,
+            binId: true,
+            status: true,
+            startedById: true,
+            savedById: true,
+            startedBy: { select: { name: true } },
+            savedBy: { select: { name: true } },
+          },
+        },
       },
     });
     if (!sc) return errorResponse("Stock audit not found", 404);
@@ -166,6 +229,13 @@ export async function POST(
       return errorResponse("That bin does not match this audit's bin", 400);
     }
 
+    if (scBin && scBin.status === "SAVED") {
+      return errorResponse(
+        "This bin is already Saved ✓ — tap Reopen Bin first before scanning more items.",
+        409
+      );
+    }
+
     // Load all active bins in this warehouse once so we can resolve rules and detect accidental bin-label scans
     const [warehouseBins, warehouseRules] = await Promise.all([
       prisma.bin.findMany({
@@ -190,6 +260,14 @@ export async function POST(
     const activeBin = warehouseBinsById.get(binId);
     if (!activeBin) {
       return errorResponse("Active bin is no longer available in this warehouse", 400);
+    }
+
+    // Guard against accidentally scanning a customer store QR URL with a 2D handheld scanner gun
+    if (/^https?:\/\//i.test(rawCode)) {
+      return errorResponse(
+        "That is the customer Free Gift QR code — scan the horizontal barcode bars below it.",
+        400
+      );
     }
 
     // Guard against accidentally scanning a rack `BIN:...` sticker while in item-scan mode
@@ -363,6 +441,8 @@ export async function POST(
     if (!ruleCheck.allowed) {
       const incQty = unit ? 1 : quantity ?? 1;
       const misplaced = await prisma.$transaction(async (tx) => {
+        const auditLockKey = `stock-count:${id}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${auditLockKey}))`;
         // Idempotent for unique U-* units: scanning the same misplaced bicycle twice does not create 2 move tasks
         if (unit) {
           const existingQueued = await tx.stockCountMisplacedItem.findFirst({
@@ -432,6 +512,10 @@ export async function POST(
     const inc = unit ? 1 : quantity ?? 1;
 
     const matchOutcome = await prisma.$transaction(async (tx) => {
+      // Serialize concurrent scans inside the same audit so 2+ phones never lose counts or create duplicate rows
+      const auditLockKey = `stock-count:${id}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${auditLockKey}))`;
+
       if (unit) {
         const alreadyInAudit = await tx.stockCountItem.findFirst({
           where: {
@@ -530,10 +614,14 @@ export async function POST(
         },
       });
 
-      if (scBin && scBin.status !== "IN_PROGRESS") {
+      if (scBin && (scBin.status !== "IN_PROGRESS" || !scBin.startedById)) {
         await tx.stockCountBin.update({
           where: { id: scBin.id },
-          data: { status: "IN_PROGRESS", savedAt: null },
+          data: {
+            status: "IN_PROGRESS",
+            savedAt: null,
+            startedById: scBin.startedById ?? user.id,
+          },
         });
       }
 
@@ -599,15 +687,25 @@ export async function DELETE(
         storeId: true,
         warehouseId: true,
         status: true,
-        _count: { select: { stockCountBins: true } },
+        stockCountBins: {
+          select: {
+            binId: true,
+            status: true,
+            startedById: true,
+            startedBy: { select: { name: true } },
+            savedById: true,
+            savedBy: { select: { name: true } },
+          },
+        },
       },
     });
     if (!sc) return errorResponse("Stock audit not found", 404);
+    const isMultiBin = sc.stockCountBins.length > 0;
     const canUndo = canParticipateInStockCount(user, {
       assignedToId: sc.assignedToId,
       storeId: sc.storeId,
       warehouseId: sc.warehouseId,
-      isMultiBin: sc._count.stockCountBins > 0,
+      isMultiBin,
     });
     if (!canUndo) {
       return errorResponse("Only team members in this warehouse can undo a scan", 403);
@@ -616,6 +714,16 @@ export async function DELETE(
       return errorResponse("Scans can only be undone while the audit is in progress", 409);
     }
 
+    const assertUndoBinUnlocked = (binIdToCheck: string | null) => {
+      if (!isMultiBin || !binIdToCheck) return null;
+      const b = sc.stockCountBins.find((row) => row.binId === binIdToCheck);
+      if (!b) return null;
+      if (b.status === "SAVED") {
+        return "This bin is already Saved ✓ — reopen the bin before undoing.";
+      }
+      return null;
+    };
+
     const { misplacedItemId, itemId, unitId, decrementBy } = parsed.data;
 
     if (misplacedItemId) {
@@ -623,6 +731,8 @@ export async function DELETE(
         where: { id: misplacedItemId, stockCountId: id },
       });
       if (!existing) return errorResponse("Misplaced scan entry not found", 404);
+      const lockErr = assertUndoBinUnlocked(existing.foundInBinId);
+      if (lockErr) return errorResponse(lockErr, 409);
       if (existing.status === "MOVED") {
         return errorResponse("This item has already been physically moved and cannot be undone", 409);
       }
@@ -635,7 +745,18 @@ export async function DELETE(
     }
 
     if (itemId) {
+      const lineBin = await prisma.stockCountItem.findFirst({
+        where: { id: itemId, stockCountId: id },
+        select: { binId: true },
+      });
+      if (lineBin) {
+        const lockErr = assertUndoBinUnlocked(lineBin.binId);
+        if (lockErr) return errorResponse(lockErr, 409);
+      }
       const updated = await prisma.$transaction(async (tx) => {
+        const auditLockKey = `stock-count:${id}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${auditLockKey}))`;
+
         const line = await tx.stockCountItem.findFirst({
           where: { id: itemId, stockCountId: id },
         });

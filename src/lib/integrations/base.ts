@@ -33,6 +33,73 @@ export const PROVIDER_LABELS: Record<ProviderKey, string> = {
   ZOHO_INVENTORY: "Zoho Inventory",
 };
 
+/** Raised when an upstream integration explicitly rejects with HTTP 429 cooldown. */
+export class IntegrationRateLimitError extends Error {
+  readonly status = 429;
+  constructor(
+    readonly provider: ProviderKey,
+    readonly retryAfterSeconds: number,
+    message: string
+  ) {
+    super(message);
+    this.name = "IntegrationRateLimitError";
+  }
+}
+
+const MAX_INLINE_RETRY_AFTER_SECONDS = 5;
+const rateLimitCooldownUntil = new Map<string, number>();
+const rateLimitCooldownLoaded = new Set<string>();
+
+function rateLimitBucketForEndpoint(endpoint: string, key?: EndpointKey): string {
+  if (key === "serialnumbers.list.inventory" || endpoint.startsWith("/items/serialnumbers")) {
+    return "serialnumbers";
+  }
+  return "general";
+}
+
+function cooldownSettingKey(provider: ProviderKey, bucket: string): string {
+  return `RATE_LIMIT_COOLDOWN:${provider}:${bucket}`;
+}
+
+function formatRateLimitMessage(label: string, bucket: string, remainingSec: number): string {
+  const safeSec = Math.max(1, Math.ceil(remainingSec));
+  const waitText =
+    safeSec >= 120
+      ? `${Math.ceil(safeSec / 60)} minutes`
+      : safeSec >= 60
+      ? `about 1 minute`
+      : `${safeSec} seconds`;
+  const target = bucket === "serialnumbers" ? " serial lookup" : "";
+  return `${label}${target} rate limit reached. Try again in ${waitText}.`;
+}
+
+export const ZOHO_INTRA_TAX_MAP: Record<number, string> = {
+  0: "1593656000000022480", // GST0 [0%]
+  5: "1593656000000022486", // GST5 [5%]
+  18: "1593656000000022498", // GST18 [18%]
+};
+
+export const ZOHO_INTER_TAX_MAP: Record<number, string> = {
+  0: "1593656000000022390", // IGST0 [0%]
+  3: "1593656000005409166", // IGST [3%]
+  5: "1593656000000022392", // IGST5 [5%]
+  18: "1593656000000022396", // IGST18 [18%]
+};
+
+export function resolveZohoTaxIdsForPercent(gstPercent?: number | null): {
+  intraTaxId: string;
+  interTaxId: string;
+} {
+  const pct = Number.isFinite(gstPercent) ? Number(gstPercent) : 5;
+  const intraTaxId =
+    ZOHO_INTRA_TAX_MAP[pct] ||
+    (pct === 0 ? ZOHO_INTRA_TAX_MAP[0] : ZOHO_INTRA_TAX_MAP[5]);
+  const interTaxId =
+    ZOHO_INTER_TAX_MAP[pct] ||
+    (pct === 0 ? ZOHO_INTER_TAX_MAP[0] : ZOHO_INTER_TAX_MAP[5]);
+  return { intraTaxId, interTaxId };
+}
+
 // ─── Shared response shapes ──────────────────────────────────────────────────
 // Declared inline and identically in more than one client before this.
 //
@@ -294,10 +361,37 @@ export abstract class IntegrationClient {
     endpoint: string,
     body?: Record<string, unknown>,
     key?: EndpointKey,
-    _attempt = 0
+    _attempt = 0,
+    signal?: AbortSignal
   ): Promise<T> {
     if (!this.accessToken || !this.organizationId) {
       throw new Error(`${this.label} client not initialized`);
+    }
+    if (signal?.aborted) {
+      throw new Error("Request aborted");
+    }
+
+    const bucket = rateLimitBucketForEndpoint(endpoint, key);
+    const cacheKey = `${this.provider}:${bucket}`;
+    if (!rateLimitCooldownLoaded.has(cacheKey)) {
+      rateLimitCooldownLoaded.add(cacheKey);
+      const saved = await prisma.appSetting
+        .findUnique({ where: { key: cooldownSettingKey(this.provider, bucket) }, select: { value: true } })
+        .catch(() => null);
+      const parsedUntil = saved ? Number(saved.value) : 0;
+      if (Number.isFinite(parsedUntil) && parsedUntil > Date.now()) {
+        rateLimitCooldownUntil.set(cacheKey, parsedUntil);
+      }
+    }
+
+    const activeCooldownUntil = rateLimitCooldownUntil.get(cacheKey) ?? 0;
+    if (activeCooldownUntil > Date.now()) {
+      const remainingSec = Math.ceil((activeCooldownUntil - Date.now()) / 1000);
+      throw new IntegrationRateLimitError(
+        this.provider,
+        remainingSec,
+        formatRateLimitMessage(this.label, bucket, remainingSec)
+      );
     }
 
     const separator = endpoint.includes("?") ? "&" : "?";
@@ -308,6 +402,7 @@ export abstract class IntegrationClient {
         Authorization: `Zoho-oauthtoken ${this.accessToken}`,
         "Content-Type": "application/json",
       },
+      ...(signal ? { signal } : {}),
     };
     if (body && (method === "POST" || method === "PUT")) {
       options.body = JSON.stringify(body);
@@ -337,25 +432,56 @@ export abstract class IntegrationClient {
           config.clientSecret,
           config.refreshToken
         );
-        if (refreshed) return this.apiCall<T>(method, endpoint, body, key, _attempt + 1);
+        if (refreshed) return this.apiCall<T>(method, endpoint, body, key, _attempt + 1, signal);
       }
       log.error(`<- ${this.label} ${endpoint} — token refresh failed, reconnect required`);
       throw new Error(`${this.label} authentication failed. Please reconnect.`);
     }
 
     if (res.status === 429) {
-      if (_attempt < 3) {
-        const retryAfter = parseInt(res.headers.get("Retry-After") || "0", 10);
-        const wait =
-          retryAfter > 0 ? retryAfter * 1000 : Math.min(5000 * Math.pow(2, _attempt), 60000);
-        log.warn(`<- ${this.label} ${endpoint} 429 rate limited — retry ${_attempt + 1}/3 in ${wait}ms`);
-        await this.delay(wait);
-        return this.apiCall<T>(method, endpoint, body, key, _attempt + 1);
+      const rawRetryAfter = Number.parseInt(res.headers.get("Retry-After") || "0", 10);
+      const retryAfterSec = Number.isFinite(rawRetryAfter) && rawRetryAfter > 0 ? rawRetryAfter : 60;
+      const cooldownUntil = Date.now() + retryAfterSec * 1000;
+      rateLimitCooldownUntil.set(cacheKey, cooldownUntil);
+      await prisma.appSetting
+        .upsert({
+          where: { key: cooldownSettingKey(this.provider, bucket) },
+          create: { key: cooldownSettingKey(this.provider, bucket), value: String(cooldownUntil) },
+          update: { value: String(cooldownUntil) },
+        })
+        .catch(() => null);
+
+      // Never retry before upstream Retry-After expires, and never sleep long inside an HTTP request.
+      if (retryAfterSec > MAX_INLINE_RETRY_AFTER_SECONDS || _attempt >= 2) {
+        log.warn(`<- ${this.label} ${endpoint} 429 rate limited — failing fast`, {
+          retryAfterSec,
+          bucket,
+        });
+        throw new IntegrationRateLimitError(
+          this.provider,
+          retryAfterSec,
+          formatRateLimitMessage(this.label, bucket, retryAfterSec)
+        );
       }
-      log.error(`<- ${this.label} ${endpoint} — rate limit not cleared after 3 retries`);
-      throw new Error(
-        `${this.label} API rate limit exceeded after 3 retries. Wait 2 minutes and try again.`
-      );
+
+      const waitMs = retryAfterSec * 1000 + 150;
+      log.warn(`<- ${this.label} ${endpoint} 429 rate limited — waiting full Retry-After (${waitMs}ms)`);
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("Request aborted"));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error("Request aborted"));
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, waitMs);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      return this.apiCall<T>(method, endpoint, body, key, _attempt + 1, signal);
     }
 
     const ms = Date.now() - started;
@@ -616,18 +742,11 @@ export abstract class IntegrationClient {
       accountId?: string;
       itemId?: string;
       serialNumbers?: string[];
+      batches?: Array<{ batchNumber: string; inQuantity: number }>;
     }>;
   }) {
-    const INTRA_TAX_MAP: Record<number, string> = {
-      0: "1593656000000022480",
-      5: "1593656000000022486",
-      18: "1593656000000022498",
-    };
-    const INTER_TAX_MAP: Record<number, string> = {
-      0: "1593656000000022390",
-      5: "1593656000000022392",
-      18: "1593656000000022396",
-    };
+    const INTRA_TAX_MAP = ZOHO_INTRA_TAX_MAP;
+    const INTER_TAX_MAP = ZOHO_INTER_TAX_MAP;
 
     let isInterstate = false;
     if (data.taxType === "IGST") {
@@ -639,7 +758,7 @@ export abstract class IntegrationClient {
       }
     }
 
-    const supportsSerials = this.provider !== "ZOHO_BOOKS";
+    const supportsInventoryTracking = this.provider !== "ZOHO_BOOKS";
 
     const buildPayload = (interstate: boolean): Record<string, unknown> => {
       const taxMap = interstate ? INTER_TAX_MAP : INTRA_TAX_MAP;
@@ -661,16 +780,26 @@ export abstract class IntegrationClient {
             quantity: item.quantity,
             rate: item.rate,
             hsn_or_sac: item.hsn || "",
+            // Required on Zakya POS, Zoho Inventory, AND Zoho Books (omitting tax_id on Zakya
+            // triggers code 110802: "Specify either a Tax or Tax Exemption or Reverse Charge.").
+            tax_id: taxId,
           };
-          if (this.provider === "ZOHO_BOOKS") {
-            line.tax_id = taxId;
-            line.account_id = item.accountId || "1593656000000000567";
-          } else if (item.accountId) {
+          if (item.accountId) {
             line.account_id = item.accountId;
+          } else if (this.provider === "ZOHO_BOOKS" && !item.itemId) {
+            // Only unlinked free-text Zoho Books lines need a fallback expense/COGS account;
+            // linked inventory items already carry their own Inventory Asset / Purchase account.
+            line.account_id = "1593656000000000567";
           }
           if (item.itemId) line.item_id = item.itemId;
-          if (supportsSerials && item.serialNumbers && item.serialNumbers.length > 0) {
+          if (supportsInventoryTracking && item.serialNumbers && item.serialNumbers.length > 0) {
             line.serial_numbers = item.serialNumbers;
+          }
+          if (supportsInventoryTracking && item.batches && item.batches.length > 0) {
+            line.batches = item.batches.map((b) => ({
+              batch_number: b.batchNumber,
+              in_quantity: b.inQuantity,
+            }));
           }
           return line;
         }),

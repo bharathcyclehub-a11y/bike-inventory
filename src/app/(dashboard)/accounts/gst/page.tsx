@@ -41,6 +41,7 @@ interface ZohoLiveBillRow {
   taxAmount: number;
   totalAmount: number;
   slabPercent: number;
+  billKind?: "INVENTORY" | "NON_STOCK" | "MIXED";
   reconStatus: "MATCHED_2B" | "MISSING_IN_2B" | "TAX_VARIANCE" | "AWAITING_2B_UPLOAD";
 }
 
@@ -104,6 +105,9 @@ interface GstEntitySummary {
   inwardGrossTotal?: number;
   booksTotalItc: number;
   eligibleItc2bVerified: number;
+  claimedItc?: number;
+  nonStockBillCount?: number;
+  nonStockRecordedItc?: number;
   unresolvedItcHold: number;
   ineligibleBlockedItc: number;
   netGstPayableCash: number;
@@ -549,6 +553,7 @@ export default function GstReconciliationHubPage() {
     (s, r) => s + r.eligibleItc2bVerified,
     0
   );
+  const totalClaimedItc = summaries.reduce((s, r) => s + (r.claimedItc ?? 0), 0);
   const totalUnresolvedItc = summaries.reduce(
     (s, r) => s + r.unresolvedItcHold,
     0
@@ -961,6 +966,9 @@ export default function GstReconciliationHubPage() {
                 <div className="text-xl font-bold text-[#039855] mt-0.5">
                   {formatINR(totalEligibleItc)}
                 </div>
+                <div className="text-[10px] text-[#6C757D] mt-0.5 truncate">
+                  Recorded {formatINR(totalBooksItc)} · Claimed {formatINR(totalClaimedItc)}
+                </div>
               </div>
             </button>
 
@@ -1204,8 +1212,18 @@ export default function GstReconciliationHubPage() {
 
                             {/* Stacked Cell: Bill Number + Branch */}
                             <td className="py-3 px-4">
-                              <div className="font-mono font-bold text-[#212529]">
-                                {bill.billNumber}
+                              <div className="font-mono font-bold text-[#212529] flex items-center gap-1.5 flex-wrap">
+                                <span>{bill.billNumber}</span>
+                                {bill.billKind === "NON_STOCK" && (
+                                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 border border-indigo-200 font-sans">
+                                    Non-Stock
+                                  </span>
+                                )}
+                                {bill.billKind === "MIXED" && (
+                                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 border border-amber-200 font-sans">
+                                    Mixed
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[11px] text-[#6C757D] mt-0.5">
                                 {bill.locationName}
@@ -1336,7 +1354,10 @@ export default function GstReconciliationHubPage() {
                               {formatINR(s.outputTotalLiability)}
                             </td>
                             <td className="py-3 px-2 text-right font-semibold text-[#039855]">
-                              {formatINR(s.eligibleItc2bVerified)}
+                              <div>{formatINR(s.eligibleItc2bVerified)}</div>
+                              <div className="text-[10px] font-normal text-[#6C757D]">
+                                Rec {formatINR(s.booksTotalItc)} · Claim {formatINR(s.claimedItc ?? 0)}
+                              </div>
                             </td>
                             <td className="py-3 px-3 text-right font-bold text-[#C52031]">
                               {formatINR(s.netGstPayableCash)}

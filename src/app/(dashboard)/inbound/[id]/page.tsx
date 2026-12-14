@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, use, useMemo } from "react";
+import { useState, useEffect, use, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -16,9 +16,12 @@ import {
   QrCode,
   RefreshCw,
   Printer,
-  Download,
   ExternalLink,
   Loader2,
+  Search,
+  X,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { getStatusLabel } from "@/lib/status-colors";
 import { Button } from "@/components/ui/button";
@@ -137,8 +140,16 @@ function formatDate(d: string) {
   return new Date(d).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 }
 
-export default function InwardDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default function InwardDetailPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ returnTo?: string }>;
+}) {
   const { id } = use(params);
+  const sp = use(searchParams);
+  const backHref = sp?.returnTo && sp.returnTo.startsWith("/inbound") ? sp.returnTo : "/inbound";
   const router = useRouter();
   const { canCreate, canEdit, canApprove, canDelete, canView } = usePermissions();
   const canIntake = canCreate("inbound");
@@ -158,8 +169,19 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
   const [scanBanner, setScanBanner] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
-  const [showLabelsModal, setShowLabelsModal] = useState(false);
+  const [labelsModalTarget, setLabelsModalTarget] = useState<{
+    inboundShipmentId?: string;
+    unitIds?: string[];
+    heading: string;
+  } | null>(null);
   const [activeGuided, setActiveGuided] = useState<LineItem | null>(null);
+  const [lineSearch, setLineSearch] = useState("");
+  const [lineFilter, setLineFilter] = useState<"all" | "pending" | "received">("all");
+  const [expandedSerialLines, setExpandedSerialLines] = useState<Record<string, boolean>>({});
+
+  const rejectDialogRef = useRef<HTMLDialogElement>(null);
+  const issueDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteDialogRef = useRef<HTMLDialogElement>(null);
 
   const [successMsg, setSuccessMsg] = useState<{ shipmentNo: string; deliveredCount: number } | null>(null);
   const [confirmation, setConfirmation] = useState<{
@@ -252,6 +274,24 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
   const units = useMemo(() => shipment?.inventoryUnits ?? [], [shipment]);
   const scannedUnitsCount = units.filter((u) => u.status !== "EXPECTED").length;
   const expectedUnitsCount = units.length;
+
+  useEffect(() => {
+    const dlg = rejectDialogRef.current;
+    if (showReject && dlg && !dlg.open) dlg.showModal();
+    else if (!showReject && dlg?.open) dlg.close();
+  }, [showReject]);
+
+  useEffect(() => {
+    const dlg = issueDialogRef.current;
+    if (issueModal && dlg && !dlg.open) dlg.showModal();
+    else if (!issueModal && dlg?.open) dlg.close();
+  }, [issueModal]);
+
+  useEffect(() => {
+    const dlg = deleteDialogRef.current;
+    if (showDeleteConfirm && dlg && !dlg.open) dlg.showModal();
+    else if (!showDeleteConfirm && dlg?.open) dlg.close();
+  }, [showDeleteConfirm]);
 
   const handleApprove = async () => {
     setApproveLoading(true);
@@ -429,7 +469,7 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
     const { data, error } = await apiTry<{ deleted: boolean }>(`/api/inbound/${id}`, { method: "DELETE" });
     setActionLoading(false);
     if (data) {
-      router.push("/inbound");
+      router.push(backHref);
     } else {
       setConfirmation({
         type: "error",
@@ -483,89 +523,165 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
     return (
       <div className="p-6 text-center space-y-3">
         <p className="text-sm font-semibold text-slate-700">{actionError || "Inward shipment not found"}</p>
-        <Link href="/inbound" className="text-xs font-semibold text-[#185ad8] hover:underline">
+        <Link href={backHref} className="text-xs font-semibold text-[#185ad8] hover:underline">
           ← Back to Inward
         </Link>
       </div>
     );
   }
 
-  const statusLabel =
-    shipment.status === "PARTIALLY_DELIVERED" ? "Partial" : getStatusLabel(shipment.status);
+  const statusLabel = !isApproved && !isReturned && shipment.status !== "DELIVERED"
+    ? "Pending Approval"
+    : isReturned
+      ? "Sent Back"
+      : shipment.status === "PARTIALLY_DELIVERED"
+        ? "Partial"
+        : getStatusLabel(shipment.status);
 
   const pushOk = shipment.zohoPushStatus === "PUSHED" || Boolean(shipment.zohoBillId);
   const pushFailed = shipment.zohoPushStatus === "FAILED" || shipment.zohoPushStatus === "NOT_CONNECTED";
   const vendorDisplay = shipment.vendor?.name || shipment.brand.name;
 
+  const receivedLinesCount = shipment.lineItems.filter((li) => li.isDelivered).length;
+  const pendingLinesCount = shipment.lineItems.length - receivedLinesCount;
+  const scanProgressPct =
+    expectedUnitsCount > 0 ? Math.min(100, Math.round((scannedUnitsCount / expectedUnitsCount) * 100)) : 0;
+
+  const filteredLineItems = shipment.lineItems.filter((li) => {
+    if (lineFilter === "pending" && li.isDelivered) return false;
+    if (lineFilter === "received" && !li.isDelivered) return false;
+    const q = lineSearch.trim().toLowerCase();
+    if (!q) return true;
+    const displayTitle = (li.product?.name || li.productName).toLowerCase();
+    const rawTitle = li.productName.toLowerCase();
+    const sku = (li.sku || li.product?.sku || "").toLowerCase();
+    if (displayTitle.includes(q) || rawTitle.includes(q) || sku.includes(q)) return true;
+    return units.some(
+      (u) =>
+        (u.inboundLineItemId === li.id || (!u.inboundLineItemId && u.productId === li.product?.id)) &&
+        u.unitCode.toLowerCase().includes(q)
+    );
+  });
+
   return (
-    <div className="max-w-xl lg:max-w-5xl mx-auto space-y-3 pb-16">
+    <div className="max-w-xl lg:max-w-5xl mx-auto space-y-3.5 pb-28 sm:pb-20">
       {/* Compact Stitch Top Bar */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Link
-            href="/inbound"
+            href={backHref}
             aria-label="Back to Inward"
-            className="h-9 w-9 -ml-1.5 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors focus-ring shrink-0"
+            className="h-11 w-11 sm:h-9 sm:w-9 -ml-2 sm:-ml-1.5 rounded-xl flex items-center justify-center text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors focus-ring shrink-0"
           >
-            <ArrowLeft className="h-4.5 w-4.5" aria-hidden="true" />
+            <ArrowLeft className="h-5 w-5 sm:h-4.5 sm:w-4.5" aria-hidden="true" />
           </Link>
-          <h1 className="text-base sm:text-lg font-semibold font-mono tracking-tight text-slate-900 truncate">
+          <h1 className="text-lg sm:text-lg font-bold font-mono tracking-tight text-slate-900 truncate">
             {shipment.shipmentNo}
           </h1>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700">
+          <span
+            className={`inline-flex items-center h-7 rounded-full border px-3 text-xs font-semibold ${
+              shipment.status === "DELIVERED"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : isReturned
+                  ? "border-red-200 bg-red-50 text-red-800"
+                  : !isApproved
+                    ? "border-amber-200 bg-amber-50 text-amber-800"
+                    : "border-blue-200 bg-blue-50 text-[#185ad8]"
+            }`}
+          >
             {statusLabel}
           </span>
           {expectedUnitsCount > 0 && (
-            <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-800 tabular-nums">
+            <span className="inline-flex items-center h-7 rounded-full border border-slate-200 bg-slate-100 px-2.5 text-xs font-bold text-slate-800 tabular-nums">
               {scannedUnitsCount}/{expectedUnitsCount}
             </span>
           )}
         </div>
       </div>
 
-      {/* Structured Invoice Summary Card */}
-      <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
-        <div className="p-3.5 flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-slate-900 truncate">{vendorDisplay}</p>
-            <p className="text-xs font-mono text-slate-500 mt-0.5 truncate">Bill #{shipment.billNo}</p>
+      {/* Unified Invoice & Stickers Hero Card */}
+      <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden divide-y divide-slate-100">
+        <div className="p-3.5 sm:p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm sm:text-base font-bold text-slate-900 truncate">{vendorDisplay}</p>
+              <p className="text-xs text-slate-500 mt-0.5 truncate">
+                <span className="font-mono font-medium text-slate-700">Bill #{shipment.billNo}</span>
+                {" · "}
+                {shipment.lineItems.length} line{shipment.lineItems.length === 1 ? "" : "s"}
+                {expectedUnitsCount > 0 ? ` · ${expectedUnitsCount} cycles` : ""}
+              </p>
+            </div>
+            <div className="text-right shrink-0 tabular-nums">
+              <p className="text-sm sm:text-base font-bold text-slate-900">{formatINR(shipment.totalAmount)}</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">{formatDate(shipment.billDate)}</p>
+            </div>
           </div>
-          <div className="text-right shrink-0 tabular-nums">
-            <p className="text-sm font-semibold text-slate-900">{formatINR(shipment.totalAmount)}</p>
-            <p className="text-[11px] text-slate-500 mt-0.5">{formatDate(shipment.billDate)}</p>
-          </div>
+
+          {expectedUnitsCount > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-600">
+                  {scannedUnitsCount === 0
+                    ? isApproved
+                      ? "Ready to scan arrival stickers"
+                      : "Stickers pre-generated · awaiting approval"
+                    : `${scannedUnitsCount} of ${expectedUnitsCount} cycles scanned into bins`}
+                </span>
+                <span className="font-mono font-bold text-slate-800 tabular-nums">{scanProgressPct}%</span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                  style={{ width: `${scanProgressPct}%` }}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap text-xs">
-          <div className="flex items-center gap-2">
-            <span className="text-slate-500">Zoho</span>
-            <span className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-              {pushOk ? "Synced ✓" : pushFailed ? "Failed" : shipment.zohoPushStatus || "Local"}
+        <div className="px-3.5 sm:px-4 py-2.5 bg-slate-50/70 flex items-center justify-between gap-2 flex-wrap text-xs">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                pushOk
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : pushFailed
+                    ? "border-red-200 bg-red-50 text-red-700"
+                    : "border-slate-200 bg-white text-slate-700"
+              }`}
+            >
+              {pushOk ? "Zoho Synced ✓" : pushFailed ? "Zoho Push Failed" : `Zoho: ${shipment.zohoPushStatus || "Local"}`}
             </span>
             {shipment.billPdfUrl && (
               <a
                 href={shipment.billPdfUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 underline font-medium ml-1"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700"
               >
-                PDF <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                Bill PDF <ExternalLink className="h-3 w-3 text-slate-500" aria-hidden="true" />
               </a>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 w-full sm:w-auto">
             {expectedUnitsCount > 0 && canPrintLabels && (
               <button
                 type="button"
-                onClick={() => setShowLabelsModal(true)}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 cursor-pointer focus-ring"
+                onClick={() =>
+                  setLabelsModalTarget({
+                    inboundShipmentId: shipment.id,
+                    heading: `${shipment.shipmentNo} · ${vendorDisplay}`,
+                  })
+                }
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[34px] px-3.5 rounded-xl sm:rounded-lg bg-slate-900 hover:bg-slate-800 text-sm sm:text-xs font-semibold text-white cursor-pointer focus-ring shadow-2xs"
               >
-                <Printer className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-                Labels ({expectedUnitsCount})
+                <Printer className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
+                Print Stickers ({expectedUnitsCount})
               </button>
             )}
             {canIntake && !pushOk && (
@@ -573,12 +689,12 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
                 type="button"
                 disabled={pushBusy}
                 onClick={() => void handleRetryZohoPush()}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium cursor-pointer focus-ring"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[34px] px-3 rounded-xl sm:rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm sm:text-xs font-semibold cursor-pointer focus-ring"
               >
                 {pushBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <Loader2 className="h-4 w-4 sm:h-3.5 sm:w-3.5 animate-spin" aria-hidden="true" />
                 ) : (
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <RefreshCw className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
                 )}
                 {pushFailed ? "Retry Zoho" : "Push Zoho"}
               </button>
@@ -617,15 +733,17 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
         </div>
       )}
 
-      {/* Approval Gate Card (Compact Stitch Style) */}
+      {/* Approval Gate Card */}
       {!isApproved && !isReturned && shipment.status !== "DELIVERED" && (
-        <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <ShieldCheck className="h-4 w-4 text-slate-700 shrink-0" aria-hidden="true" />
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <span className="h-8 w-8 rounded-lg bg-amber-100 border border-amber-200 text-amber-800 inline-flex items-center justify-center shrink-0">
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+            </span>
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-slate-900">Pending Approval</h2>
-              <p className="text-xs text-slate-500">
-                Entered by {shipment.createdBy.name} · Approve to unlock receiving
+              <h2 className="text-sm font-bold text-slate-900">Pending Manager Approval</h2>
+              <p className="text-xs text-slate-600">
+                Entered by <strong className="font-semibold text-slate-800">{shipment.createdBy.name}</strong> · Approve to unlock arrival scanning &amp; bin putaway
               </p>
             </div>
           </div>
@@ -635,7 +753,7 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
                 type="button"
                 onClick={() => void handleApprove()}
                 disabled={approveLoading}
-                className="min-h-[40px] px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+                className="min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
               >
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                 {approveLoading ? "Approving…" : "Approve"}
@@ -647,7 +765,7 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
                   setRejectNote("");
                 }}
                 disabled={approveLoading}
-                className="min-h-[40px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+                className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
               >
                 <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Send Back
@@ -660,72 +778,25 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
       {/* Main Content Stack */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
         <div className="lg:col-span-8 space-y-3">
-          {/* 1) Pre-Arrival Labels Bar */}
-          {expectedUnitsCount > 0 && canPrintLabels && (
-            <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2">
-                  <QrCode className="h-4 w-4 text-slate-700" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    Barcode Labels ({expectedUnitsCount})
-                  </h2>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowLabelsModal(true)}
-                    className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer focus-ring"
-                  >
-                    <Printer className="h-3.5 w-3.5" aria-hidden="true" /> Print / PDF
-                  </button>
-                  <Link
-                    href={`/units/labels?inboundShipmentId=${shipment.id}`}
-                    className="h-9 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-ring"
-                  >
-                    <Download className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-                    Sheet
-                  </Link>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {units.slice(0, 8).map((u) => (
-                  <span
-                    key={u.id}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700"
-                  >
-                    {u.unitCode}
-                    {u.status !== "EXPECTED" && <CheckCircle2 className="h-3 w-3 text-slate-900" aria-hidden="true" />}
-                  </span>
-                ))}
-                {units.length > 8 && (
-                  <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-500">
-                    +{units.length - 8}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 2) Physical Arrival Barcode Scanner Bar (Receiver / Approved only) */}
+          {/* Physical Arrival Barcode Scanner Bar (Receiver / Approved only) */}
           {canDeliver && isApproved && shipment.status !== "DELIVERED" && expectedUnitsCount > 0 && (
-            <Card className="rounded-xl border-slate-200 bg-white shadow-none">
-              <CardContent className="p-4 space-y-2.5">
+            <Card className="rounded-2xl border-blue-200 bg-blue-50/30 shadow-none">
+              <CardContent className="p-3.5 sm:p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700">
+                  <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-800">
                     Scan Arrival Barcode Sticker
                   </label>
                   {bins.length > 0 && (
                     <div className="flex items-center gap-1.5 text-xs">
-                      <span className="text-slate-500">Default Unmatched Bin:</span>
+                      <span className="text-slate-500">Default Bin:</span>
                       <select
                         value={scanFallbackBinId}
                         onChange={(e) => setScanFallbackBinId(e.target.value)}
-                        className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs font-mono text-slate-800"
+                        className="h-8 rounded-lg border border-slate-300 bg-white px-2 text-xs font-mono text-slate-800"
                       >
                         {bins.map((b) => (
                           <option key={b.id} value={b.id}>
-                            {b.code} — {b.name}
+                            {b.code}
                           </option>
                         ))}
                       </select>
@@ -734,7 +805,7 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
                 </div>
 
                 <InlineBarcodeInput
-                  placeholder={`Scan sticker e.g. ${units.find((u) => u.status === "EXPECTED")?.unitCode || "C20-2282-1"}`}
+                  placeholder={`Scan sticker e.g. ${units.find((u) => u.status === "EXPECTED")?.unitCode || "C16-10060-1"}`}
                   buttonLabel="Scan In"
                   loading={scanBusy}
                   feedback={scanBanner?.type ?? null}
@@ -756,19 +827,79 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
             </Card>
           )}
 
-          {/* 3) Line Items & Serialized Unit Checklists */}
-          <section aria-labelledby="inward-lines-heading" className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <h2 id="inward-lines-heading" className="text-xs font-semibold text-slate-600">
-                Items ({shipment.lineItems.length})
-              </h2>
+          {/* Line Items & Serialized Unit Checklists */}
+          <section aria-labelledby="inward-lines-heading" className="space-y-2.5">
+            <div className="rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h2 id="inward-lines-heading" className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 px-1">
+                  Items ({shipment.lineItems.length})
+                </h2>
+
+                <div
+                  role="group"
+                  aria-label="Filter items by receiving status"
+                  className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs sm:text-[11px] font-semibold"
+                >
+                  {(
+                    [
+                      { key: "all" as const, label: `All (${shipment.lineItems.length})` },
+                      { key: "pending" as const, label: `Pending (${pendingLinesCount})` },
+                      { key: "received" as const, label: `Received (${receivedLinesCount})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setLineFilter(tab.key)}
+                      className={`min-h-[36px] sm:min-h-[28px] rounded-lg px-3 sm:px-2.5 transition-colors cursor-pointer ${
+                        lineFilter === tab.key
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {shipment.lineItems.length > 3 && (
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={lineSearch}
+                    onChange={(e) => setLineSearch(e.target.value)}
+                    placeholder="Search model, SKU, or serial number…"
+                    aria-label="Search shipment items"
+                    className="h-11 sm:h-9 w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white pl-9 pr-9 text-sm sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900"
+                  />
+                  {lineSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setLineSearch("")}
+                      aria-label="Clear search"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {shipment.lineItems.length === 0 ? (
-              <div className="rounded-xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500">
+              <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500">
                 No line items recorded on this bill.
               </div>
-            ) : shipment.lineItems.map((li) => {
+            ) : filteredLineItems.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-6 text-center text-xs text-slate-500">
+                No items match your current filter.
+              </div>
+            ) : filteredLineItems.map((li) => {
               const info = putawayItems[li.id];
               const locked = isRuleLocked(li.id);
               const lineUnits = units.filter(
@@ -777,126 +908,234 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
               const lineScanned = lineUnits.filter((u) => u.status !== "EXPECTED").length;
               const isSerializedCycle = li.isSerialized || lineUnits.length > 0;
               const chosenBinId = binForLine(li.id);
+              const cleanProductName = li.product?.name || li.productName;
+              const showRawInvoiceSubtitle =
+                Boolean(li.product?.name) &&
+                li.product!.name.trim().toLowerCase() !== li.productName.trim().toLowerCase();
+              const skuDisplay = li.sku || li.product?.sku || "No SKU";
+              const isExpanded = Boolean(expandedSerialLines[li.id]) || lineSearch.trim().length > 0;
+              const visibleUnits = isExpanded || lineUnits.length <= 4 ? lineUnits : lineUnits.slice(0, 4);
+              const hiddenUnitsCount = lineUnits.length - visibleUnits.length;
+
+              const lineComplete =
+                li.isDelivered ||
+                (isSerializedCycle && lineScanned > 0 && lineScanned === (lineUnits.length || li.quantity));
 
               return (
-                <Card key={li.id} className="rounded-xl border-slate-200 shadow-none bg-white">
+                <Card
+                  key={li.id}
+                  className={`rounded-2xl border-slate-200 border-l-4 shadow-none bg-white ${
+                    lineComplete
+                      ? "border-l-emerald-500"
+                      : isSerializedCycle
+                        ? "border-l-[#185ad8]"
+                        : "border-l-slate-300"
+                  }`}
+                >
                   <CardContent className="p-4 space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold text-slate-900">{li.productName}</p>
-                        <div className="flex flex-wrap items-center gap-1.5 mt-1 text-xs">
-                          <span className="font-mono text-slate-500">{li.sku || li.product?.sku || "No SKU"}</span>
-                          <span className="text-slate-300">·</span>
-                          <span className="font-semibold text-slate-800">Qty: {li.quantity}</span>
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[15px] sm:text-sm font-bold text-slate-900 leading-snug break-words text-pretty">
+                          {cleanProductName}
+                        </p>
+                        {showRawInvoiceSubtitle && (
+                          <p className="text-xs text-slate-400 truncate mt-0.5" title={li.productName}>
+                            Bill: {li.productName}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-700">
+                            {skuDisplay}
+                          </span>
+                          <span className="font-semibold text-slate-800">Qty {li.quantity}</span>
                           {isSerializedCycle ? (
-                            <Badge className="bg-blue-50 text-[#185ad8] border border-blue-200 text-[10px]">
-                              Cycles · {lineScanned}/{lineUnits.length || li.quantity} Scanned
-                            </Badge>
+                            <span
+                              className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-semibold tabular-nums ${
+                                lineScanned > 0 && lineScanned === (lineUnits.length || li.quantity)
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                  : "border-blue-200 bg-blue-50 text-[#185ad8]"
+                              }`}
+                            >
+                              {lineScanned}/{lineUnits.length || li.quantity} scanned
+                            </span>
                           ) : (
-                            <Badge className="bg-slate-100 text-slate-600 text-[10px]">
-                              Spares / Qty Only (No Sticker)
-                            </Badge>
+                            <span className="inline-flex items-center h-6 rounded-full bg-slate-100 px-2.5 text-xs font-medium text-slate-600">
+                              Qty only
+                            </span>
                           )}
                         </div>
                       </div>
 
-                      {li.isDelivered ? (
-                        <Badge variant="success" className="shrink-0 text-[11px]">
-                          Received ×{li.deliveredQty ?? li.quantity} ✓
-                        </Badge>
-                      ) : canDeliver && isApproved ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIssueModal({ lineItem: li });
-                            setIssueType("SHORTAGE");
-                            setIssueQty(1);
-                            setIssueNotes("");
-                            setIssueError("");
-                          }}
-                          className="shrink-0 text-[11px] font-semibold text-amber-700 hover:text-amber-900 underline"
-                        >
-                          Report Shortage/Damage
-                        </button>
-                      ) : null}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {lineUnits.length > 0 && canPrintLabels && (
+                          <button
+                            type="button"
+                            title={`Print ${lineUnits.length} cycle sticker${lineUnits.length === 1 ? "" : "s"} for ${cleanProductName}`}
+                            aria-label={`Print stickers for ${cleanProductName}`}
+                            onClick={() =>
+                              setLabelsModalTarget({
+                                unitIds: lineUnits.map((u) => u.id),
+                                heading: `${skuDisplay} · ${cleanProductName}`,
+                              })
+                            }
+                            className="min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer focus-ring"
+                          >
+                            <Printer className="h-4 w-4 sm:h-3.5 sm:w-3.5 text-slate-600" aria-hidden="true" />
+                            <span>Print</span>
+                          </button>
+                        )}
+
+                        {li.isDelivered ? (
+                          <Badge variant="success" className="shrink-0 text-[11px]">
+                            Received ×{li.deliveredQty ?? li.quantity} ✓
+                          </Badge>
+                        ) : canDeliver && isApproved ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIssueModal({ lineItem: li });
+                              setIssueType("SHORTAGE");
+                              setIssueQty(1);
+                              setIssueNotes("");
+                              setIssueError("");
+                            }}
+                            className="shrink-0 text-[11px] font-semibold text-amber-700 hover:text-amber-900 underline"
+                          >
+                            Issue
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
 
-                    {/* Home Bin Rule / Picker */}
-                    {!li.isDelivered && (
-                      <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs">
+                    {/* Home Bin Rule / Picker — shown only when locked rule exists OR receiving is unlocked */}
+                    {!li.isDelivered && (locked || info?.suggestedBin || (canDeliver && isApproved)) && (
+                      <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-xs">
                         {locked && info?.suggestedBin ? (
                           <div className="flex items-center justify-between gap-2 flex-wrap">
                             <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
                               <Lock className="h-3.5 w-3.5 text-[#185ad8]" />
-                              Home Bin Locked: <strong className="font-mono">{info.suggestedBin.code}</strong> ({info.suggestedBin.name})
+                              Home Bin: <strong className="font-mono">{info.suggestedBin.code}</strong>
                             </span>
-                            <span className="text-[11px] text-slate-500">Rule: {info.matchedRule?.label || "Home bin"}</span>
+                            <span className="text-[11px] text-slate-500">{info.matchedRule?.label || "Locked rule"}</span>
                           </div>
-                        ) : (
+                        ) : canDeliver && isApproved ? (
                           <div className="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
-                            <span className="inline-flex items-center gap-1 text-slate-600">
+                            <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
                               <MapPin className="h-3.5 w-3.5 text-slate-400" />
-                              {info?.suggestedBin ? `Suggested Bin: ${info.suggestedBin.code}` : "Destination Bin"}
+                              {info?.suggestedBin ? `Suggested: ${info.suggestedBin.code}` : "Putaway Bin"}
                             </span>
-                            {canDeliver && isApproved && (
-                              <select
-                                aria-label={`Bin for ${li.productName}`}
-                                value={chosenBinId}
-                                onChange={(e) => setBinForLine(li.id, e.target.value)}
-                                className="min-h-[38px] rounded-md border border-slate-300 bg-white px-2.5 text-xs font-mono text-slate-900"
-                              >
-                                <option value="">Select destination bin *</option>
-                                {bins.map((b) => (
-                                  <option key={b.id} value={b.id}>
-                                    {b.code} — {b.name}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
+                            <select
+                              aria-label={`Bin for ${cleanProductName}`}
+                              value={chosenBinId}
+                              onChange={(e) => setBinForLine(li.id, e.target.value)}
+                              className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-slate-300 bg-white px-3 text-sm sm:text-xs font-mono text-slate-900"
+                            >
+                              <option value="">Select destination bin *</option>
+                              {bins.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.code}
+                                </option>
+                              ))}
+                            </select>
                           </div>
-                        )}
+                        ) : info?.suggestedBin ? (
+                          <span className="inline-flex items-center gap-1 text-slate-600">
+                            <MapPin className="h-3.5 w-3.5 text-slate-400" />
+                            Suggested Bin: <strong className="font-mono text-slate-800">{info.suggestedBin.code}</strong>
+                          </span>
+                        ) : null}
                       </div>
                     )}
 
-                    {/* Unit-by-unit Zoho serial checklist for Cycles */}
+                    {/* Compact Serialized Unit List / Chips */}
                     {lineUnits.length > 0 && (
                       <div className="space-y-1.5">
-                        {lineUnits.map((u) => {
-                          const scanned = u.status !== "EXPECTED";
-                          return (
-                            <div
-                              key={u.id}
-                              className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
-                                scanned
-                                  ? "border-emerald-200 bg-emerald-50/70"
-                                  : "border-slate-200 bg-white"
-                              }`}
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <QrCode className={`h-4 w-4 shrink-0 ${scanned ? "text-emerald-600" : "text-slate-400"}`} />
-                                <span className="font-mono font-bold text-slate-900 truncate">{u.unitCode}</span>
-                              </div>
-                              {scanned ? (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white shrink-0">
-                                  Scanned → {u.bin?.code || li.bin?.code || "Binned"} ✓
-                                </span>
-                              ) : canDeliver && isApproved ? (
-                                <button
-                                  type="button"
-                                  disabled={scanBusy}
-                                  onClick={() => void handleScanSerial(u.unitCode)}
-                                  className="min-h-[34px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:border-[#185ad8] hover:text-[#185ad8] shrink-0"
+                        {canDeliver && isApproved ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {visibleUnits.map((u) => {
+                              const scanned = u.status !== "EXPECTED";
+                              return (
+                                <div
+                                  key={u.id}
+                                  className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                                    scanned
+                                      ? "border-emerald-200 bg-emerald-50/70"
+                                      : "border-slate-200 bg-slate-50/40"
+                                  }`}
                                 >
-                                  Mark Scanned
-                                </button>
-                              ) : (
-                                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 shrink-0">
-                                  Expected
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <QrCode
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        scanned ? "text-emerald-600" : "text-slate-400"
+                                      }`}
+                                    />
+                                    <span className="font-mono font-bold text-slate-900 truncate">
+                                      {u.unitCode}
+                                    </span>
+                                  </div>
+                                  {scanned ? (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white shrink-0">
+                                      {u.bin?.code || li.bin?.code || "Binned"} ✓
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={scanBusy}
+                                      onClick={() => void handleScanSerial(u.unitCode)}
+                                      className="min-h-[38px] sm:min-h-[28px] rounded-lg sm:rounded-md border border-slate-300 bg-white px-3 sm:px-2 text-xs sm:text-[11px] font-semibold text-slate-800 hover:border-[#185ad8] hover:text-[#185ad8] shrink-0 cursor-pointer"
+                                    >
+                                      Scan
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {visibleUnits.map((u) => {
+                              const scanned = u.status !== "EXPECTED";
+                              return (
+                                <span
+                                  key={u.id}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                                    scanned
+                                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                      : "border-slate-200 bg-slate-50 text-slate-700"
+                                  }`}
+                                >
+                                  {u.unitCode}
+                                  {scanned && <CheckCircle2 className="h-3 w-3 text-emerald-600" aria-hidden="true" />}
                                 </span>
-                              )}
-                            </div>
-                          );
-                        })}
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {lineUnits.length > 4 && lineSearch.trim().length === 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSerialLines((prev) => ({
+                                ...prev,
+                                [li.id]: !prev[li.id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#185ad8] hover:underline cursor-pointer"
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                Show fewer serials
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                Show +{hiddenUnitsCount} more serial{hiddenUnitsCount === 1 ? "" : "s"}
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -910,7 +1149,7 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
                             variant="outline"
                             disabled={itemLoading === li.id || !chosenBinId}
                             onClick={() => setActiveGuided(li)}
-                            className="min-h-[40px] text-xs font-semibold"
+                            className="w-full sm:w-auto min-h-[44px] rounded-xl text-sm sm:text-xs font-semibold"
                           >
                             Batch Receive Remaining ({li.quantity - lineScanned}) →
                           </Button>
@@ -920,11 +1159,11 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
                             size="sm"
                             disabled={itemLoading === li.id || !chosenBinId}
                             onClick={() => void handleMarkItemDelivered(li)}
-                            className="min-h-[40px] bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold"
+                            className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#185ad8] hover:bg-[#1047b3] text-white text-sm sm:text-xs font-semibold"
                           >
                             {itemLoading === li.id ? (
                               <>
-                                <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> Receiving…
+                                <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> Receiving…
                               </>
                             ) : (
                               `Receive Qty ×${li.quantity} →`
@@ -1025,25 +1264,35 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
       </div>
 
       {/* Modals */}
-      {showLabelsModal && (
+      {labelsModalTarget && (
         <UnitLabelSheet
-          inboundShipmentId={shipment.id}
-          heading={`${shipment.shipmentNo} · ${vendorDisplay}`}
-          onClose={() => setShowLabelsModal(false)}
+          inboundShipmentId={labelsModalTarget.inboundShipmentId}
+          unitIds={labelsModalTarget.unitIds}
+          heading={labelsModalTarget.heading}
+          onClose={() => setLabelsModalTarget(null)}
         />
       )}
 
       {showReject && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-5 space-y-3 shadow-xl">
-            <h3 className="text-base font-bold text-slate-900">Send Back Inward Shipment</h3>
-            <p className="text-xs text-slate-600">Tell the manager what needs to be fixed on bill {shipment.billNo}:</p>
+        <dialog
+          ref={rejectDialogRef}
+          aria-labelledby="reject-shipment-title"
+          onClose={() => setShowReject(false)}
+          className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-xl [overscroll-behavior:contain] backdrop:bg-slate-950/50 backdrop:[overflow:hidden] backdrop:[overscroll-behavior:contain]"
+        >
+          <div className="space-y-3">
+            <h1 id="reject-shipment-title" className="text-base font-bold text-slate-900">
+              Send Back Inward Shipment
+            </h1>
+            <p className="text-xs text-slate-600">
+              Tell the manager what needs to be fixed on bill {shipment.billNo}:
+            </p>
             <textarea
               value={rejectNote}
               onChange={(e) => setRejectNote(e.target.value)}
               rows={3}
               placeholder="e.g. Wrong bill date or missing SKU…"
-              className="w-full rounded-lg border border-slate-300 p-2.5 text-xs"
+              className="w-full rounded-lg border border-slate-300 p-2.5 text-xs focus:outline-none focus:border-slate-900"
             />
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" size="sm" onClick={() => setShowReject(false)}>
@@ -1060,14 +1309,23 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
               </Button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
 
       {issueModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-5 space-y-3 shadow-xl">
-            <h3 className="text-base font-bold text-slate-900">Report Shortage / Damage</h3>
-            <p className="text-xs font-medium text-slate-700">{issueModal.lineItem.productName}</p>
+        <dialog
+          ref={issueDialogRef}
+          aria-labelledby="report-issue-title"
+          onClose={() => setIssueModal(null)}
+          className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-xl [overscroll-behavior:contain] backdrop:bg-slate-950/50 backdrop:[overflow:hidden] backdrop:[overscroll-behavior:contain]"
+        >
+          <div className="space-y-3">
+            <h1 id="report-issue-title" className="text-base font-bold text-slate-900">
+              Report Shortage / Damage
+            </h1>
+            <p className="text-xs font-medium text-slate-700">
+              {issueModal.lineItem.product?.name || issueModal.lineItem.productName}
+            </p>
             {issueError && <p className="text-xs text-red-700">{issueError}</p>}
             <div>
               <label className="text-xs font-medium text-slate-700 mb-1 block">Issue Type</label>
@@ -1115,13 +1373,20 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
               </Button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
 
       {showDeleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 space-y-3 shadow-xl">
-            <h3 className="text-base font-bold text-slate-900">Delete Inward Shipment?</h3>
+        <dialog
+          ref={deleteDialogRef}
+          aria-labelledby="delete-shipment-title"
+          onClose={() => setShowDeleteConfirm(false)}
+          className="m-auto w-[calc(100%-2rem)] max-w-sm rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-xl [overscroll-behavior:contain] backdrop:bg-slate-950/50 backdrop:[overflow:hidden] backdrop:[overscroll-behavior:contain]"
+        >
+          <div className="space-y-3">
+            <h1 id="delete-shipment-title" className="text-base font-bold text-slate-900">
+              Delete Inward Shipment?
+            </h1>
             <p className="text-xs text-slate-600">
               This will delete {shipment.shipmentNo} and remove its pre-generated/received stock (only allowed if no units were sold or transferred).
             </p>
@@ -1134,7 +1399,7 @@ export default function InwardDetailPage({ params }: { params: Promise<{ id: str
               </Button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
 
       {activeGuided && (

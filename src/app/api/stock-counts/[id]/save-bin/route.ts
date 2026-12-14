@@ -7,6 +7,7 @@ import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { stockCountSaveBinSchema } from "@/lib/validations";
 import { logActivity } from "@/lib/activity-log";
+import { reconcileActiveAuditItems } from "@/lib/stock-counts/reconcile";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:save-bin");
@@ -37,7 +38,10 @@ export async function POST(
       where: { id },
       include: {
         stockCountBins: {
-          include: { bin: { select: { id: true, code: true, name: true } } },
+          include: {
+            bin: { select: { id: true, code: true, name: true } },
+            startedBy: { select: { name: true } },
+          },
         },
         bin: { select: { id: true, code: true, name: true } },
       },
@@ -70,6 +74,9 @@ export async function POST(
     }
 
     const outcome = await prisma.$transaction(async (tx) => {
+      const auditLockKey = `stock-count:${id}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${auditLockKey}))`;
+
       const itemWhere = {
         stockCountId: id,
         ...(isMultiBin ? { binId } : {}),
@@ -130,11 +137,19 @@ export async function POST(
           where: { id: targetScBin.id },
           data: {
             status: "SAVED",
+            startedById: targetScBin.startedById ?? user.id,
             savedAt: new Date(),
             savedById: user.id,
           },
         });
       }
+
+      await reconcileActiveAuditItems(
+        tx,
+        id,
+        { warehouseId: sc.warehouseId, storeId: sc.storeId, binId: sc.binId, status: sc.status },
+        { binId }
+      );
 
       const binsAfter = isMultiBin
         ? await tx.stockCountBin.findMany({

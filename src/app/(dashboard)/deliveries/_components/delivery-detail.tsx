@@ -182,15 +182,15 @@ export function DeliveryDetail({ id, backHref }: DeliveryDetailProps) {
       {/* Two-Column Workbench Split: On mobile (`order-first lg:order-none`), Scan & Dispatch Execution comes FIRST! */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <div className={`${isDummy ? "lg:col-span-12" : "lg:col-span-7 xl:col-span-8"} min-w-0`}>
-          {!isDummy && (
+          {!isDummy ? (
             <ScanHandoverCard deliveryId={id} onRefreshParent={handleRefetch} />
+          ) : (
+            <LineItemsCard lineItems={data.lineItems} />
           )}
 
           {!customerSaved && (
             <CustomerInfoCard data={data} onSaved={handleRefetch} />
           )}
-
-          <LineItemsCard lineItems={data.lineItems} />
 
           {!isDummy && (
             <>
@@ -218,7 +218,7 @@ export function DeliveryDetail({ id, backHref }: DeliveryDetailProps) {
         </div>
 
         {!isDummy && (
-          <div className="order-first lg:order-none lg:col-span-5 xl:col-span-4 min-w-0 lg:sticky lg:top-20">
+          <div className="lg:col-span-5 xl:col-span-4 min-w-0 lg:sticky lg:top-20">
             {(data.status === "PENDING" || data.status === "VERIFIED") && (
               <SelfFillLinkButton
                 deliveryId={id}

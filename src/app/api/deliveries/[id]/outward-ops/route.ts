@@ -355,8 +355,8 @@ export async function POST(
         let stockAdjusted = false;
 
         if (shouldRestock) {
-          const product = await tx.product.findUnique({
-            where: { sku },
+          const product = await tx.product.findFirst({
+            where: { sku: { equals: sku, mode: "insensitive" } },
             select: { id: true, currentStock: true },
           });
 

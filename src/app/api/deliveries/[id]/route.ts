@@ -6,6 +6,7 @@ export const runtime = "nodejs";
 // is not self-explanatory. Node is the default today; this stops a later change from
 // silently breaking sends. See the notifications plan, Part C and D.1.
 import { NextRequest, after } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { deliveryUpdateSchema } from "@/lib/validations";
@@ -22,6 +23,7 @@ import {
   type ShortLine,
 } from "@/lib/deliveries/floor-stock";
 import { notifyTransferNeeded } from "@/lib/deliveries/transfer-needed";
+import { assertDeliveryOutwardReady } from "@/lib/deliveries/qc-gate";
 import {
   APPROVAL_GATED_STATUSES,
   approvalRefusal,
@@ -192,6 +194,8 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     let unlinkedCustomerId: string | null = null;
 
     const result = await prisma.$transaction(async (tx) => {
+      // Lock the delivery row so concurrent Walk-Out / BLR Van / Courier clicks cannot double-deduct.
+      await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "Delivery" WHERE "id" = ${id} FOR UPDATE`);
       // Re-read inside transaction to prevent race conditions
       const existing = await tx.delivery.findUnique({
         where: { id },
@@ -332,6 +336,13 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
             );
           }
         }
+
+        if (["WALK_OUT", "OUT_FOR_DELIVERY", "SHIPPED"].includes(data.status)) {
+          const qcGate = await assertDeliveryOutwardReady(tx, id);
+          if (!qcGate.ready) {
+            throw new DeliveryActionError(qcGate.reason ?? "Final QC or Manager Box-Piece approval required before dispatch", 409);
+          }
+        }
       }
 
       // Copy simple fields (phones are handled above)
@@ -446,11 +457,33 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 
           if (alreadyDeducted) {
             // The stock already left; a hold still counted on the floor would never be given
-            // back once stockReservedAt is cleared below.
+            // back once stockReservedAt is cleared below. Also ensure any still-live scanned
+            // units are retired as SOLD so retries never leave bikes stuck in inventory.
             await releaseDeliveryStock(tx, existing);
+            const stillLiveScans = await tx.deliveryUnitScan.findMany({
+              where: {
+                deliveryId: existing.id,
+                unitId: { not: null },
+                unit: { status: { in: LIVE_UNIT_STATUSES } },
+              },
+              select: { productId: true, quantity: true },
+            });
+            if (stillLiveScans.length > 0) {
+              const byProd = new Map<string, number>();
+              for (const s of stillLiveScans) {
+                byProd.set(s.productId, (byProd.get(s.productId) ?? 0) + s.quantity);
+              }
+              await sellDeliveryUnits(
+                tx,
+                existing,
+                [...byProd.entries()].map(([productId, quantity]) => ({ productId, quantity })),
+                user.id
+              );
+            }
             log.warn("handover: OUTWARD already recorded, deduction skipped", {
               deliveryId: existing.id,
               invoiceNo: existing.invoiceNo,
+              reconciledLiveUnits: stillLiveScans.length,
             });
           } else {
             // Refuses (plain Error → 400) when the floor is short (A40b); the transaction rolls back.

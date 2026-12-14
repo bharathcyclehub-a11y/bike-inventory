@@ -7,11 +7,11 @@ import {
   Truck,
   Box,
   Search,
+  SlidersHorizontal,
   X,
   ArrowRight,
   Star,
   Phone,
-  Wrench,
 } from "lucide-react";
 import { useDebounce } from "@/hooks/use-debounce";
 import { apiTry } from "@/lib/api-client";
@@ -25,7 +25,7 @@ import { ZohoImportFlow } from "./_components/zoho-import-flow";
 const log = createLogger("deliveries:hub-ui");
 
 type OutwardTier = "admin" | "manager" | "executor";
-type ChannelKey = "WALKOUT" | "BLR" | "OUTSTATION" | "BOX_PIECE" | "COMPLETED";
+type ChannelKey = "PENDING" | "WALKOUT" | "BLR" | "OUTSTATION" | "COMPLETED";
 
 interface UnitHint {
   sku: string;
@@ -82,6 +82,7 @@ interface DashboardResponse {
   };
   kpis: {
     openTotal: number;
+    pendingCount: number;
     walkoutReady: number;
     blrOpen: number;
     blrTodaySlots: number;
@@ -98,23 +99,31 @@ interface DashboardResponse {
 }
 
 const CHANNELS: Array<{ key: ChannelKey; label: string }> = [
+  { key: "PENDING", label: "Pending" },
   { key: "WALKOUT", label: "Walk-Out" },
   { key: "BLR", label: "BLR Van" },
   { key: "OUTSTATION", label: "Courier" },
-  { key: "BOX_PIECE", label: "Box-Piece" },
-  { key: "COMPLETED", label: "Done" },
+  { key: "COMPLETED", label: "Dispatched" },
 ];
+
+const PRIMARY_CHANNELS: ChannelKey[] = ["PENDING", "WALKOUT", "COMPLETED"];
+type ExceptionFilter = "ALL" | "SHORT" | "APPROVAL" | "BOX_PIECE";
 
 export default function DeliveriesPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialChannel = (searchParams.get("channel") as ChannelKey | null) || "BLR";
+  const initialChannel = (searchParams.get("channel") as ChannelKey | null) || "PENDING";
+  const initialEx = searchParams.get("ex");
 
   const [channel, setChannel] = useState<ChannelKey>(
-    CHANNELS.some((c) => c.key === initialChannel) ? initialChannel : "BLR"
+    CHANNELS.some((c) => c.key === initialChannel) ? initialChannel : "PENDING"
   );
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(searchParams.get("search") ?? "");
   const debouncedSearch = useDebounce(search, 250);
+  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
+  const [exceptionFilter, setExceptionFilter] = useState<ExceptionFilter>(
+    initialEx === "SHORT" || initialEx === "APPROVAL" || initialEx === "BOX_PIECE" ? initialEx : "ALL"
+  );
 
   const [hub, setHub] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -162,7 +171,14 @@ export default function DeliveriesPage() {
   const tier = hub?.tier ?? "executor";
   const perms = hub?.permissions;
   const kpis = hub?.kpis;
-  const orders = hub?.orders ?? [];
+  const rawOrders = hub?.orders ?? [];
+  const orders = rawOrders.filter((o) => {
+    if (exceptionFilter === "SHORT") return o.isShortOnFloor;
+    if (exceptionFilter === "APPROVAL") return (o.hasBoxPiece && !o.approved) || o.approvalRequested;
+    if (exceptionFilter === "BOX_PIECE") return o.hasBoxPiece;
+    return true;
+  });
+  const activeFilterCount = (channel === "BLR" || channel === "OUTSTATION" ? 1 : 0) + (exceptionFilter !== "ALL" ? 1 : 0);
 
   function isWalkoutCandidate(order: OutwardOrderRow) {
     return (
@@ -173,36 +189,57 @@ export default function DeliveriesPage() {
     );
   }
 
+  function currentQueueHref(): string {
+    const p = new URLSearchParams();
+    if (channel !== "PENDING") p.set("channel", channel);
+    if (search.trim()) p.set("search", search.trim());
+    if (exceptionFilter !== "ALL") p.set("ex", exceptionFilter);
+    const qs = p.toString();
+    return qs ? `/deliveries?${qs}` : "/deliveries";
+  }
+
+  function orderHref(id: string, target: "detail" | "walkout", extra?: Record<string, string>): string {
+    const p = new URLSearchParams(extra);
+    const ret = currentQueueHref();
+    if (ret !== "/deliveries") p.set("returnTo", ret);
+    const qs = p.toString();
+    const base = target === "walkout" ? `/deliveries/${id}/walkout` : `/deliveries/${id}`;
+    return qs ? `${base}?${qs}` : base;
+  }
+
   function openOrder(order: OutwardOrderRow) {
     if (isWalkoutCandidate(order)) {
-      router.push(`/deliveries/${order.id}/walkout`);
+      router.push(orderHref(order.id, "walkout"));
       return;
     }
-    router.push(`/deliveries/${order.id}`);
+    router.push(orderHref(order.id, "detail"));
   }
 
   function channelCount(key: ChannelKey): number | null {
     if (!kpis) return null;
+    if (key === "PENDING") return kpis.pendingCount;
     if (key === "WALKOUT") return kpis.walkoutReady;
     if (key === "BLR") return kpis.blrOpen;
     if (key === "OUTSTATION") return kpis.outstationOpen;
-    if (key === "BOX_PIECE") return kpis.boxPieceTotalCount;
     return null;
   }
 
   return (
     <div className="max-w-xl lg:max-w-6xl mx-auto space-y-3.5 pb-20">
-      {/* Screen 1 Mobile Header — clean full-width title so it never truncates at 390px */}
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-slate-900">
-              Outward &amp; Dispatch
-            </h1>
-            {hub?.activeWarehouse && (
-              <p className="text-xs text-slate-500 truncate">{hub.activeWarehouse.name}</p>
-            )}
-          </div>
+      {/* Compact Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900">Deliveries</h1>
+          {hub?.activeWarehouse && (
+            <span className="truncate rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+              {hub.activeWarehouse.name}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {perms?.canFetch && (
+            <ZohoImportFlow canFetch={perms.canFetch} onImported={() => void loadHub()} />
+          )}
           <Link
             href="/deliveries/dispatch"
             className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
@@ -211,143 +248,193 @@ export default function DeliveriesPage() {
             <span>Van Batch</span>
           </Link>
         </div>
-
-        {/* Utility row wrapped cleanly below heading on 390px */}
-        {perms?.canFetch && (
-          <div className="flex flex-wrap items-center gap-2">
-            <ZohoImportFlow canFetch={perms.canFetch} onImported={() => void loadHub()} />
-          </div>
-        )}
       </div>
 
-      {/* Compact 4-column Single-Line KPI Strip */}
-      {kpis && (
-        <div className="grid grid-cols-4 gap-1.5 sm:gap-2.5">
-          {tier === "executor" ? (
-            <>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-indigo-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Walk-Out</p>
-                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
-                  {kpis.walkoutReady}
-                </p>
-              </div>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-blue-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">BLR Van</p>
-                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
-                  {kpis.blrOpen}
-                </p>
-              </div>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-amber-500 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Courier</p>
-                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
-                  {kpis.outstationOpen}
-                </p>
-              </div>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-emerald-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Done</p>
-                <p className="text-lg sm:text-xl font-bold text-[#047857] tabular-nums mt-0.5">
-                  {kpis.deliveredThisMonthCount}
-                </p>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-blue-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Open</p>
-                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
-                  {kpis.openTotal}
-                </p>
-              </div>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-amber-500 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">BLR Today</p>
-                <p className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums mt-0.5">
-                  {kpis.blrTodaySlots}
-                  <span className="text-xs sm:text-sm font-normal text-slate-400">/{kpis.blrTodaySlotMax}</span>
-                </p>
-              </div>
-              <div
-                className={`rounded-xl border border-slate-300 border-l-4 ${
-                  kpis.shortOnFloor > 0 ? "border-l-rose-600" : "border-l-slate-400"
-                } bg-white p-2 sm:p-3.5 min-w-0 shadow-xs`}
-              >
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Floor Short</p>
-                <p
-                  className={`text-lg sm:text-xl font-bold tabular-nums mt-0.5 ${
-                    kpis.shortOnFloor > 0 ? "text-[#BE123C]" : "text-slate-900"
-                  }`}
-                >
-                  {kpis.shortOnFloor}
-                </p>
-              </div>
-              <div className="rounded-xl border border-slate-300 border-l-4 border-l-indigo-600 bg-white p-2 sm:p-3.5 min-w-0 shadow-xs">
-                <p className="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">Box-Piece</p>
-                <p className="text-lg sm:text-xl font-bold text-[#1D4ED8] tabular-nums mt-0.5">
-                  {kpis.boxPieceTotalCount}
-                </p>
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Horizontal Scrollable Channel Pills + 44px Search Bar */}
+      {/* 3 Primary Tabs + Single-Row Search & Filter Drawer */}
       <div className="space-y-2.5">
         <div
           role="tablist"
-          aria-label="Outward fulfillment channels"
-          className="flex items-center gap-1.5 overflow-x-auto scrollbar-hide pb-0.5"
+          aria-label="Delivery queues"
+          className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-200 bg-slate-100 p-1"
         >
-          {CHANNELS.map((c) => {
-            const selected = channel === c.key;
-            const cnt = channelCount(c.key);
+          {PRIMARY_CHANNELS.map((key) => {
+            const meta = CHANNELS.find((c) => c.key === key)!;
+            const selected = channel === key;
+            const cnt = channelCount(key);
             return (
               <button
-                key={c.key}
+                key={key}
                 type="button"
                 role="tab"
                 aria-selected={selected}
                 onClick={() => {
                   setLoading(true);
-                  setChannel(c.key);
+                  setChannel(key);
                 }}
-                className={`relative shrink-0 h-10 px-3 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                className={`min-h-[40px] rounded-lg px-2 text-xs font-semibold transition-colors cursor-pointer ${
                   selected
-                    ? "bg-slate-900 text-white font-semibold after:content-[''] after:absolute after:inset-x-2.5 after:bottom-0 after:border-b-2 after:border-white"
-                    : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                    ? "bg-[#185ad8] text-white shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                {c.label}
-                {cnt !== null ? ` ${cnt}` : ""}
+                {meta.label}
+                {cnt !== null ? ` (${cnt})` : ""}
               </button>
             );
           })}
         </div>
 
-        <search aria-label="Search outward orders" className="relative">
-          <Search
-            className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 pointer-events-none"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            aria-label="Search invoice, customer, serial, or bin"
-            placeholder="Search invoice, customer, serial, or bin..."
-            className="w-full h-11 pl-10 pr-9 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900"
-          />
-          {search && (
-            <button
-              type="button"
-              aria-label="Clear search"
-              onClick={() => setSearch("")}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          )}
-        </search>
+        <div className="flex items-center gap-2">
+          <search aria-label="Search outward orders" className="relative flex-1">
+            <Search
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search customer, invoice, serial, or bin"
+              placeholder="Search customer, invoice, box..."
+              className="w-full h-11 pl-10 pr-9 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#185ad8]"
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setSearch("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+          </search>
+          <button
+            type="button"
+            onClick={() => setFilterDrawerOpen(true)}
+            className={`inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+              activeFilterCount > 0
+                ? "border-[#185ad8] bg-[#edf4ff] text-[#185ad8]"
+                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>Filters</span>
+            {activeFilterCount > 0 && (
+              <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#185ad8] px-1 text-[10px] font-bold text-white">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {activeFilterCount > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(channel === "BLR" || channel === "OUTSTATION") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  setChannel("PENDING");
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-[#edf4ff] px-2.5 py-1 text-[11px] font-semibold text-[#185ad8]"
+              >
+                Channel: {CHANNELS.find((c) => c.key === channel)?.label}
+                <X className="h-3 w-3" />
+              </button>
+            )}
+            {exceptionFilter !== "ALL" && (
+              <button
+                type="button"
+                onClick={() => setExceptionFilter("ALL")}
+                className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 border border-amber-200"
+              >
+                {exceptionFilter === "SHORT"
+                  ? "0 on Floor"
+                  : exceptionFilter === "APPROVAL"
+                    ? "Needs Approval"
+                    : "Box-Piece"}
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
+
+      {filterDrawerOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4">
+          <div className="w-full max-w-md rounded-t-2xl bg-white p-5 shadow-2xl sm:rounded-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-sm font-bold text-slate-900">Delivery Channels &amp; Filters</h3>
+              <button
+                type="button"
+                onClick={() => setFilterDrawerOpen(false)}
+                aria-label="Close filters"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <div className="mb-1.5 font-semibold text-slate-700">Channel</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {CHANNELS.map((c) => {
+                    const active = channel === c.key;
+                    const cnt = channelCount(c.key);
+                    return (
+                      <button
+                        key={c.key}
+                        type="button"
+                        onClick={() => {
+                          setLoading(true);
+                          setChannel(c.key);
+                          setFilterDrawerOpen(false);
+                        }}
+                        className={`min-h-[42px] rounded-xl border px-3 text-left font-semibold ${
+                          active
+                            ? "border-[#185ad8] bg-[#edf4ff] text-[#185ad8]"
+                            : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        {c.label}
+                        {cnt !== null ? ` (${cnt})` : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
+                <div className="mb-1.5 font-semibold text-slate-700">Exceptions</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {([
+                    ["ALL", "All Orders"],
+                    ["APPROVAL", "Needs Approval"],
+                    ["SHORT", "0 on Floor"],
+                    ["BOX_PIECE", "Box-Piece"],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        setExceptionFilter(key);
+                        setFilterDrawerOpen(false);
+                      }}
+                      className={`min-h-[42px] rounded-xl border px-3 text-left font-semibold ${
+                        exceptionFilter === key
+                          ? "border-[#185ad8] bg-[#edf4ff] text-[#185ad8]"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {dataError && (
         <ErrorBanner
@@ -392,9 +479,9 @@ export default function DeliveriesPage() {
                 <div
                   key={o.id}
                   onClick={() => openOrder(o)}
-                  className={`rounded-xl border border-slate-300 border-l-4 ${cardAccent} bg-white p-3.5 space-y-2.5 cursor-pointer shadow-xs active:bg-slate-50`}
+                  className={`rounded-xl border border-slate-300 border-l-4 ${cardAccent} bg-white p-3 space-y-2 cursor-pointer shadow-xs active:bg-slate-50`}
                 >
-                  {/* Top row: Invoice + Status Pill */}
+                  {/* Top row: Invoice + Status Pill (or Amount if Pending) */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -408,7 +495,7 @@ export default function DeliveriesPage() {
                           {o.invoiceNo}
                         </span>
                       </div>
-                      <p className="text-[13px] font-medium text-slate-800 truncate mt-0.5">
+                      <p className="text-[13px] font-medium text-slate-800 leading-snug mt-0.5">
                         {o.customerName}
                         {o.isOutstation
                           ? ` · ${o.customerArea || "Courier"}`
@@ -423,30 +510,15 @@ export default function DeliveriesPage() {
                       </p>
                     </div>
 
-                    {o.isShortOnFloor ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-[#FECDD3] bg-[#FFF1F2] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#BE123C] shrink-0">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#BE123C]" aria-hidden="true" />
-                        0 on Floor
-                      </span>
-                    ) : o.hasBoxPiece ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#1D4ED8] shrink-0">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#2563EB]" aria-hidden="true" />
-                        Box-Piece
-                      </span>
-                    ) : o.serialVerifiedAt ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#047857] shrink-0">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" aria-hidden="true" />
-                        Verified
-                      </span>
-                    ) : firstHint?.assembled ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#047857] shrink-0">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" aria-hidden="true" />
-                        Assembled
-                      </span>
-                    ) : (
-                      <span className="rounded border border-slate-300 bg-[#F1F5F9] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-slate-700 shrink-0">
-                        {getStatusLabel(o.status)}
-                      </span>
+                    {o.customerPhone && (
+                      <a
+                        href={`tel:${o.customerPhone}`}
+                        aria-label={`Call ${o.customerName}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="h-9 w-9 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 inline-flex items-center justify-center text-slate-700 shrink-0"
+                      >
+                        <Phone className="h-4 w-4" aria-hidden="true" />
+                      </a>
                     )}
                   </div>
 
@@ -482,81 +554,125 @@ export default function DeliveriesPage() {
                     </div>
                   )}
 
-                  {/* Bottom Action Row: Amount / Site + Call + Primary 44px CTA */}
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <div className="font-mono text-xs tabular-nums min-w-0">
-                      {perms?.canSeeMoney && o.invoiceAmount !== null ? (
-                        <>
-                          <span className="font-semibold text-slate-900">
-                            {formatINR(o.invoiceAmount)}
-                          </span>
-                          {o.hasPendingPayment && o.balance !== null ? (
-                            <span className="text-[#BE123C] font-medium">
-                              {" "}
-                              · Due {formatINR(o.balance)}
+                  {/* Bottom Action Row: Amount + Status Badge, plus full-width 3-button grid for Pending */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-mono text-xs tabular-nums min-w-0">
+                        {perms?.canSeeMoney && o.invoiceAmount !== null ? (
+                          <span className="inline-flex flex-wrap items-center gap-1">
+                            <span className="font-semibold text-slate-900">
+                              {formatINR(o.invoiceAmount)}
                             </span>
-                          ) : (
-                            <span className="text-[#047857] font-medium"> · Paid</span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="font-sans text-slate-500">{o.warehouse?.name ?? ""}</span>
-                      )}
+                            {o.hasPendingPayment && o.balance !== null ? (
+                              <span className="text-[#BE123C] font-medium">
+                                · Due {formatINR(o.balance)}
+                              </span>
+                            ) : (
+                              <span className="text-[#047857] font-medium">· Paid</span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="font-sans text-slate-500">{o.warehouse?.name ?? ""}</span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {o.isShortOnFloor ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-[#FECDD3] bg-[#FFF1F2] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#BE123C]">
+                            0 on Floor
+                          </span>
+                        ) : o.hasBoxPiece ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#1D4ED8]">
+                            Box-Piece
+                          </span>
+                        ) : o.serialVerifiedAt ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#047857]">
+                            Verified
+                          </span>
+                        ) : o.status !== "PENDING" && !isClosed ? (
+                          <span className="rounded border border-slate-300 bg-[#F1F5F9] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-slate-700">
+                            {getStatusLabel(o.status)}
+                          </span>
+                        ) : null}
+
+                        {isClosed ? (
+                          <span className="px-2 text-[11px] font-semibold uppercase text-slate-400">
+                            Closed
+                          </span>
+                        ) : o.status === "PENDING" && !o.isOutstation && !o.scheduledDate && !o.deliveryZone ? null : o.isShortOnFloor ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              router.push(orderHref(o.id, walkoutCandidate ? "walkout" : "detail"));
+                            }}
+                            className="h-9 px-3 rounded-lg bg-[#BE123C] hover:bg-[#9F1239] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <span>Bring from Godown</span>
+                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        ) : walkoutCandidate ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              router.push(orderHref(o.id, "walkout"));
+                            }}
+                            className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <span>Walk-Out</span>
+                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              router.push(orderHref(o.id, "detail"));
+                            }}
+                            className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <span>Open</span>
+                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {o.customerPhone && (
-                        <a
-                          href={`tel:${o.customerPhone}`}
-                          aria-label={`Call ${o.customerName}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="h-11 w-11 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 inline-flex items-center justify-center text-slate-700"
-                        >
-                          <Phone className="h-4 w-4" aria-hidden="true" />
-                        </a>
-                      )}
-                      {isClosed ? (
-                        <span className="px-2 text-[11px] font-semibold uppercase text-slate-400">
-                          Closed
-                        </span>
-                      ) : o.isShortOnFloor ? (
+                    {!isClosed && o.status === "PENDING" && !o.isOutstation && !o.scheduledDate && !o.deliveryZone && (
+                      <div className="grid grid-cols-3 gap-1.5">
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            router.push(walkoutCandidate ? `/deliveries/${o.id}/walkout` : `/deliveries/${o.id}`);
+                            router.push(orderHref(o.id, "walkout"));
                           }}
-                          className="h-11 px-3.5 rounded-lg bg-[#BE123C] hover:bg-[#9F1239] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="h-10 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
                         >
-                          <span>Bring from Godown</span>
-                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          Walk-Out
                         </button>
-                      ) : walkoutCandidate ? (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            router.push(`/deliveries/${o.id}/walkout`);
+                            router.push(orderHref(o.id, "detail", { schedule: "BLR" }));
                           }}
-                          className="h-11 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="h-10 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold cursor-pointer"
                         >
-                          <span>Gate Handover</span>
-                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          BLR Van
                         </button>
-                      ) : (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            router.push(`/deliveries/${o.id}`);
+                            router.push(orderHref(o.id, "detail", { schedule: "OUTSTATION" }));
                           }}
-                          className="h-11 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="h-10 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold cursor-pointer"
                         >
-                          <span>Open</span>
-                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          Courier
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -601,32 +717,48 @@ export default function DeliveriesPage() {
                             {o.customerName}
                           </p>
                         </td>
-                        <td className="px-3.5 py-2.5 text-xs text-slate-700">
-                          {o.isOutstation
-                            ? `Courier${o.customerArea ? ` · ${o.customerArea}` : ""}`
-                            : o.scheduledDate
-                              ? `BLR Van · ${new Date(o.scheduledDate).toLocaleDateString("en-IN", {
-                                  day: "2-digit",
-                                  month: "short",
-                                })}`
-                              : "Counter Walk-Out"}
+                        <td className="px-3.5 py-2.5 text-xs">
+                          {o.isOutstation ? (
+                            <span className="inline-flex items-center rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 font-medium text-amber-900">
+                              Courier{o.customerArea ? ` · ${o.customerArea}` : ""}
+                            </span>
+                          ) : o.scheduledDate ? (
+                            <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 font-medium text-blue-800">
+                              BLR Van ·{" "}
+                              {new Date(o.scheduledDate).toLocaleDateString("en-IN", {
+                                day: "2-digit",
+                                month: "short",
+                              })}
+                            </span>
+                          ) : o.status === "VERIFIED" ? (
+                            <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                              Walk-Out Ready
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 font-medium text-indigo-800">
+                              Needs Channel
+                            </span>
+                          )}
                         </td>
-                        <td className="px-3.5 py-2.5 max-w-[300px]">
+                        <td className="px-3.5 py-2.5 max-w-[320px]">
                           {firstHint ? (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-semibold text-slate-900 truncate max-w-[200px]">
+                            <div className="space-y-1">
+                              <p className="text-xs font-semibold text-slate-900 leading-snug line-clamp-1">
                                 {firstHint.name}
-                              </span>
-                              {firstHint.binCode && (
-                                <span className="rounded bg-slate-900 text-white font-mono text-[10px] px-1.5 py-0.5">
-                                  BIN {firstHint.binCode}
-                                </span>
-                              )}
-                              {firstHint.unitCode && (
-                                <span className="rounded border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] font-mono text-[10px] font-semibold px-1.5 py-0.5">
-                                  {firstHint.unitCode}
-                                </span>
-                              )}
+                                {firstHint.qty > 1 ? ` ×${firstHint.qty}` : ""}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {firstHint.binCode && (
+                                  <span className="rounded bg-slate-900 text-white font-mono text-[10px] px-1.5 py-0.5">
+                                    BIN {firstHint.binCode}
+                                  </span>
+                                )}
+                                {firstHint.unitCode && (
+                                  <span className="rounded border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] font-mono text-[10px] font-semibold px-1.5 py-0.5">
+                                    {firstHint.unitCode}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           ) : (
                             <span className="text-xs text-slate-400">—</span>
@@ -641,14 +773,16 @@ export default function DeliveriesPage() {
                             <span className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#1D4ED8]">
                               <Box className="h-3 w-3" aria-hidden="true" /> Box-Piece
                             </span>
-                          ) : firstHint?.assembled ? (
+                          ) : o.serialVerifiedAt ? (
                             <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#047857]">
-                              <Wrench className="h-3 w-3" aria-hidden="true" /> Assembled
+                              Verified
                             </span>
-                          ) : (
+                          ) : o.status !== "PENDING" ? (
                             <span className="rounded border border-slate-300 bg-[#F1F5F9] px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-700">
                               {getStatusLabel(o.status)}
                             </span>
+                          ) : (
+                            <span className="text-xs text-slate-400">—</span>
                           )}
                         </td>
                         {perms?.canSeeMoney && (
@@ -661,10 +795,38 @@ export default function DeliveriesPage() {
                             <span className="text-[11px] font-semibold uppercase text-slate-400">
                               Closed
                             </span>
+                          ) : o.status === "PENDING" && !o.isOutstation && !o.scheduledDate && !o.deliveryZone ? (
+                            <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                              <Link
+                                href={orderHref(o.id, "walkout")}
+                                className="inline-flex items-center rounded-md bg-slate-900 hover:bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-white"
+                              >
+                                Walk-Out
+                              </Link>
+                              <Link
+                                href={orderHref(o.id, "detail", { schedule: "BLR" })}
+                                className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 hover:bg-blue-100 px-2.5 py-1 text-[11px] font-semibold text-blue-800"
+                              >
+                                BLR Van
+                              </Link>
+                              <Link
+                                href={orderHref(o.id, "detail", { schedule: "OUTSTATION" })}
+                                className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-900"
+                              >
+                                Courier
+                              </Link>
+                            </div>
+                          ) : walkoutCandidate ? (
+                            <Link
+                              href={orderHref(o.id, "walkout")}
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 rounded-md bg-slate-900 hover:bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-white"
+                            >
+                              Walk-Out <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                            </Link>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white">
-                              {walkoutCandidate ? "Gate Handover" : "Open"}{" "}
-                              <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                              Open <ArrowRight className="h-3 w-3" aria-hidden="true" />
                             </span>
                           )}
                         </td>

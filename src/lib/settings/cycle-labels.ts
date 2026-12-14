@@ -52,7 +52,11 @@ export async function getCycleLabelSettings(): Promise<CycleLabelSettings> {
     const raw = JSON.parse(row.value) as unknown;
     const parsed = cycleLabelSettingsSchema.safeParse(raw);
     if (!parsed.success) return DEFAULT_CYCLE_LABEL_SETTINGS;
-    return parsed.data;
+    const data = parsed.data;
+    if (/^Service:\s*88920\s*31492$/i.test(data.serviceLine.trim())) {
+      data.serviceLine = DEFAULT_CYCLE_LABEL_SETTINGS.serviceLine;
+    }
+    return data;
   } catch (err) {
     log.warn("failed to read cycle label settings, falling back to default", {
       message: err instanceof Error ? err.message : String(err),

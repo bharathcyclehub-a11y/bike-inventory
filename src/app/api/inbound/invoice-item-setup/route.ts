@@ -5,6 +5,10 @@ import { prisma } from "@/lib/db";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { errorResponse, successResponse } from "@/lib/api-utils";
 import { getBooks } from "@/lib/integrations";
+import {
+  buildCategoryTrackingClassifier,
+  STORE_PURCHASE_EQUIPMENT_CATEGORY_NAME,
+} from "@/lib/inward/serials";
 
 async function numericProductMaximum(): Promise<number> {
   const rows = await prisma.$queryRaw<Array<{ maximum: string | null }>>(Prisma.sql`
@@ -31,6 +35,17 @@ export async function GET() {
   try {
     await requireFeature("inbound", "create");
     const books = await getBooks();
+    // Ensure "Store Purchase Equipment" (NON_STOCK) category always exists and is active.
+    await prisma.category.upsert({
+      where: { name: STORE_PURCHASE_EQUIPMENT_CATEGORY_NAME },
+      update: { isActive: true },
+      create: {
+        name: STORE_PURCHASE_EQUIPMENT_CATEGORY_NAME,
+        description: "Non-stock store equipment, tools, furniture, and operational purchases",
+        isActive: true,
+      },
+    });
+
     const [accountsResult, brands, categories, counter, productMaximum, categoryPrefixes] = await Promise.all([
       books
         ? books.listItemAccounts().then(
@@ -42,7 +57,7 @@ export async function GET() {
             message: "Zoho Books is not connected. Connect it in Settings → Integrations before submitting.",
           }),
       prisma.brand.findMany({ where: { isActive: true }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
-      prisma.category.findMany({ where: { isActive: true }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
+      prisma.category.findMany({ where: { isActive: true }, select: { id: true, name: true, parentId: true }, orderBy: { name: "asc" } }),
       prisma.counter.findUnique({ where: { key: "PRODUCT_SKU_NUMBER" }, select: { current: true } }),
       numericProductMaximum(),
       prisma.$queryRaw<Array<{ categoryId: string; prefix: string; cnt: bigint }>>(Prisma.sql`
@@ -71,16 +86,26 @@ export async function GET() {
         : msg;
     }
 
+    const classifier = buildCategoryTrackingClassifier(categories);
+
     return successResponse({
       accounts: accountsResult.ok
         ? accountsResult.list.map((a) => ({ id: a.account_id, name: a.account_name, type: a.account_type }))
         : [],
       accountsError,
       brands,
-      categories: categories.map((c) => ({
-        ...c,
-        skuPrefix: prefixByCategoryId.get(c.id) ?? fallbackCategoryPrefix(c.name),
-      })),
+      categories: categories.map((c) => {
+        const isNonStock = classifier.isNonStockCategory(c.id);
+        const isQuantityOnly = classifier.isQuantityOnlyCategory(c.id);
+        return {
+          id: c.id,
+          name: c.name,
+          isNonStock,
+          isQuantityOnly,
+          trackingType: isNonStock ? "NON_STOCK" : isQuantityOnly ? "QUANTITY_ONLY" : "SERIALIZED",
+          skuPrefix: isNonStock ? null : prefixByCategoryId.get(c.id) ?? fallbackCategoryPrefix(c.name),
+        };
+      }),
       nextSku: String(nextNumber),
     });
   } catch (error) {

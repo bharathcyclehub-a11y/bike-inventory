@@ -158,4 +158,5 @@ export interface StockRowContext {
   onReorder: (p: StockProduct) => void;
   onAssemblyLevel: (p: StockProduct) => void;
   onSetStatus: (p: StockProduct, status: "ACTIVE" | "INACTIVE") => void;
+  onPrintLabels?: (p: StockProduct) => void;
 }

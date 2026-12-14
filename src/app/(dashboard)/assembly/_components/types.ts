@@ -1,9 +1,9 @@
 import type { AssemblyLevelValue } from "@/lib/assembly-level";
 
-/** The five `/assembly?tab=` keys (plan 1709, R1, R29, R42). */
-export type Tab = "awaiting" | "tasks" | "mine" | "labels" | "no-assembly";
+/** The `/assembly?tab=` keys (V3 adds store-staff & admin-only performance; simplified UI splits tasks into assigned & on-hold). */
+export type Tab = "awaiting" | "assigned" | "on-hold" | "mine" | "store-staff" | "performance" | "labels" | "no-assembly";
 
-export const TAB_KEYS: readonly Tab[] = ["awaiting", "tasks", "mine", "labels", "no-assembly"];
+export const TAB_KEYS: readonly Tab[] = ["awaiting", "assigned", "on-hold", "mine", "store-staff", "performance", "labels", "no-assembly"];
 
 export function isTab(value: string | null): value is Tab {
   return value !== null && (TAB_KEYS as readonly string[]).includes(value);
@@ -41,14 +41,19 @@ export interface BinRef {
   directions?: string | null;
 }
 
+export type AssemblyActivityType = "ASSEMBLY" | "DISPLAY_PREP" | "FINAL_QC";
+export type AssemblyAssignmentMode = "INDIVIDUAL" | "TEAM";
+
 export interface AssemblyTask {
   id: string;
   level: AssemblyLevelValue;
+  activityType?: AssemblyActivityType;
+  assignmentMode?: AssemblyAssignmentMode;
   status: "PENDING" | "IN_PROGRESS" | "ON_HOLD" | "COMPLETED" | "CANCELLED";
   assignedAt: string;
   startedAt?: string | null;
   holdStartedAt?: string | null;
-  totalHoldSeconds: number;
+  totalHoldSeconds?: number;
   /** Old free-text reason — no longer written (R3); shown only for holds made before it. */
   holdReason?: string | null;
   holdIssue?: HoldIssue | null;
@@ -56,7 +61,10 @@ export interface AssemblyTask {
   completedAt?: string | null;
   photoUrl?: string | null;
   notes?: string | null;
-  assignedTo: { id: string; name: string; email: string };
+  qcPassed?: boolean | null;
+  evidencePending?: boolean;
+  payrollEligible?: boolean;
+  assignedTo: { id: string; name: string; email: string } | null;
   assignedBy: { id: string; name: string };
   warehouse: { id: string; name: string; code: string; kind: string };
   unit: {
@@ -76,6 +84,7 @@ export interface PendingUnit {
   id: string;
   unitCode: string;
   frameNumber?: string | null;
+  receivedAt?: string | null;
   createdAt?: string;
   product: ProductRef;
   bin?: BinRef | null;

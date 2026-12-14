@@ -140,7 +140,7 @@ export async function POST(req: NextRequest) {
                 ? `/stock-audit/${data.recordId}/review`
                 : data.moduleKey === "inbound"
                   ? `/inbound/${data.recordId}`
-                  : "/work",
+                  : "/",
         });
       }
     } catch (e) {

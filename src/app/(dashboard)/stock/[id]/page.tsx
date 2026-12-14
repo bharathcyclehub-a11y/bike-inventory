@@ -7,12 +7,14 @@ import { isLowStock } from "@/lib/reorder";
 import { apiFetch, apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 import Link from "next/link";
-import { ArrowLeft, QrCode, MapPin, Tag, IndianRupee, Pencil, Save, X, Power, Wrench, RefreshCw, TrendingUp, FileText } from "lucide-react";
+import { ArrowLeft, QrCode, MapPin, Tag, IndianRupee, Pencil, Printer, Save, X, Power, Wrench, RefreshCw, TrendingUp, FileText, PackagePlus } from "lucide-react";
 import { AssemblyLevelSheet } from "@/components/assembly-level-sheet";
 import { ReorderSheet, type ReorderTarget } from "@/components/reorder-sheet";
+import { AddStockSheet, type AddStockTarget, type AddStockDone } from "../_components/add-stock-sheet";
 import type { ProductDemandForecast } from "@/app/api/reorder/forecast/route";
 import { assemblyLevelLabel, type AssemblyLevelValue } from "@/lib/assembly-level";
 import { LabelPrintButton } from "@/components/label-print";
+import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
 import { Badge } from "@/components/ui/badge";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
@@ -141,11 +143,14 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
       ? rawReturnTo
       : "/stock";
   const { data: session } = useSession();
-  const { canView, canApprove } = usePermissions();
+  const { canView, canApprove, canCreate } = usePermissions();
   const { canEdit: canEditCheck } = usePermissions();
   // assembly.approve, matching PUT /api/products/[id]/assembly-level and the Assign modal that
   // also writes this column (plan 1509-assembly-queue…, D4). Not stock.edit.
   const mayAssemblyLevel = canApprove("assembly");
+  const mayAddStock = canCreate("inventory_adjustments");
+  const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
+  const [stockNotice, setStockNotice] = useState<string>("");
   const [levelOpen, setLevelOpen] = useState(false);
   // reorder.edit, matching PUT /api/products/[id]/reorder and the /stock row button — not
   // stock.edit (plan 1509-reorder-inside-purchase-orders, Q13 a).
@@ -166,6 +171,11 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
   const [brands, setBrands] = useState<{ id: string; name: string }[]>([]);
   const [categories, setCategories] = useState<SearchableSelectOption[]>([]);
   const [bins, setBins] = useState<{ id: string; code: string; name: string; location: string }[]>([]);
+  const [labelPrintTarget, setLabelPrintTarget] = useState<{
+    unitIds?: string[];
+    productId?: string;
+    heading: string;
+  } | null>(null);
 
   useEffect(() => {
     // GET /api/brands and GET /api/categories both answer active rows only by default — a
@@ -605,23 +615,68 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
             </div>
           </div>
           {product.bin ? (
-            <div className="flex items-center gap-2 pt-3 border-t border-slate-100">
-              <MapPin className="h-4 w-4 text-blue-500" />
-              <div>
-                <p className="text-sm font-medium text-slate-900">
-                  <span className="font-mono">{product.bin.code}</span> — {product.bin.name}
-                </p>
-                <p className="text-xs text-slate-500">{product.bin.location}</p>
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
+              <div className="flex items-center gap-2 min-w-0">
+                <MapPin className="h-4 w-4 text-blue-500 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-900 truncate">
+                    <span className="font-mono">{product.bin.code}</span> — {product.bin.name}
+                  </p>
+                  <p className="text-xs text-slate-500 truncate">{product.bin.location}</p>
+                </div>
               </div>
+              {mayAddStock && product.status === "ACTIVE" && (
+                <button
+                  type="button"
+                  onClick={() => setAddStockTarget({ id: product.id, name: product.name, sku: product.sku })}
+                  className="min-h-[40px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer"
+                >
+                  <PackagePlus className="h-3.5 w-3.5 text-emerald-600" />
+                  <span>Adjust stock</span>
+                </button>
+              )}
             </div>
           ) : (
-            <div className="flex items-center gap-2 pt-3 border-t border-slate-100">
-              <MapPin className="h-4 w-4 text-slate-300" />
-              <p className="text-xs text-slate-400">No bin assigned</p>
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
+              <div className="flex items-center gap-2 min-w-0">
+                <MapPin className="h-4 w-4 text-slate-300 shrink-0" />
+                <p className="text-xs text-slate-400">No bin assigned</p>
+              </div>
+              {mayAddStock && product.status === "ACTIVE" && (
+                <button
+                  type="button"
+                  onClick={() => setAddStockTarget({ id: product.id, name: product.name, sku: product.sku })}
+                  className="min-h-[40px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer"
+                >
+                  <PackagePlus className="h-3.5 w-3.5 text-emerald-600" />
+                  <span>Adjust stock</span>
+                </button>
+              )}
             </div>
+          )}
+          {stockNotice && (
+            <p className="mt-2.5 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs font-medium text-emerald-800">
+              {stockNotice}
+            </p>
           )}
         </CardContent>
       </Card>
+
+      <AddStockSheet
+        open={addStockTarget !== null}
+        product={addStockTarget}
+        onClose={() => setAddStockTarget(null)}
+        onAdded={(done: AddStockDone) => {
+          const isReduce = done.mode === "reduce";
+          const changed = isReduce ? (done.reduced ?? Math.abs(done.delta ?? 0)) : done.added;
+          setProduct((prev) => (prev ? { ...prev, currentStock: done.newStock } : prev));
+          setStockNotice(
+            isReduce
+              ? `Reduced ${changed} unit(s) — now ${done.newStock} in stock (bin ${done.binCode})`
+              : `Added ${changed} unit(s) — now ${done.newStock} in stock (bin ${done.binCode})`
+          );
+        }}
+      />
 
       {/* Reorder (plan 1509-reorder-inside-purchase-orders, R1 / Q13 a). When the stock is at or
           below this level, the product is offered by "Add reorder items" on a New Purchase
@@ -804,22 +859,49 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
           </CardHeader>
           <CardContent>
             {product.serialItems.slice(0, 5).map((s) => (
-              <div key={s.id} className="flex items-center justify-between py-2 border-b border-slate-100 last:border-0">
-                <div>
-                  <p className="text-sm font-mono font-medium tabular-nums">{s.serialCode}</p>
+              <div key={s.id} className="flex items-center justify-between gap-2 py-2 border-b border-slate-100 last:border-0">
+                <div className="min-w-0">
+                  <p className="text-sm font-mono font-medium tabular-nums truncate">{s.serialCode}</p>
                   <p className="text-xs text-slate-500 tabular-nums">{s.bin?.code || "No bin"} | {s.condition}</p>
                 </div>
-                <Badge variant={s.status === "IN_STOCK" ? "success" : s.status === "SOLD" ? "info" : "warning"}>
-                  {s.status.replace("_", " ")}
-                </Badge>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {s.status === "IN_STOCK" && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLabelPrintTarget({
+                          unitIds: [s.id],
+                          heading: `${s.serialCode} · ${product.name}`,
+                        })
+                      }
+                      className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:border-[#185ad8] hover:text-[#185ad8] text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <Printer className="h-3 w-3" aria-hidden="true" />
+                      <span>Print</span>
+                    </button>
+                  )}
+                  <Badge variant={s.status === "IN_STOCK" ? "success" : s.status === "SOLD" ? "info" : "warning"}>
+                    {s.status.replace("_", " ")}
+                  </Badge>
+                </div>
               </div>
             ))}
             {inStockSerials.length > 0 && (
-              <Link href={`/stock/${product.id}/barcode`}>
-                <Button variant="outline" size="sm" className="w-full mt-3">
-                  <QrCode className="h-3.5 w-3.5 mr-1.5" />Generate Barcodes
-                </Button>
-              </Link>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full mt-3"
+                onClick={() =>
+                  setLabelPrintTarget({
+                    productId: product.id,
+                    heading: `${product.sku} · ${product.name}`,
+                  })
+                }
+              >
+                <Printer className="h-3.5 w-3.5 mr-1.5" />
+                Print Cycle Labels ({inStockSerials.length})
+              </Button>
             )}
           </CardContent>
         </Card>
@@ -857,6 +939,15 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
           )}
         </CardContent>
       </Card>
+
+      {labelPrintTarget && (
+        <UnitLabelSheet
+          unitIds={labelPrintTarget.unitIds}
+          productId={labelPrintTarget.productId}
+          heading={labelPrintTarget.heading}
+          onClose={() => setLabelPrintTarget(null)}
+        />
+      )}
     </div>
   );
 }

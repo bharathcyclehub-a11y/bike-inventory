@@ -1,3 +1,4 @@
+import type { UnitStatus } from "@prisma/client";
 import { createLogger } from "@/lib/logger";
 import { reconcileWarehouseReservations } from "@/lib/deliveries/floor-stock";
 import { FINAL_UNIT_STATUSES, LIVE_UNIT_STATUSES, type Tx } from "./constants";
@@ -52,6 +53,10 @@ export async function moveUnits(
       warehouseId: destWarehouseId,
       binId: validDestBin?.id ?? null,
       status: "ASSEMBLED",
+      lastFinalQcAt: null,
+      lastFinalQcById: null,
+      lastFinalQcTaskId: null,
+      lastFinalQcDeliveryId: null,
       ...(validDestBin?.nonAssemblable ? { nonAssemblable: true } : {}),
     },
   });
@@ -60,7 +65,15 @@ export async function moveUnits(
     validDestBin && !validDestBin.nonAssemblable
       ? await tx.inventoryUnit.updateMany({
           where: { ...movable, assembledAt: { not: null }, nonAssemblable: true },
-          data: { warehouseId: destWarehouseId, binId: null, status: "ASSEMBLED" },
+          data: {
+            warehouseId: destWarehouseId,
+            binId: null,
+            status: "ASSEMBLED",
+            lastFinalQcAt: null,
+            lastFinalQcById: null,
+            lastFinalQcTaskId: null,
+            lastFinalQcDeliveryId: null,
+          },
         })
       : { count: 0 };
 
@@ -210,10 +223,24 @@ export async function retireUnits(tx: Tx, unitIds: string[], status: "LOST" | "R
   // Chunked so a warehouse reset of thousands of units stays inside Postgres' bind limit.
   for (let i = 0; i < ids.length; i += 1000) {
     const chunk = ids.slice(i, i + 1000);
+    const retireableWhere = {
+      id: { in: chunk },
+      status: { notIn: [...FINAL_UNIT_STATUSES, "EXPECTED"] as UnitStatus[] },
+      ...(status === "LOST"
+        ? {
+            NOT: {
+              OR: [
+                { reservedForDelivery: { status: "DELIVERED" as const } },
+                { deliveryScans: { some: { delivery: { status: "DELIVERED" as const } } } },
+              ],
+            },
+          }
+        : {}),
+    };
+
     const heldRows = await tx.inventoryUnit.findMany({
       where: {
-        id: { in: chunk },
-        status: { notIn: FINAL_UNIT_STATUSES },
+        ...retireableWhere,
         reservedForDeliveryId: { not: null },
       },
       select: { productId: true, warehouseId: true, reservedForDeliveryId: true },
@@ -228,7 +255,7 @@ export async function retireUnits(tx: Tx, unitIds: string[], status: "LOST" | "R
 
     const sourceBins = await binsOf(tx, chunk);
     const { count } = await tx.inventoryUnit.updateMany({
-      where: { id: { in: chunk }, status: { notIn: FINAL_UNIT_STATUSES } },
+      where: retireableWhere,
       data: { status, binId: null, reservedForDeliveryId: null, reservedAt: null },
     });
     total += count;
@@ -276,7 +303,11 @@ export async function sellDeliveryUnits(
   // Assembled vs Box-Piece tracking & BinMovementLog), then fall back to `pickUnitsUpTo` for
   // any remaining un-scanned quantity (e.g. legacy orders).
   const unitScans = await tx.deliveryUnitScan.findMany({
-    where: { deliveryId: delivery.id, unitId: { not: null } },
+    where: {
+      deliveryId: delivery.id,
+      unitId: { not: null },
+      unit: { status: { in: LIVE_UNIT_STATUSES } },
+    },
     select: { unitId: true, productId: true, isBoxPiece: true },
   });
 

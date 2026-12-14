@@ -38,6 +38,7 @@ const bodySchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("request") }),
   z.object({ action: z.literal("approve"), note: z.string().trim().max(500).optional() }),
   z.object({ action: z.literal("reject"), note: z.string().trim().min(1, "Say what needs correcting.").max(500) }),
+  z.object({ action: z.literal("approve_box_piece") }),
 ]);
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -52,6 +53,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // The grant is checked BEFORE the row is read, so a user with no business here cannot use
     // the 404 to learn whether an invoice exists.
     const user = await requireFeature("deliveries", parsed.action === "request" ? "edit" : "approve");
+
+    if (parsed.action === "approve_box_piece") {
+      const updated = await prisma.delivery.update({
+        where: { id },
+        data: { boxPieceApprovedAt: new Date(), boxPieceApprovedById: user.id },
+        select: { id: true, invoiceNo: true, hasBoxPiece: true, boxPieceApprovedAt: true },
+      });
+      log.info("box-piece delivery approved", { deliveryId: id, invoiceNo: updated.invoiceNo, userId: user.id });
+      return successResponse(updated);
+    }
 
     let notice: DeliveryApprovalNotice | null = null;
     const result = await prisma.$transaction(async (tx) => {

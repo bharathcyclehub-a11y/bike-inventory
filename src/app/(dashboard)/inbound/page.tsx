@@ -167,9 +167,9 @@ function zohoPushBadge(s: InboundShipment): { label: string; className: string; 
   return { label: "Local Only", className: "bg-slate-100 text-slate-600 border-slate-200", isError: false };
 }
 
+// Status lives in the tab row only; the Filter sheet keeps the non-status "source" switch.
 const STATUS_OPTIONS: { key: StatusFilter; label: string }[] = [
-  { key: "ALL", label: "All" },
-  { key: "IN_TRANSIT", label: "Awaiting Arrival" },
+  { key: "ALL", label: "Current" },
   { key: "LEGACY", label: "Pre-Merge History" },
 ];
 
@@ -186,15 +186,16 @@ export default function InwardPage() {
 function InwardScreen() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const rawChip = searchParams.get("filter");
-  const chip: QuickChip =
-    rawChip === "all" ? "all" : isInboundQuickFilter(rawChip) ? rawChip : "not_approved";
-
   const { canCreate, canApprove, canEdit, canView } = usePermissions();
   const canIntake = canCreate("inbound");
   const canApproveInward = canApprove("inbound");
   const canReceive = canEdit("inbound");
   const canPrintLabels = canCreate("barcode") || canView("inbound");
+
+  const defaultChip: QuickChip = canReceive && !canApproveInward && !canIntake ? "labels_ready" : "not_approved";
+  const rawChip = searchParams.get("filter");
+  const chip: QuickChip =
+    rawChip === "all" ? "all" : isInboundQuickFilter(rawChip) ? rawChip : defaultChip;
 
   const [vendors, setVendors] = useState<VendorOption[]>([]);
   useEffect(() => {
@@ -215,8 +216,17 @@ function InwardScreen() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<StatusFilter>("ALL");
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(searchParams.get("search") ?? "");
   const debouncedSearch = useDebounce(search);
+
+  const inboundDetailHref = (shipmentId: string) => {
+    const p = new URLSearchParams();
+    if (chip !== defaultChip) p.set("filter", chip);
+    if (debouncedSearch.length >= 2) p.set("search", debouncedSearch);
+    const qs = p.toString();
+    const back = qs ? `/inbound?${qs}` : "/inbound";
+    return back === "/inbound" ? `/inbound/${shipmentId}` : `/inbound/${shipmentId}?returnTo=${encodeURIComponent(back)}`;
+  };
   const [dateFilter, setDateFilter] = useState<DateRangeKey>("all");
   const [dateFrom, setDateFrom] = useState<string | undefined>();
   const [dateTo, setDateTo] = useState<string | undefined>();
@@ -306,31 +316,35 @@ function InwardScreen() {
     fetchData();
   }
 
-  // Filter chip strip tailored slightly so Approvers & Dock Staff both find their primary queue cleanly
-  const chips: Array<{ key: QuickChip; label: string }> = canReceive && !canApproveInward && !canIntake
-    ? [
-        { key: "not_approved", label: "Not Approved" },
-        { key: "labels_ready", label: "Labels Ready" },
-        { key: "partial", label: "Partial Arrival" },
-        { key: "completed", label: "Completed" },
-        { key: "all", label: "All" },
-      ]
-    : [
-        { key: "not_approved", label: "Not Approved" },
-        { key: "labels_ready", label: "Labels Ready" },
-        { key: "partial", label: "Partial" },
-        { key: "completed", label: "Completed" },
-        { key: "returned", label: "Sent Back" },
-        { key: "this_week", label: "This Week" },
-        { key: "all", label: "All" },
-      ];
+  // Single status tab row (the old stat strip + "This Week" chip duplicated these; dates live in Filter).
+  const primaryChips: Array<{ key: QuickChip; label: string }> =
+    canReceive && !canApproveInward && !canIntake
+      ? [
+          { key: "labels_ready", label: "To Put Away" },
+          { key: "partial", label: "Receiving" },
+          { key: "completed", label: "Done" },
+        ]
+      : [
+          { key: "not_approved", label: "Needs Approval" },
+          { key: "labels_ready", label: "To Put Away" },
+          { key: "partial", label: "Receiving" },
+        ];
+  const secondaryChipLabel =
+    chip === "completed" && (canApproveInward || canIntake)
+      ? "Done"
+      : chip === "returned"
+        ? "Sent Back"
+        : chip === "all"
+          ? "All"
+          : null;
+  const zohoErrorCount = canIntake ? stats?.zohoPushErrorCount ?? 0 : 0;
 
   return (
-    <div className="space-y-2 pb-24 sm:pb-10">
+    <div className="space-y-3 pb-28 sm:pb-10">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-slate-900">Inward</h1>
+        <h1 className="text-xl font-bold tracking-tight text-slate-900 text-balance">Inward</h1>
         {canIntake && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <InvoiceReviewModal
               mode="inward"
               vendors={vendors}
@@ -351,81 +365,12 @@ function InwardScreen() {
         )}
       </div>
 
-      {/* Ultra-Compact 1-Row 4-Col Stat Strip (~46px height so invoices take center stage) */}
-      <div className="grid grid-cols-4 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden">
-        <button
-          type="button"
-          onClick={() => selectChip("not_approved")}
-          aria-pressed={chip === "not_approved"}
-          className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
-            chip === "not_approved"
-              ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
-              : "hover:bg-slate-50/60"
-          }`}
-        >
-          <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
-            {counts.not_approved ?? stats?.notApprovedCount ?? 0}
-          </p>
-          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Not Approved</p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => selectChip("labels_ready")}
-          aria-pressed={chip === "labels_ready"}
-          className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
-            chip === "labels_ready"
-              ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
-              : "hover:bg-slate-50/60"
-          }`}
-        >
-          <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
-            {counts.labels_ready ?? stats?.labelsReadyCount ?? 0}
-          </p>
-          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Labels Ready</p>
-        </button>
-
-        {canIntake ? (
-          <div className="px-2 py-1.5 text-center">
-            <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
-              {stats?.zohoPushErrorCount ?? 0}
-            </p>
-            <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Zoho Errors</p>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => selectChip("partial")}
-            aria-pressed={chip === "partial"}
-            className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
-              chip === "partial"
-                ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
-                : "hover:bg-slate-50/60"
-            }`}
-          >
-            <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
-              {counts.partial ?? stats?.partialCount ?? 0}
-            </p>
-            <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Partial</p>
-          </button>
-        )}
-
-        <button
-          type="button"
-          onClick={() => selectChip("completed")}
-          aria-pressed={chip === "completed"}
-          className={`px-2 py-1.5 text-center transition-colors cursor-pointer focus-ring ${
-            chip === "completed"
-              ? "bg-slate-50 shadow-[inset_0_-2px_0_0_#0f172a]"
-              : "hover:bg-slate-50/60"
-          }`}
-        >
-          <p className="text-sm sm:text-base font-semibold text-slate-900 tabular-nums leading-tight">
-            {stats?.completedThisWeek ?? stats?.deliveredThisMonth ?? 0}
-          </p>
-          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">Done</p>
-        </button>
-      </div>
+      {zohoErrorCount > 0 && (
+        <div role="status" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          {zohoErrorCount} shipment{zohoErrorCount === 1 ? "" : "s"} failed to push to Zoho — open and retry.
+        </div>
+      )}
 
       {listError && (
         <ErrorBanner
@@ -438,14 +383,14 @@ function InwardScreen() {
         />
       )}
 
-      {/* Compact Flat Filter Pills + Slim Search Row (No outer card wrapper bloat) */}
-      <div className="space-y-1.5">
+      {/* 3 Primary Tabs + Single Search & FilterSheet */}
+      <div className="space-y-2.5">
         <div
           role="tablist"
-          aria-label="Filter inward shipments"
-          className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide"
+          aria-label="Inward queues"
+          className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-200 bg-slate-100 p-1"
         >
-          {chips.map((c) => {
+          {primaryChips.map((c) => {
             const count = counts[c.key];
             const active = chip === c.key;
             return (
@@ -455,16 +400,16 @@ function InwardScreen() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => selectChip(c.key)}
-                className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1 h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                className={`min-h-[40px] rounded-lg px-2 text-xs font-semibold transition-colors cursor-pointer ${
                   active
-                    ? "bg-slate-900 border-slate-900 text-white font-semibold"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                    ? "bg-[#185ad8] text-white shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
                 }`}
               >
                 <span>{c.label}</span>
                 {count !== undefined && (
-                  <span className={`text-[11px] tabular-nums ${active ? "text-slate-300" : "text-slate-400"}`}>
-                    {count}
+                  <span className={`ml-1 text-[11px] tabular-nums ${active ? "text-blue-100" : "text-slate-400"}`}>
+                    ({count})
                   </span>
                 )}
               </button>
@@ -472,15 +417,15 @@ function InwardScreen() {
           })}
         </div>
 
-        <search aria-label="Search inward shipments" className="flex items-center gap-1.5">
+        <search aria-label="Search inward shipments" className="flex items-center gap-2">
           <div className="relative flex-1">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+            <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <Input
               id="inward-search"
-              placeholder="Search IB #, bill #, vendor, serial…"
+              placeholder="Search vendor, invoice, box…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="pl-8 h-9 min-h-[36px] bg-white text-xs"
+              className="pl-10 h-11 sm:h-9 bg-white text-sm sm:text-xs rounded-xl"
             />
           </div>
           <FilterSheet
@@ -492,7 +437,21 @@ function InwardScreen() {
             }}
             groups={[
               {
-                label: "Shipment Mode",
+                label: "Queue",
+                value: chip,
+                defaultValue: defaultChip,
+                options: [
+                  { key: "labels_ready", label: "To Put Away" },
+                  { key: "partial", label: "Receiving" },
+                  { key: "not_approved", label: "Needs Approval" },
+                  { key: "completed", label: "Done" },
+                  ...(canReceive && !canApproveInward && !canIntake ? [] : [{ key: "returned", label: "Sent Back" }]),
+                  { key: "all", label: "All Shipments" },
+                ],
+                onChange: (k) => selectChip(k as QuickChip),
+              },
+              {
+                label: "Records",
                 value: chip === "all" ? filter : "ALL",
                 defaultValue: "ALL",
                 options: STATUS_OPTIONS,
@@ -501,6 +460,18 @@ function InwardScreen() {
             ]}
           />
         </search>
+
+        {secondaryChipLabel && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => selectChip(defaultChip)}
+              className="inline-flex items-center gap-1 rounded-full bg-[#edf4ff] px-2.5 py-1 text-[11px] font-semibold text-[#185ad8]"
+            >
+              Viewing: {secondaryChipLabel} ×
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Results */}
@@ -541,7 +512,7 @@ function InwardScreen() {
       ) : (
         <>
           {/* MOBILE PWA STACKED TOUCH CARDS (<768px) */}
-          <div className="space-y-2.5 md:hidden">
+          <div className="space-y-3 md:hidden">
             {shipments.map((s) => {
               const stage = stageBadge(s);
               const push = zohoPushBadge(s);
@@ -552,53 +523,80 @@ function InwardScreen() {
               const hasLabels = units.length > 0;
 
               return (
-                <Card key={s.id} className="rounded-xl border-slate-200 shadow-none bg-white overflow-hidden">
-                  <CardContent className="p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                      <Link href={`/inbound/${s.id}`} className="font-mono text-xs font-bold text-slate-900 hover:text-[#185ad8]">
-                        {s.shipmentNo} · <span className="text-slate-600">{s.billNo}</span>
-                      </Link>
-                      <div className="flex items-center gap-1.5">
-                        <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${push.className}`}>
-                          {push.label}
+                <Card key={s.id} className="rounded-xl border-slate-200 shadow-none bg-white">
+                  <CardContent className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <Link href={inboundDetailHref(s.id)} className="min-w-0">
+                        <span className="block font-mono text-[15px] font-bold text-slate-900 leading-tight">
+                          {s.shipmentNo}
                         </span>
-                        <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stage.className}`}>
+                        <span className="block font-mono text-xs text-slate-500 mt-0.5">
+                          Bill: {s.billNo}
+                        </span>
+                      </Link>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {push.isError && (
+                          <span className={`inline-flex items-center h-7 rounded-full border px-2.5 text-xs font-semibold ${push.className}`}>
+                            {push.label}
+                          </span>
+                        )}
+                        <span className={`inline-flex items-center h-7 rounded-full border px-2.5 text-xs font-semibold ${stage.className}`}>
                           {stage.label}
                         </span>
                       </div>
                     </div>
 
-                    <Link href={`/inbound/${s.id}`} className="block space-y-0.5">
-                      <p className="text-sm font-bold text-slate-900">
+                    <Link href={inboundDetailHref(s.id)} className="block space-y-1">
+                      <p className="text-base font-semibold text-slate-900 leading-snug text-pretty">
                         {vendorLabel}
-                        {s.vendor?.name && s.brand.name !== s.vendor.name ? ` — ${s.brand.name}` : ""}
+                        {s.vendor?.name && s.brand.name !== s.vendor.name ? ` · ${s.brand.name}` : ""}
                       </p>
-                      <p className="text-xs text-slate-600">
-                        {itemMix}
-                        {serialRange ? (
-                          <span className="ml-1 font-mono text-[11px] text-[#185ad8] font-medium">
-                            ({serialRange})
-                          </span>
-                        ) : null}
+                      <p className="text-xs text-slate-500">
+                        {formatDate(s.billDate)} · By {s.createdBy.name}
                       </p>
                     </Link>
 
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
-                      <span>Bill: {formatDate(s.billDate)} · By {s.createdBy.name}</span>
-                      <span className="font-mono font-semibold text-slate-800">{formatINR(s.totalAmount)}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center h-7 px-2.5 rounded-full bg-slate-100 text-slate-800 text-xs font-semibold">
+                          {itemMix}
+                        </span>
+                        {serialRange ? (
+                          <span className="font-mono text-xs text-[#185ad8] font-medium">
+                            {serialRange}
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className="font-mono text-base font-bold text-slate-900">
+                        {formatINR(s.totalAmount)}
+                      </span>
                     </div>
 
-                    {/* Permission-tailored bottom actions */}
-                    <div className="grid grid-cols-2 gap-2 pt-1">
+                    {/* Permission-tailored 44px+ bottom actions */}
+                    <div className="flex items-center gap-2 pt-1">
+                      <Link
+                        href={inboundDetailHref(s.id)}
+                        className="flex-1 min-h-[44px] px-4 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-sm font-semibold text-white active:scale-[0.98] transition-all"
+                      >
+                        <span>
+                          {!s.approvedAt && canApproveInward
+                            ? "Approve & Open"
+                            : s.approvedAt && s.status !== "DELIVERED" && canReceive
+                              ? "Open & Receive"
+                              : "Open"}
+                        </span>
+                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      </Link>
+
                       {push.isError && canIntake ? (
                         <button
                           type="button"
                           onClick={(e) => void handleRetryPush(e, s.id)}
                           disabled={retryingId === s.id}
-                          className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100"
+                          className="min-h-[44px] px-3.5 inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-red-50 text-sm font-semibold text-red-700 hover:bg-red-100 active:scale-[0.98] transition-all"
                         >
-                          {retryingId === s.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                          Retry Zoho Push
+                          {retryingId === s.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                          Retry
                         </button>
                       ) : hasLabels && canPrintLabels ? (
                         <button
@@ -607,33 +605,13 @@ function InwardScreen() {
                             setLabelShipmentId(s.id);
                             setLabelShipmentTitle(`${s.shipmentNo} · ${vendorLabel}`);
                           }}
-                          className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                          aria-label={`Print labels for ${s.shipmentNo}`}
+                          className="min-h-[44px] px-3.5 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-800 hover:bg-slate-50 active:scale-[0.98] transition-all"
                         >
-                          <Printer className="h-3.5 w-3.5 text-[#185ad8]" />
-                          Print / PDF Labels
+                          <Printer className="h-4 w-4 text-[#185ad8]" aria-hidden="true" />
+                          <span>Labels</span>
                         </button>
-                      ) : (
-                        <Link
-                          href={`/inbound/${s.id}`}
-                          className="min-h-[42px] inline-flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700"
-                        >
-                          Details
-                        </Link>
-                      )}
-
-                      <Link
-                        href={`/inbound/${s.id}`}
-                        className="min-h-[42px] inline-flex items-center justify-center gap-1 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-xs font-semibold text-white"
-                      >
-                        <span>
-                          {!s.approvedAt && canApproveInward
-                            ? "Approve & Open"
-                            : s.approvedAt && s.status !== "DELIVERED" && canReceive
-                              ? "Receive Scan"
-                              : "Open"}
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </Link>
+                      ) : null}
                     </div>
                   </CardContent>
                 </Card>

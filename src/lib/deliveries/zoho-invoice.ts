@@ -1,5 +1,14 @@
 import type { Prisma } from "@prisma/client";
 import { createLogger } from "@/lib/logger";
+import { classifyInvoiceLine, EXCLUDED_OUTBOUND_INVOICE_TYPES } from "./item-class";
+
+/** Single Prisma filter constant ensuring Outbound views exclude SERVICE & NON_BICYCLE rows. */
+export const OUTBOUND_BICYCLE_INVOICE_WHERE: Prisma.DeliveryWhereInput = {
+  OR: [
+    { invoiceType: null },
+    { invoiceType: { notIn: [...EXCLUDED_OUTBOUND_INVOICE_TYPES] } },
+  ],
+};
 
 const log = createLogger("deliveries:floor-warehouse");
 
@@ -194,4 +203,74 @@ export function deliveryFieldsFromInvoiceDetail(inv: {
     zohoPaymentStatus: typeof inv.status === "string" && inv.status.trim() ? inv.status.trim() : null,
     zohoBalance: finiteOrNull(inv.balance),
   };
+}
+
+/**
+ * Shared main-bicycle-sale gate across ALL Zoho invoice import paths
+ * (sync-sales, webhook, direct import-zoho, pull-review/approve).
+ *
+ * Looks up catalog Products by SKU (fast indexed query, with name fallback for SKU-less lines)
+ * so spares/accessories/services/toys/tricycles/scooters/petrol bikes are excluded accurately.
+ */
+export async function invoiceHasMainBicycle(
+  db: { product: Prisma.TransactionClient["product"] },
+  lineItems: Array<{ name?: string | null; sku?: string | null; rate?: number | null }>
+): Promise<boolean> {
+  if (!Array.isArray(lineItems) || lineItems.length === 0) return false;
+
+  const skus = Array.from(
+    new Set(lineItems.map((li) => (li.sku ?? "").trim()).filter(Boolean))
+  );
+  const productsBySku =
+    skus.length > 0
+      ? await db.product.findMany({
+          where: {
+            OR: skus.map((sku) => ({ sku: { equals: sku, mode: "insensitive" } })),
+          },
+          select: { sku: true, category: { select: { name: true } } },
+        })
+      : [];
+  const catBySku = new Map(
+    productsBySku.map((p) => [p.sku.trim().toLowerCase(), p.category?.name ?? null])
+  );
+
+  const unresolvedNames = Array.from(
+    new Set(
+      lineItems
+        .filter((li) => {
+          const s = (li.sku ?? "").trim().toLowerCase();
+          return !s || !catBySku.has(s);
+        })
+        .map((li) => (li.name ?? "").trim())
+        .filter(Boolean)
+    )
+  );
+  const productsByName =
+    unresolvedNames.length > 0
+      ? await db.product.findMany({
+          where: {
+            OR: unresolvedNames.map((name) => ({ name: { equals: name, mode: "insensitive" } })),
+          },
+          select: { name: true, category: { select: { name: true } } },
+        })
+      : [];
+  const catByName = new Map(
+    productsByName.map((p) => [p.name.trim().toLowerCase(), p.category?.name ?? null])
+  );
+
+  return lineItems.some((li) => {
+    const skuKey = (li.sku ?? "").trim().toLowerCase();
+    const nameKey = (li.name ?? "").trim().toLowerCase();
+    const categoryName =
+      (skuKey ? catBySku.get(skuKey) : undefined) ??
+      (nameKey ? catByName.get(nameKey) : undefined) ??
+      null;
+    const cls = classifyInvoiceLine({
+      name: li.name,
+      sku: li.sku,
+      rate: li.rate,
+      categoryName,
+    }).itemClass;
+    return cls === "BICYCLE" || cls === "SECOND_HAND";
+  });
 }

@@ -361,11 +361,14 @@ model Warehouse {
   orderTransfersTo   TransferOrder[] @relation("TransferOrderToWarehouse")
 
   bins           Bin[]
+  assemblyBinId  String? @map("assembly_bin_id")
+  assemblyBin    Bin?    @relation("WarehouseAssemblyBin", fields: [assemblyBinId], references: [id], onDelete: SetNull)
   homeBinRules   HomeBinRule[]
   inventoryUnits InventoryUnit[]
   assemblyTasks  AssemblyTask[]
   binMovements   BinMovementLog[]
   approvalEvents ApprovalEvent[]
+  tempStockEntries TempStockEntry[]
 
   // `code` is globally unique above, which already prevents a duplicate. This pair is kept
   // because the natural key of a warehouse is (site, code) and a future rename that relaxes
@@ -469,9 +472,12 @@ model User {
   createdDiscountTerms VendorDiscountTerm[] @relation("DiscountTermCreatedBy")
 
   // Assembly & Build-line
-  assembledUnits        InventoryUnit[]  @relation("UnitAssembler")
-  assignedAssemblyTasks AssemblyTask[]   @relation("AssignedMechanic")
-  createdAssemblyTasks  AssemblyTask[]   @relation("TaskAssignedBy")
+  assembledUnits           InventoryUnit[]  @relation("UnitAssembler")
+  finalQcUnits             InventoryUnit[]  @relation("UnitFinalQcBy")
+  assignedAssemblyTasks    AssemblyTask[]   @relation("AssignedMechanic")
+  createdAssemblyTasks     AssemblyTask[]   @relation("TaskAssignedBy")
+  acceptedAssemblyTasks    AssemblyTask[]   @relation("TaskCustodianAcceptedBy")
+  boxPieceApprovedDeliveries Delivery[]     @relation("DeliveryBoxPieceApprovedBy")
   binMovements          BinMovementLog[]
   complaintFaults       Complaint[]      @relation("MechanicAssemblyFaults")
   attributedComplaints  Complaint[]      @relation("ComplaintAttributedBy")
@@ -508,9 +514,12 @@ model User {
   helpRequestsResolved        SupervisorHelpRequest[] @relation("HelpResolver")
 
   // Scan-first multi-bin stock audit (plan 0212-scan-first-stock-audit)
+  startedStockCountBins       StockCountBin[]           @relation("StockCountBinStartedBy")
   savedStockCountBins         StockCountBin[]           @relation("StockCountBinSavedBy")
   scannedMisplacedItems       StockCountMisplacedItem[] @relation("MisplacedScannedBy")
   movedMisplacedItems         StockCountMisplacedItem[] @relation("MisplacedMovedBy")
+  enteredTempStockEntries     TempStockEntry[]          @relation("TempStockEnteredBy")
+  reviewedTempStockEntries    TempStockEntry[]          @relation("TempStockReviewedBy")
 
   @@index([roleId])
 }
@@ -647,6 +656,7 @@ model Product {
   approvalEvents    ApprovalEvent[]
   misplacedAuditItems StockCountMisplacedItem[]
   deliveryUnitScans DeliveryUnitScan[]
+  tempStockEntries  TempStockEntry[]
 
   @@index([status])
   @@index([categoryId])
@@ -738,6 +748,7 @@ model Bin {
   zone           String? // Zone within location e.g. "Zone A"
   capacity       Int? // Optional capacity
   isAssemblyArea Boolean   @default(false) @map("is_assembly_area")
+  isDisplayBin   Boolean   @default(false) @map("is_display_bin")
   // Items stored here need no assembly and never appear on the build line (plan
   // 1709-priority-build-and-stock-flow, R42, P6). Set ONLY when the bin is created — the edit
   // route refuses a change (P6a) — and a unit that enters such a bin is stamped
@@ -760,6 +771,7 @@ model Bin {
   homeBinRules  HomeBinRule[]
   fromMovements BinMovementLog[] @relation("MoveFromBin")
   toMovements   BinMovementLog[] @relation("MoveToBin")
+  assemblyWarehouses Warehouse[] @relation("WarehouseAssemblyBin")
 
   // Scan-first multi-bin stock audit
   stockCountBins     StockCountBin[]
@@ -767,10 +779,48 @@ model Bin {
   misplacedFoundHere StockCountMisplacedItem[] @relation("MisplacedFoundInBin")
   misplacedHomeHere  StockCountMisplacedItem[] @relation("MisplacedHomeBin")
   deliveryUnitScans  DeliveryUnitScan[]
+  tempStockEntries   TempStockEntry[]
 
   @@unique([warehouseId, code])
   @@index([warehouseId, isActive])
   @@map("bins")
+}
+
+enum TempStockMethod {
+  SCANNED
+  TYPED
+}
+
+enum TempStockStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model TempStockEntry {
+  id           String          @id @default(cuid())
+  warehouseId  String          @map("warehouse_id")
+  warehouse    Warehouse       @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  binId        String          @map("bin_id")
+  bin          Bin             @relation(fields: [binId], references: [id], onDelete: Restrict)
+  productId    String          @map("product_id")
+  product      Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity     Int             @default(1)
+  entryMethod  TempStockMethod @map("entry_method")
+  scannedCode  String?         @map("scanned_code")
+  status       TempStockStatus @default(PENDING)
+  notes        String?
+  enteredById  String          @map("entered_by_id")
+  enteredBy    User            @relation("TempStockEnteredBy", fields: [enteredById], references: [id])
+  reviewedById String?         @map("reviewed_by_id")
+  reviewedBy   User?           @relation("TempStockReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt   DateTime?       @map("reviewed_at")
+  createdAt    DateTime        @default(now()) @map("created_at")
+  updatedAt    DateTime        @updatedAt @map("updated_at")
+
+  @@index([warehouseId, status, createdAt])
+  @@index([binId, status])
+  @@map("temp_stock_entries")
 }
 
 model BinStock {
@@ -822,11 +872,17 @@ model InventoryUnit {
   inboundLineItemId String?          @map("inbound_line_item_id")
   inboundLineItem   InboundLineItem? @relation("LineItemUnits", fields: [inboundLineItemId], references: [id], onDelete: SetNull)
 
-  // Assembly attribution
-  assembledById String?        @map("assembled_by_id")
-  assembledBy   User?          @relation("UnitAssembler", fields: [assembledById], references: [id])
-  assembledAt   DateTime?      @map("assembled_at")
-  assemblyLevel AssemblyLevel? @map("assembly_level")
+  // Assembly & Final QC attribution
+  assembledById      String?        @map("assembled_by_id")
+  assembledBy        User?          @relation("UnitAssembler", fields: [assembledById], references: [id])
+  assembledAt        DateTime?      @map("assembled_at")
+  assemblyLevel      AssemblyLevel? @map("assembly_level")
+  receivedAt         DateTime?      @map("received_at")
+  lastFinalQcAt         DateTime?      @map("last_final_qc_at")
+  lastFinalQcById       String?        @map("last_final_qc_by_id")
+  lastFinalQcBy         User?          @relation("UnitFinalQcBy", fields: [lastFinalQcById], references: [id], onDelete: SetNull)
+  lastFinalQcTaskId     String?        @map("last_final_qc_task_id")
+  lastFinalQcDeliveryId String?        @map("last_final_qc_delivery_id")
 
   // Sales linkage
   saleInvoiceNo  String?   @map("sale_invoice_no")
@@ -915,33 +971,54 @@ enum AssemblyLevel {
   FULL // 100%
 }
 
-model AssemblyTask {
-  id          String             @id @default(cuid())
-  unitId      String             @map("unit_id")
-  unit        InventoryUnit      @relation(fields: [unitId], references: [id], onDelete: Cascade)
-  warehouseId String             @map("warehouse_id")
-  warehouse   Warehouse          @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
-  level       AssemblyLevel
-  status      AssemblyTaskStatus @default(PENDING)
+enum AssemblyActivityType {
+  ASSEMBLY
+  DISPLAY_PREP
+  FINAL_QC
+}
 
-  assignedToId String   @map("assigned_to_id")
-  assignedTo   User     @relation("AssignedMechanic", fields: [assignedToId], references: [id])
+enum AssemblyAssignmentMode {
+  INDIVIDUAL
+  TEAM
+}
+
+model AssemblyTask {
+  id             String                 @id @default(cuid())
+  unitId         String                 @map("unit_id")
+  unit           InventoryUnit          @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  warehouseId    String                 @map("warehouse_id")
+  warehouse      Warehouse              @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  deliveryId     String?                @map("delivery_id")
+  level          AssemblyLevel
+  activityType   AssemblyActivityType   @default(ASSEMBLY) @map("activity_type")
+  assignmentMode AssemblyAssignmentMode @default(INDIVIDUAL) @map("assignment_mode")
+  status         AssemblyTaskStatus     @default(PENDING)
+
+  assignedToId String?  @map("assigned_to_id")
+  assignedTo   User?    @relation("AssignedMechanic", fields: [assignedToId], references: [id])
   assignedById String   @map("assigned_by_id")
   assignedBy   User     @relation("TaskAssignedBy", fields: [assignedById], references: [id])
   assignedAt   DateTime @default(now()) @map("assigned_at")
 
-  startedAt        DateTime?  @map("started_at")
-  holdStartedAt    DateTime?  @map("hold_started_at")
-  totalHoldSeconds Int        @default(0) @map("total_hold_seconds")
+  startedAt             DateTime?  @map("started_at")
+  holdStartedAt         DateTime?  @map("hold_started_at")
+  totalHoldSeconds      Int        @default(0) @map("total_hold_seconds")
   // No longer written from plan 1709 (R3): the six free-text reasons became `holdIssue`. Kept so
   // old rows stay readable; dropped a release later (CLAUDE.md migrations rule 7).
-  holdReason       String?    @map("hold_reason")
+  holdReason            String?    @map("hold_reason")
   // The issue chosen on the one-tap hold (R3, R6), and a note only a supervisor adds (Q3).
-  holdIssue        HoldIssue? @map("hold_issue")
-  holdNote         String?    @map("hold_note")
-  completedAt      DateTime?  @map("completed_at")
-  photoUrl         String?    @map("photo_url")
-  notes            String?
+  holdIssue             HoldIssue? @map("hold_issue")
+  holdNote              String?    @map("hold_note")
+  completedAt           DateTime?  @map("completed_at")
+  photoUrl              String?    @map("photo_url")
+  notes                 String?
+  qcChecklistJson       Json?      @map("qc_checklist_json")
+  qcPassed              Boolean?   @map("qc_passed")
+  evidencePending       Boolean    @default(false) @map("evidence_pending")
+  payrollEligible       Boolean    @default(false) @map("payroll_eligible")
+  custodianAcceptedAt   DateTime?  @map("custodian_accepted_at")
+  custodianAcceptedById String?    @map("custodian_accepted_by_id")
+  custodianAcceptedBy   User?      @relation("TaskCustodianAcceptedBy", fields: [custodianAcceptedById], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1162,6 +1239,8 @@ model StockCountBin {
   status       StockCountBinStatus @default(PENDING)
   ruleSummary  String?             @map("rule_summary")
   startedAt    DateTime?           @map("started_at")
+  startedById  String?             @map("started_by_id")
+  startedBy    User?               @relation("StockCountBinStartedBy", fields: [startedById], references: [id], onDelete: SetNull)
   savedAt      DateTime?           @map("saved_at")
   savedById    String?             @map("saved_by_id")
   savedBy      User?               @relation("StockCountBinSavedBy", fields: [savedById], references: [id], onDelete: SetNull)
@@ -2230,9 +2309,12 @@ model Delivery {
   approvalNote          String?
 
   // Scan-first outward & Box-Piece delivery tracking (plan 0312-scan-first-role-tiered-outward-plan, R3–R6)
-  hasBoxPiece        Boolean   @default(false) @map("has_box_piece")
-  serialVerifiedAt   DateTime? @map("serial_verified_at")
-  serialVerifiedById String?   @map("serial_verified_by_id")
+  hasBoxPiece          Boolean   @default(false) @map("has_box_piece")
+  boxPieceApprovedAt   DateTime? @map("box_piece_approved_at")
+  boxPieceApprovedById String?   @map("box_piece_approved_by_id")
+  boxPieceApprovedBy   User?     @relation("DeliveryBoxPieceApprovedBy", fields: [boxPieceApprovedById], references: [id], onDelete: SetNull)
+  serialVerifiedAt     DateTime? @map("serial_verified_at")
+  serialVerifiedById   String?   @map("serial_verified_by_id")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

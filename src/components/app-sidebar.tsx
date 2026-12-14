@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { LayoutDashboard, ChevronRight } from "lucide-react";
 import { useSession } from "next-auth/react";
-import { cn } from "@/lib/utils";
+import { cn, getUserInitials } from "@/lib/utils";
 import { usePermissions } from "@/lib/use-permissions";
 import { moduleIcon } from "@/lib/module-icons";
 import { useScrollShadows } from "@/lib/use-scroll-shadows";
@@ -48,12 +48,7 @@ export function AppSidebar({ className }: AppSidebarProps) {
   const { modules, role, loading } = usePermissions();
 
   const userName = session?.user?.name || "User";
-  const initials = userName
-    .split(" ")
-    .map((n: string) => n[0])
-    .join("")
-    .toUpperCase()
-    .slice(0, 2);
+  const initials = getUserInitials(userName);
 
   const allModuleRoutes = modules
     .map((m) => m.route)

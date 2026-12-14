@@ -5,7 +5,9 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { logActivity } from "@/lib/activity-log";
+import { reconcileActiveAuditItems } from "@/lib/stock-counts/reconcile";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:zero");
@@ -51,14 +53,28 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     const sc = await prisma.stockCount.findUnique({
       where: { id },
-      select: { assignedToId: true, status: true, countNo: true, title: true },
+      select: {
+        assignedToId: true,
+        storeId: true,
+        warehouseId: true,
+        binId: true,
+        status: true,
+        countNo: true,
+        title: true,
+        _count: { select: { stockCountBins: true } },
+      },
     });
     if (!sc) return errorResponse("Stock count not found", 404);
 
-    // Same rule as saving a single line (items/route.ts): counting belongs to the assignee.
-    if (sc.assignedToId !== user.id) {
+    const canZero = canParticipateInStockCount(user, {
+      assignedToId: sc.assignedToId,
+      storeId: sc.storeId,
+      warehouseId: sc.warehouseId,
+      isMultiBin: sc._count.stockCountBins > 0,
+    });
+    if (!canZero) {
       return errorResponse(
-        "Only the person this audit is assigned to can start, count or complete it",
+        "Only team members in this warehouse can record zero counts on this audit",
         403
       );
     }
@@ -110,6 +126,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           WHERE "stockCountId" = ${id} AND "countedQty" = 0 AND variance IS NULL
         `;
       }
+
+      await reconcileActiveAuditItems(
+        tx,
+        id,
+        { warehouseId: sc.warehouseId, storeId: sc.storeId, binId: sc.binId, status: sc.status },
+        binId ? { binId } : undefined
+      );
 
       // Inside the transaction on purpose: a bulk zero that fails to record itself fails.
       await logActivity(tx, {

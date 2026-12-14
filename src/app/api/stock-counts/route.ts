@@ -148,10 +148,20 @@ export async function POST(req: NextRequest) {
     }
     const data = parsed.data;
 
-    // Must assign to someone
-    if (!data.assignedToId) return errorResponse("You must assign the stock count to a team member", 400);
     const isSelfCount = body.selfCount === true;
-    if (data.assignedToId === user.id && !isSelfCount) return errorResponse("You cannot assign a stock count to yourself", 400);
+    const targetAssignedToId = isSelfCount ? user.id : data.assignedToId;
+    if (!targetAssignedToId) {
+      return errorResponse("You must assign the stock count to a team member", 400);
+    }
+    if (targetAssignedToId === user.id && !isSelfCount) {
+      return errorResponse("You cannot assign a stock count to yourself", 400);
+    }
+    if (targetAssignedToId !== user.id) {
+      const canAssignOthers = await userCan(user.id, "stock_audit", "approve");
+      if (!canAssignOthers) {
+        return errorResponse("Only managers can assign stock audits to another team member", 403);
+      }
+    }
 
     let productIds = data.productIds;
     const binId = data.binId;
@@ -291,6 +301,26 @@ export async function POST(req: NextRequest) {
       const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}`;
 
       const stockCount = await prisma.$transaction(async (tx) => {
+        const openLockKey = `stock-count-open:${scopedWarehouse.id}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${openLockKey}))`;
+
+        const concurrentOpen = await tx.stockCount.findFirst({
+          where: {
+            warehouseId: scopedWarehouse.id,
+            status: { in: ["PENDING", "IN_PROGRESS"] },
+            stockCountBins: { some: {} },
+          },
+          include: {
+            assignedTo: { select: { name: true } },
+            store: { select: { name: true } },
+            warehouse: { select: { name: true } },
+          },
+          orderBy: { createdAt: "desc" },
+        });
+        if (concurrentOpen) {
+          return { ...concurrentOpen, joinedExisting: true as const };
+        }
+
         const countNo = `SC-${ym}-${await nextSequence(
           tx,
           `SC-${ym}`,
@@ -302,7 +332,7 @@ export async function POST(req: NextRequest) {
           data: {
             countNo,
             title: resolvedTitle,
-            assignedToId: data.assignedToId || user.id,
+            assignedToId: targetAssignedToId,
             binId: null,
             storeId: store.id,
             warehouseId: scopedWarehouse.id,
@@ -350,6 +380,10 @@ export async function POST(req: NextRequest) {
         return created;
       });
 
+      if ("joinedExisting" in stockCount && stockCount.joinedExisting) {
+        return successResponse(stockCount, 200);
+      }
+
       log.info("whole-warehouse multi-bin stock count created", {
         countNo: stockCount.countNo,
         storeId: store.id,
@@ -394,6 +428,26 @@ export async function POST(req: NextRequest) {
       const now = new Date();
       const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}`;
       const stockCount = await prisma.$transaction(async (tx) => {
+        const openLockKey = `stock-count-open:${scopedWarehouse.id}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${openLockKey}))`;
+
+        const concurrentOpen = await tx.stockCount.findFirst({
+          where: {
+            warehouseId: scopedWarehouse.id,
+            status: { in: ["PENDING", "IN_PROGRESS"] },
+            stockCountBins: { some: {} },
+          },
+          include: {
+            assignedTo: { select: { name: true } },
+            store: { select: { name: true } },
+            warehouse: { select: { name: true } },
+          },
+          orderBy: { createdAt: "desc" },
+        });
+        if (concurrentOpen) {
+          return { ...concurrentOpen, joinedExisting: true as const };
+        }
+
         const countNo = `SC-${ym}-${await nextSequence(
           tx,
           `SC-${ym}`,
@@ -404,7 +458,7 @@ export async function POST(req: NextRequest) {
           data: {
             countNo,
             title: resolvedTitle,
-            assignedToId: data.assignedToId || user.id,
+            assignedToId: targetAssignedToId,
             binId: null,
             storeId: store.id,
             warehouseId: scopedWarehouse.id,
@@ -506,7 +560,7 @@ export async function POST(req: NextRequest) {
         data: {
           countNo,
           title: resolvedTitle,
-          assignedToId: data.assignedToId || user.id,
+          assignedToId: targetAssignedToId,
           binId: scopedBin.id,
           storeId: store.id,
           warehouseId: scopedWarehouse.id,

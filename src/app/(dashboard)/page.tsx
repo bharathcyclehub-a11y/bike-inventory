@@ -314,14 +314,15 @@ function InwardsEODReport() {
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { can, loading: permsLoading } = usePermissions();
+  const { modules, can, loading: permsLoading } = usePermissions();
 
   useEffect(() => {
     if (permsLoading) return;
-    if (!can("dashboard", "view") && can("work", "view")) {
-      router.replace("/work");
+    if (!can("dashboard", "view")) {
+      const firstRoute = modules.find((m) => m.route && m.route !== "/")?.route;
+      if (firstRoute) router.replace(firstRoute);
     }
-  }, [permsLoading, can, router]);
+  }, [permsLoading, can, modules, router]);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);

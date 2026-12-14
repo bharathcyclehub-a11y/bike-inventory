@@ -77,6 +77,22 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       // Before the update: the partial unique index refuses a second primary per store.
       if (isPrimary) await clearOtherPrimaries(tx, storeId, id);
 
+      if (data.assemblyBinId) {
+        const asmBin = await tx.bin.findUnique({
+          where: { id: data.assemblyBinId },
+          select: { id: true, code: true, warehouseId: true, isActive: true, nonAssemblable: true },
+        });
+        if (!asmBin || !asmBin.isActive) {
+          throw new WarehouseRuleError("Selected Assembly Bin does not exist or is inactive", 400);
+        }
+        if (asmBin.warehouseId !== id) {
+          throw new WarehouseRuleError(`Bin ${asmBin.code} does not belong to this warehouse`, 400);
+        }
+        if (asmBin.nonAssemblable) {
+          throw new WarehouseRuleError(`Bin ${asmBin.code} is marked non-assemblable and cannot be the Assembly Bin`, 400);
+        }
+      }
+
       const updated = await tx.warehouse.update({
         where: { id },
         data: {
@@ -86,12 +102,14 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
           ...(data.kind !== undefined ? { kind: data.kind } : {}),
           ...(data.sortOrder !== undefined ? { sortOrder: data.sortOrder } : {}),
           ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
+          ...(data.assemblyBinId !== undefined ? { assemblyBinId: data.assemblyBinId } : {}),
           invoicePrefix,
           isPrimary,
         },
         select: {
           id: true, code: true, name: true, kind: true, sortOrder: true, isActive: true,
-          invoicePrefix: true, isPrimary: true,
+          invoicePrefix: true, isPrimary: true, assemblyBinId: true,
+          assemblyBin: { select: { id: true, code: true, name: true } },
           store: { select: { id: true, code: true, name: true } },
         },
       });

@@ -11,6 +11,7 @@ import {
   compareProductFingerprints,
   expandSearchTokenSynonyms,
 } from "@/lib/invoice-extraction/match-products";
+import { ensureRecentZohoCatalogSync } from "@/lib/zoho/catalog-sync";
 
 /**
  * Product typeahead, used by /inbound (InvoiceReviewModal), /purchase-orders/new, and /stock-audit.
@@ -33,6 +34,9 @@ export async function GET(req: NextRequest) {
     const params = new URL(req.url).searchParams;
     const q = (params.get("q") || "").trim();
     const vendorId = params.get("vendorId") || undefined;
+    const preferVendorId = params.get("preferVendorId") || vendorId || undefined;
+    const strictVendor = params.get("strictVendor") === "1";
+    const includeZoho = params.get("includeZoho") === "1";
     const categoryId = params.get("categoryId") || undefined;
     const activeCategoryOnly = params.get("activeCategoryOnly") === "1";
 
@@ -40,7 +44,14 @@ export async function GET(req: NextRequest) {
       return successResponse([]);
     }
 
-    const catIds = categoryId ? await categorySubtreeIds(prisma, categoryId) : null;
+    const [catIds, preferredBrandIds] = await Promise.all([
+      categoryId ? categorySubtreeIds(prisma, categoryId) : Promise.resolve(null),
+      preferVendorId
+        ? prisma.brandVendor
+            .findMany({ where: { vendorId: preferVendorId }, select: { brandId: true } })
+            .then((rows) => new Set(rows.map((r) => r.brandId)))
+        : Promise.resolve(new Set<string>()),
+    ]);
     const qFp = q.length >= 2 ? parseProductFingerprint(q) : null;
     const allTokens = qFp ? qFp.allTokens.slice(0, 6) : [];
     const modelTokens = qFp ? qFp.modelTokens.slice(0, 4) : [];
@@ -59,19 +70,18 @@ export async function GET(req: NextRequest) {
                   { brand: { name: { contains: q, mode: "insensitive" as const } } },
                   { category: { name: { contains: q, mode: "insensitive" as const } } },
                   { bin: { code: { contains: q, mode: "insensitive" as const } } },
-                  // All tokens matched with synonym expansion (e.g. BLUE -> BLUE|BLU|BLE, 21S -> MS|21S)
+                  // All tokens matched across name OR sku with synonym expansion (BLUE -> BLUE|BLU|BLE, 21S -> MS|21S)
                   ...(allTokens.length >= 2
                     ? [
                         {
                           AND: allTokens.map((tok) => {
                             const syns = expandSearchTokenSynonyms(tok);
-                            return syns.length === 1
-                              ? { name: { contains: syns[0], mode: "insensitive" as const } }
-                              : {
-                                  OR: syns.map((s) => ({
-                                    name: { contains: s, mode: "insensitive" as const },
-                                  })),
-                                };
+                            return {
+                              OR: syns.flatMap((s) => [
+                                { name: { contains: s, mode: "insensitive" as const } },
+                                { sku: { contains: s, mode: "insensitive" as const } },
+                              ]),
+                            };
                           }),
                         },
                       ]
@@ -94,7 +104,7 @@ export async function GET(req: NextRequest) {
               },
             ]
           : []),
-        ...(vendorId
+        ...(strictVendor && vendorId
           ? [
               {
                 OR: [
@@ -124,12 +134,24 @@ export async function GET(req: NextRequest) {
       brand: { select: { name: true } },
     } as const;
 
-    const products = await prisma.product.findMany({
+    let products = await prisma.product.findMany({
       where: buildWhere(),
       select: selectShape,
       take: q.length >= 2 ? 80 : 50,
       orderBy: { name: "asc" },
     });
+
+    // If user typed a brand-new item just created in Zoho and 0 local hits matched, pull a quick
+    // 1-page Zoho delta sync and re-check local catalog once.
+    if (products.length === 0 && includeZoho && q.length >= 2) {
+      await ensureRecentZohoCatalogSync(0).catch(() => null);
+      products = await prisma.product.findMany({
+        where: buildWhere(),
+        select: selectShape,
+        take: 80,
+        orderBy: { name: "asc" },
+      });
+    }
 
     if (q.length >= 2 && qFp && products.length > 1) {
       const qLower = q.toLowerCase();
@@ -137,17 +159,23 @@ export async function GET(req: NextRequest) {
       const scored = products.map((p) => {
         const skuLower = p.sku.toLowerCase();
         const nameLower = p.name.toLowerCase();
-        let rank = 0;
+        const isVendorLinked =
+          Boolean(preferVendorId && p.reorderVendorId === preferVendorId) ||
+          preferredBrandIds.has(p.brandId);
+        let rank = isVendorLinked ? 18 : 0;
 
         if (skuLower === qLower) rank += 250;
-        else if (skuLower.startsWith(qLower) || skuLower.endsWith(`-${qLower}`)) rank += 140;
-        else if (skuLower.includes(qLower)) rank += 70;
+        else if (skuLower.startsWith(qLower) || skuLower.endsWith(`-${qLower}`)) rank += 160;
+        else if (skuLower.includes(qLower)) rank += 80;
 
         if (nameLower === qLower) rank += 200;
         else if (nameLower.includes(qLower)) rank += 45;
 
         const pFp = parseProductFingerprint(p.name, p.brand?.name ? [p.brand.name] : undefined);
-        const cmp = compareProductFingerprints(qFp, pFp, { candidateSku: p.sku });
+        const cmp = compareProductFingerprints(qFp, pFp, {
+          candidateSku: p.sku,
+          isVendorMatch: isVendorLinked,
+        });
         if (cmp.exact) rank += 120;
         rank += cmp.score;
 

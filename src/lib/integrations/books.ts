@@ -90,9 +90,35 @@ export class BooksClient extends IntegrationClient {
    * A failed request must reject: an unavailable catalog is not an empty catalog.
    */
   async findItemsByExactSkus(skus: string[]): Promise<Map<string, BooksItem[]>> {
-    const targets = new Set(skus.map((s) => s.trim()).filter(Boolean));
+    const uniqueTargets = Array.from(new Set(skus.map((s) => s.trim()).filter(Boolean)));
+    const targets = new Set(uniqueTargets);
     const bySku = new Map<string, BooksItem[]>();
     if (targets.size === 0) return bySku;
+
+    // For small SKU sets (common when creating a few new products), query Zoho's exact SKU filter
+    // in bounded batches of 4 instead of paging through the entire catalog (~29 pages).
+    if (uniqueTargets.length <= 8) {
+      for (let i = 0; i < uniqueTargets.length; i += 4) {
+        const slice = uniqueTargets.slice(i, i + 4);
+        await Promise.all(
+          slice.map(async (targetSku) => {
+            const result = await this.apiCall<{ items?: BooksItem[] }>(
+              "GET",
+              `/items?sku=${encodeURIComponent(targetSku)}&filter_by=Status.All&per_page=25`,
+              undefined,
+              "items.search"
+            );
+            const matched = (result.items || []).filter(
+              (item) => item.sku?.trim() === targetSku
+            );
+            if (matched.length > 0) {
+              bySku.set(targetSku, matched);
+            }
+          })
+        );
+      }
+      return bySku;
+    }
 
     let page = 1;
     for (;;) {

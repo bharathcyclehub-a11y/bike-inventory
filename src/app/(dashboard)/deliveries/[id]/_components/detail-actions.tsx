@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { CheckCircle2, Truck, Package, AlertTriangle, ArrowRight, Copy, Check } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { usePermissions } from "@/lib/use-permissions";
@@ -45,9 +45,19 @@ export function DetailActions({
   onError,
   onConfirmation,
 }: DetailActionsProps) {
-  const [showSchedule, setShowSchedule] = useState(false);
-  const [showDispatch, setShowDispatch] = useState(false);
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const scheduleParam = searchParams.get("schedule");
+  const initialZone =
+    scheduleParam === "OUTSTATION"
+      ? "OUTSTATION"
+      : scheduleParam === "BLR"
+        ? "BANGALORE"
+        : undefined;
+  const [showSchedule, setShowSchedule] = useState(
+    Boolean(initialZone) && (data.status === "PENDING" || data.status === "VERIFIED")
+  );
+  const [showDispatch, setShowDispatch] = useState(false);
   // Walk-out has its own focused screen (plan 1609 A44, A45); inline handover is Delivered only.
   const [showHandover, setShowHandover] = useState<"DELIVERED" | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
@@ -63,9 +73,9 @@ export function DetailActions({
   const mayApprove = canApprove("deliveries");
   const mayEditDelivery = canEdit("deliveries");
 
-  // R26a: dispatch and ship are blocked until the outward is approved. Hide dispatch actions
-  // until approved so the screen shows one step at a time.
+  // Final-step gates: approval + cycle barcode scan
   const blockedByApproval = !data.approved;
+  const barcodeScanned = Boolean(data.serialVerifiedAt) || (data.unitScans?.length ?? 0) > 0;
 
   const handleStatusUpdate = async (status: string, extra?: Record<string, unknown>) => {
     setActionLoading(true);
@@ -142,6 +152,7 @@ export function DetailActions({
           data={data}
           deliveryId={deliveryId}
           templates={templates}
+          initialZone={initialZone}
           onScheduled={(stockShort) => {
             setShowSchedule(false);
             onStockShort(stockShort);
@@ -213,49 +224,65 @@ export function DetailActions({
         </div>
       )}
 
-      {/* Inside Bangalore: SCHEDULED -> OUT_FOR_DELIVERY / Batch Dispatch (only shown once approved) */}
-      {data.status === "SCHEDULED" && !isOuts && !showHandover && !blockedByApproval && (
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            onClick={() => handleStatusUpdate("OUT_FOR_DELIVERY")}
-            disabled={actionLoading}
-            className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
-          >
-            <Truck className="h-4 w-4 text-slate-500" />
-            <span>Out Now</span>
-          </button>
-          <button
-            onClick={() => router.push(`/deliveries/dispatch?select=${encodeURIComponent(deliveryId)}`)}
-            disabled={actionLoading}
-            className="flex items-center justify-center gap-1.5 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
-          >
-            <span>Van Batch</span>
-            <ArrowRight className="h-4 w-4" aria-hidden="true" />
-          </button>
+      {/* Inside Bangalore: SCHEDULED -> OUT_FOR_DELIVERY / Batch Dispatch (visible with clear gate checklist) */}
+      {data.status === "SCHEDULED" && !isOuts && !showHandover && (
+        <div className="space-y-2">
+          {(blockedByApproval || !barcodeScanned) && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 space-y-0.5">
+              <p className="font-semibold">Before marking Out:</p>
+              <p>{data.approved ? "✓" : "•"} Manager Approval</p>
+              <p>{barcodeScanned ? "✓" : "•"} Scan Cycle Barcode (use scanner on this page)</p>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => handleStatusUpdate("OUT_FOR_DELIVERY")}
+              disabled={actionLoading || blockedByApproval || !barcodeScanned}
+              className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Truck className="h-4 w-4 text-slate-500" />
+              <span>Out Now</span>
+            </button>
+            <button
+              onClick={() => router.push(`/deliveries/dispatch?select=${encodeURIComponent(deliveryId)}`)}
+              disabled={actionLoading || blockedByApproval || !barcodeScanned}
+              className="flex items-center justify-center gap-1.5 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <span>Van Batch</span>
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Outstation: SCHEDULED -> PACKED, plus Dispatch once approved */}
+      {/* Outstation: SCHEDULED -> PACKED, plus Dispatch (visible with clear gate checklist) */}
       {data.status === "SCHEDULED" && isOuts && !showDispatch && (
-        <div className={`grid gap-2 ${blockedByApproval ? "grid-cols-1" : "grid-cols-2"}`}>
-          <button
-            onClick={() => handleStatusUpdate("PACKED")}
-            disabled={actionLoading}
-            className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
-          >
-            <Package className="h-4 w-4 text-slate-500" />
-            <span>Mark Packed</span>
-          </button>
-          {!blockedByApproval && (
+        <div className="space-y-2">
+          {(blockedByApproval || !barcodeScanned) && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 space-y-0.5">
+              <p className="font-semibold">Before Dispatch:</p>
+              <p>{data.approved ? "✓" : "•"} Manager Approval</p>
+              <p>{barcodeScanned ? "✓" : "•"} Scan Cycle Barcode (use scanner on this page)</p>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => handleStatusUpdate("PACKED")}
+              disabled={actionLoading}
+              className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              <Package className="h-4 w-4 text-slate-500" />
+              <span>Mark Packed</span>
+            </button>
             <button
               onClick={() => setShowDispatch(true)}
-              disabled={actionLoading}
-              className="flex items-center justify-center gap-1.5 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50"
+              disabled={actionLoading || blockedByApproval || !barcodeScanned}
+              className="flex items-center justify-center gap-1.5 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
             >
               <Truck className="h-4 w-4" />
               <span>Dispatch</span>
             </button>
-          )}
+          </div>
         </div>
       )}
 
@@ -314,29 +341,33 @@ export function DetailActions({
               </div>
             </div>
           )}
-          {!blockedByApproval && (
-            <button
-              onClick={() => {
-                if (isOuts) {
-                  if (!inlineTrackingNo.trim()) {
-                    onError("Enter the Courier AWB / Tracking Number before marking Shipped.");
-                    return;
-                  }
-                  void handleStatusUpdate("SHIPPED", {
-                    courierTrackingNo: inlineTrackingNo.trim(),
-                    ...(inlineCourierName.trim() ? { courierName: inlineCourierName.trim() } : {}),
-                  });
-                } else {
-                  void handleStatusUpdate("SHIPPED");
+          <button
+            onClick={() => {
+              if (isOuts) {
+                if (!inlineTrackingNo.trim()) {
+                  onError("Enter the Courier AWB / Tracking Number before marking Shipped.");
+                  return;
                 }
-              }}
-              disabled={actionLoading || (isOuts && !inlineTrackingNo.trim())}
-              className="w-full flex items-center justify-center gap-2 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <span>Mark Shipped</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </button>
-          )}
+                void handleStatusUpdate("SHIPPED", {
+                  courierTrackingNo: inlineTrackingNo.trim(),
+                  ...(inlineCourierName.trim() ? { courierName: inlineCourierName.trim() } : {}),
+                });
+              } else {
+                void handleStatusUpdate("SHIPPED");
+              }
+            }}
+            disabled={actionLoading || blockedByApproval || !barcodeScanned || (isOuts && !inlineTrackingNo.trim())}
+            className="w-full flex items-center justify-center gap-2 bg-[#0F172A] hover:bg-slate-800 text-white py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            <span>
+              {blockedByApproval
+                ? "Mark Shipped (Needs Approval)"
+                : !barcodeScanned
+                  ? "Mark Shipped (Scan Cycle Barcode First)"
+                  : "Mark Shipped"}
+            </span>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
           <button
             onClick={() => handleStatusUpdate("VERIFIED")}
             disabled={actionLoading}

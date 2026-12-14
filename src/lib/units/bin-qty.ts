@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { LIVE_UNIT_STATUSES } from "./constants";
+import { LIVE_UNIT_STATUSES, physicalLiveUnitWhere } from "./constants";
 
 type DbClient = Prisma.TransactionClient | typeof prisma;
 
@@ -34,7 +34,7 @@ export async function getBinQtyMap(
     }),
     client.inventoryUnit.groupBy({
       by: ["productId"],
-      where: { binId, status: { in: LIVE_UNIT_STATUSES }, ...productFilter },
+      where: { binId, ...physicalLiveUnitWhere, ...productFilter },
       _count: { _all: true },
     }),
   ]);
@@ -84,7 +84,7 @@ export async function getWarehouseBinQty(
       where: {
         warehouseId,
         productId: { in: productIds },
-        status: { in: LIVE_UNIT_STATUSES },
+        ...physicalLiveUnitWhere,
         bin: { isActive: true },
       },
       _count: { _all: true },

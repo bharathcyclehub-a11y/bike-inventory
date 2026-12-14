@@ -10,6 +10,7 @@ import {
   EyeOff,
   HelpCircle,
   PackagePlus,
+  Printer,
   RefreshCw,
   RotateCcw,
   Square,
@@ -23,6 +24,8 @@ import {
   describeCondition,
   formatInr,
   formatLocationParts,
+  hasUnits,
+  liveUnitsCount,
   type StockProduct,
   type StockRowContext,
   type StockSort,
@@ -34,10 +37,19 @@ const log = createLogger("stock:table");
 
 export function rowActions(p: StockProduct, ctx: StockRowContext): StockRowMenuItem[] {
   const items: StockRowMenuItem[] = [];
+  if (ctx.onPrintLabels && hasUnits(p)) {
+    items.push({
+      key: "print-labels",
+      label: `Print cycle labels (${liveUnitsCount(p)})`,
+      tone: "text-[#185ad8]",
+      icon: <Printer className="h-4 w-4" />,
+      onSelect: () => ctx.onPrintLabels!(p),
+    });
+  }
   if (ctx.mayAddStock && p.status === "ACTIVE") {
     items.push({
       key: "add-stock",
-      label: "Add stock",
+      label: "Adjust stock (+/-)",
       tone: "text-emerald-700",
       icon: <PackagePlus className="h-4 w-4" />,
       onSelect: () => ctx.onAddStock(p),
@@ -142,7 +154,8 @@ export function StockTable({
 }) {
   const captionId = useId();
   const showActions =
-    !ctx.selectMode && (ctx.mayAddStock || ctx.mayReorder || ctx.mayAssemblyLevel || ctx.mayDeactivate);
+    !ctx.selectMode &&
+    (Boolean(ctx.onPrintLabels) || ctx.mayAddStock || ctx.mayReorder || ctx.mayAssemblyLevel || ctx.mayDeactivate);
 
   function handleRowClick(p: StockProduct) {
     if (ctx.selectMode) {
@@ -379,18 +392,32 @@ export function StockTable({
                   )}
                 </td>
 
-                {/* 7. Row Actions Menu */}
+                  {/* 7. Row Actions Menu + Direct 1-Click Print */}
                 {showActions && (
                   <td
-                    className="py-2 px-2 text-center whitespace-nowrap w-11"
+                    className="py-2 px-2 text-right whitespace-nowrap"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <StockRowMenu
-                      productId={p.id}
-                      productName={p.name}
-                      items={rowActions(p, ctx)}
-                      disabled={busy}
-                    />
+                    <div className="inline-flex items-center justify-end gap-1">
+                      {ctx.onPrintLabels && hasUnits(p) && (
+                        <button
+                          type="button"
+                          onClick={() => ctx.onPrintLabels!(p)}
+                          title={`Print cycle labels for ${p.name}`}
+                          aria-label={`Print cycle labels for ${p.name}`}
+                          className="h-8 px-2 rounded-lg border border-slate-200 bg-white hover:border-[#185ad8] hover:bg-blue-50/70 hover:text-[#185ad8] text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-[#185ad8]" aria-hidden="true" />
+                          <span className="hidden xl:inline">Print</span>
+                        </button>
+                      )}
+                      <StockRowMenu
+                        productId={p.id}
+                        productName={p.name}
+                        items={rowActions(p, ctx)}
+                        disabled={busy}
+                      />
+                    </div>
                   </td>
                 )}
               </tr>

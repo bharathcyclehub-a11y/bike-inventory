@@ -17,6 +17,7 @@ interface InlineBarcodeInputProps {
   loading?: boolean;
   autoFocus?: boolean;
   buttonLabel?: string;
+  hideSubmitButton?: boolean;
   feedback?: "success" | "error" | null;
   onScan: (barcode: string) => boolean | void | Promise<boolean | void>;
 }
@@ -33,6 +34,7 @@ export function InlineBarcodeInput({
   loading = false,
   autoFocus = false,
   buttonLabel = "Add",
+  hideSubmitButton = false,
   feedback = null,
   onScan,
 }: InlineBarcodeInputProps) {
@@ -101,17 +103,19 @@ export function InlineBarcodeInput({
             className={`w-full h-12 sm:h-11 pl-10 pr-3 rounded-lg border font-mono text-sm text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:outline-none transition-colors disabled:opacity-50 ${ringClass}`}
           />
         </div>
-        <button
-          type="submit"
-          disabled={disabled || loading || !value.trim()}
-          className="h-12 sm:h-11 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 cursor-pointer"
-        >
-          {loading ? (
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <span>{buttonLabel}</span>
-          )}
-        </button>
+        {!hideSubmitButton && (
+          <button
+            type="submit"
+            disabled={disabled || loading || !value.trim()}
+            className="h-12 sm:h-11 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 cursor-pointer"
+          >
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <span>{buttonLabel}</span>
+            )}
+          </button>
+        )}
         <button
           type="button"
           disabled={disabled || loading}

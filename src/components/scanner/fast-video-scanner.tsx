@@ -6,7 +6,18 @@ import { createLogger } from "@/lib/logger";
 
 const log = createLogger("scanner:fast-video");
 
-const TARGET_FORMATS = ["code_128", "qr_code", "ean_13", "code_39"] as const;
+const ONE_D_FORMATS = [
+  "code_128",
+  "code_93",
+  "ean_13",
+  "ean_8",
+  "code_39",
+  "upc_a",
+  "upc_e",
+  "itf",
+  "codabar",
+] as const;
+const TARGET_FORMATS = [...ONE_D_FORMATS, "qr_code"] as const;
 
 interface FastVideoScannerProps {
   /** Called whenever a barcode is decoded (caller decides cooldown / stop). */
@@ -24,6 +35,7 @@ interface FastVideoScannerProps {
 
 interface DetectedBarcodeLike {
   rawValue?: string;
+  format?: string;
 }
 
 interface DetectorLike {
@@ -38,11 +50,23 @@ type ExtendedCapabilities = MediaTrackCapabilities & {
 
 let localWasmConfigured = false;
 
-async function createFastDetector(): Promise<{
-  detector: DetectorLike;
-  engine: "native" | "wasm";
-}> {
-  // 1. Prefer native browser BarcodeDetector when it supports Code 128 + QR (Android Chrome/Edge = <25ms)
+/**
+ * Picks an operational barcode from a list of detections, ignoring customer store URLs
+ * (e.g. the "Free Gift" QR code on cycle labels) and preferring 1D barcodes over QRs.
+ */
+function pickBestOperationalCode(results: DetectedBarcodeLike[]): string | null {
+  const valid = results.filter((r) => {
+    const val = typeof r.rawValue === "string" ? r.rawValue.trim() : "";
+    if (!val) return false;
+    if (/^https?:\/\//i.test(val) || /bharathcyclehub\.store/i.test(val)) return false;
+    return true;
+  });
+  if (valid.length === 0) return null;
+  const oneD = valid.find((r) => (r.format ?? "").toLowerCase() !== "qr_code");
+  return (oneD?.rawValue ?? valid[0]?.rawValue)?.trim() || null;
+}
+
+async function createNativeDetector(): Promise<DetectorLike | null> {
   const NativeBD = (
     globalThis as unknown as {
       BarcodeDetector?: {
@@ -52,43 +76,46 @@ async function createFastDetector(): Promise<{
     }
   ).BarcodeDetector;
 
-  if (NativeBD) {
-    try {
-      const supported = NativeBD.getSupportedFormats
-        ? await NativeBD.getSupportedFormats()
-        : ["code_128", "qr_code"];
-      if (supported.includes("code_128") && supported.includes("qr_code")) {
-        const filtered = TARGET_FORMATS.filter((f) => supported.includes(f));
-        return {
-          detector: new NativeBD({ formats: filtered.length ? [...filtered] : ["code_128", "qr_code"] }),
-          engine: "native",
-        };
-      }
-    } catch (err) {
-      log.debug("native BarcodeDetector check failed, using WASM fallback", {
-        message: err instanceof Error ? err.message : String(err),
+  if (!NativeBD) return null;
+  try {
+    const supported = NativeBD.getSupportedFormats
+      ? await NativeBD.getSupportedFormats()
+      : ["code_128"];
+    if (!supported.includes("code_128")) return null;
+    const filtered = TARGET_FORMATS.filter((f) => supported.includes(f));
+    return new NativeBD({
+      formats: filtered.length ? [...filtered] : ["code_128"],
+    });
+  } catch (err) {
+    log.debug("native BarcodeDetector unavailable", {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+async function createWasmDetector(): Promise<DetectorLike | null> {
+  try {
+    const ponyfill = await import("barcode-detector/ponyfill");
+    if (!localWasmConfigured && typeof ponyfill.setZXingModuleOverrides === "function") {
+      localWasmConfigured = true;
+      ponyfill.setZXingModuleOverrides({
+        locateFile: (file: string, prefix: string) => {
+          if (file.endsWith(".wasm")) return `/wasm/${file}`;
+          return `${prefix}${file}`;
+        },
       });
     }
-  }
 
-  // 2. Fallback: Sec-ant/barcode-detector (ZXing-C++ WebAssembly) with local /wasm/ asset for instant offline load
-  const ponyfill = await import("barcode-detector/ponyfill");
-  if (!localWasmConfigured && typeof ponyfill.setZXingModuleOverrides === "function") {
-    localWasmConfigured = true;
-    ponyfill.setZXingModuleOverrides({
-      locateFile: (file: string, prefix: string) => {
-        if (file.endsWith(".wasm")) return `/wasm/${file}`;
-        return `${prefix}${file}`;
-      },
-    });
-  }
-
-  return {
-    detector: new ponyfill.BarcodeDetector({
+    return new ponyfill.BarcodeDetector({
       formats: [...TARGET_FORMATS],
-    }),
-    engine: "wasm",
-  };
+    });
+  } catch (err) {
+    log.warn("ZXing WASM detector failed to initialize", {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
 }
 
 /**
@@ -115,7 +142,7 @@ export function FastVideoScanner({
     onErrorRef.current = onError;
   });
 
-  const [engineLabel, setEngineLabel] = useState<"native" | "wasm" | null>(null);
+  const [engineLabel, setEngineLabel] = useState<"hybrid" | "native" | "wasm" | null>(null);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [zoomRange, setZoomRange] = useState<{ min: number; max: number } | null>(null);
@@ -132,7 +159,10 @@ export function FastVideoScanner({
           throw new Error("Camera API unavailable on this connection (HTTPS required)");
         }
 
-        const [mediaStream, { detector, engine }] = await Promise.all([
+        const nativePromise = createNativeDetector();
+        const wasmPromise = createWasmDetector();
+
+        const [mediaStream, nativeDetector] = await Promise.all([
           navigator.mediaDevices.getUserMedia({
             audio: false,
             video: {
@@ -141,7 +171,7 @@ export function FastVideoScanner({
               height: { ideal: 1080, min: 720 },
             },
           }),
-          createFastDetector(),
+          nativePromise,
         ]);
 
         if (cancelled) {
@@ -150,7 +180,30 @@ export function FastVideoScanner({
         }
 
         stream = mediaStream;
-        setEngineLabel(engine);
+        let wasmDetector: DetectorLike | null = null;
+
+        if (nativeDetector) {
+          setEngineLabel("native");
+        }
+        void wasmPromise.then((wd) => {
+          if (cancelled || !wd) return;
+          wasmDetector = wd;
+          setEngineLabel(nativeDetector ? "hybrid" : "wasm");
+        });
+
+        const initialWasm = nativeDetector ? null : await wasmPromise;
+        if (cancelled) {
+          mediaStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        if (initialWasm) {
+          wasmDetector = initialWasm;
+          setEngineLabel("wasm");
+        }
+        if (!nativeDetector && !wasmDetector) {
+          throw new Error("Barcode scanner engine failed to load");
+        }
+
         const video = videoRef.current;
         if (!video) return;
 
@@ -164,6 +217,18 @@ export function FastVideoScanner({
           if (caps.torch) setTorchSupported(true);
           if (caps.zoom && caps.zoom.max > caps.zoom.min) {
             setZoomRange({ min: caps.zoom.min, max: caps.zoom.max });
+            // Auto-zoom to ~1.8x so small 40×30 thermal stickers fill the frame at comfortable focus distance
+            if (caps.zoom.max >= 1.5) {
+              const initialZoom = Math.min(caps.zoom.max, Math.max(caps.zoom.min, 1.8));
+              try {
+                await track.applyConstraints({
+                  advanced: [{ zoom: initialZoom } as MediaTrackConstraintSet],
+                });
+                if (!cancelled) setZoomed(true);
+              } catch {
+                // ignore if initial zoom rejected
+              }
+            }
           }
           // Enable continuous autofocus so dense Code 128 bars snap into sharp focus
           if (Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
@@ -177,7 +242,7 @@ export function FastVideoScanner({
           }
         }
 
-        // Offscreen canvas for WASM ROI cropping (max 960px wide -> <30ms decode)
+        // Offscreen canvas for ZXing-C++ WASM ROI cropping & contrast-boosted halftone recovery
         const canvas = document.createElement("canvas");
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         let frameCount = 0;
@@ -191,33 +256,56 @@ export function FastVideoScanner({
           }
 
           try {
-            let results: DetectedBarcodeLike[] = [];
-            if (engine === "native") {
-              results = await detector.detect(vid);
-            } else if (ctx) {
+            let detectedCode: string | null = null;
+
+            // Pass A: ZXing-C++ WASM on full-resolution center ROI (NO 960px downscaling!)
+            if (wasmDetector && ctx && !pausedRef.current) {
               frameCount += 1;
+              const mod = frameCount % 4;
+              const fullFrame = mod === 3;
+              const contrastBoost = mod === 1;
               const vw = vid.videoWidth;
               const vh = vid.videoHeight;
-              // Alternate center strip crop (3 of 4 frames) and full frame (1 of 4 frames)
-              const fullFrame = frameCount % 4 === 0;
-              const sx = fullFrame ? 0 : Math.round(vw * 0.08);
-              const sy = fullFrame ? 0 : Math.round(vh * 0.22);
-              const sw = fullFrame ? vw : Math.round(vw * 0.84);
-              const sh = fullFrame ? vh : Math.round(vh * 0.56);
+              const sx = fullFrame ? 0 : Math.round(vw * 0.05);
+              const sy = fullFrame ? 0 : Math.round(vh * 0.12);
+              const sw = fullFrame ? vw : Math.round(vw * 0.9);
+              const sh = fullFrame ? vh : Math.round(vh * 0.76);
 
-              const targetW = Math.min(960, sw);
-              const targetH = Math.max(120, Math.round((sh / sw) * targetW));
+              // Preserve full native camera horizontal resolution so 1D Code-128 bars stay >= 2px wide
+              const targetW = sw;
+              const targetH = sh;
               if (canvas.width !== targetW || canvas.height !== targetH) {
                 canvas.width = targetW;
                 canvas.height = targetH;
               }
+              ctx.filter = contrastBoost ? "grayscale(1) contrast(1.45) brightness(1.05)" : "none";
               ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, targetW, targetH);
-              results = await detector.detect(canvas);
+              ctx.filter = "none";
+
+              try {
+                const wasmResults = await wasmDetector.detect(canvas);
+                detectedCode = pickBestOperationalCode(wasmResults);
+              } catch (err) {
+                log.debug("wasm scan frame skipped", {
+                  message: err instanceof Error ? err.message : String(err),
+                });
+              }
             }
 
-            const first = results.find((r) => typeof r.rawValue === "string" && r.rawValue.trim().length > 0);
-            if (first?.rawValue && !pausedRef.current) {
-              onDetectedRef.current(first.rawValue.trim());
+            // Pass B: Native BarcodeDetector (runs on every tick if WASM isn't ready, or every 2nd frame in hybrid)
+            if (!detectedCode && nativeDetector && (!wasmDetector || frameCount % 2 === 0)) {
+              try {
+                const nativeResults = await nativeDetector.detect(vid);
+                detectedCode = pickBestOperationalCode(nativeResults);
+              } catch (err) {
+                log.debug("native scan frame skipped", {
+                  message: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+
+            if (detectedCode && !pausedRef.current) {
+              onDetectedRef.current(detectedCode);
             }
           } catch (err) {
             log.debug("scan frame skipped", {
@@ -226,7 +314,7 @@ export function FastVideoScanner({
           }
 
           if (!cancelled) {
-            timerId = window.setTimeout(scanTick, engine === "native" ? 45 : 70);
+            timerId = window.setTimeout(scanTick, wasmDetector ? 65 : 45);
           }
         };
 
@@ -320,7 +408,7 @@ export function FastVideoScanner({
         autoPlay
         onClick={() => void triggerRefocus()}
         style={{ minHeight }}
-        className="w-full max-h-[260px] object-cover block"
+        className="w-full max-h-[300px] object-cover block"
       />
 
       {/* Center aim guide & laser */}
@@ -329,7 +417,11 @@ export function FastVideoScanner({
 
       {engineLabel && (
         <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-md bg-black/60 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300 backdrop-blur-xs">
-          {engineLabel === "native" ? "Fast Native Scan" : "Fast WASM Scan"}
+          {engineLabel === "hybrid"
+            ? "Fast Hybrid Scan"
+            : engineLabel === "native"
+              ? "Fast Native Scan"
+              : "Fast WASM Scan"}
         </span>
       )}
 

@@ -61,7 +61,10 @@ export async function GET(
     const homeRules = await loadHomeBinRules(prisma, queryWarehouseId);
 
     // Map each line item with suggested home bin rule based on item-level brand and category
-    const itemsWithSuggestions = shipment.lineItems.map((item) => {
+    // (skip non-stock "Store Purchase Equipment" lines which never enter warehouse bins).
+    const itemsWithSuggestions = shipment.lineItems
+      .filter((item) => item.sku !== "NON_STOCK")
+      .map((item) => {
       // Item/product level takes absolute priority; the shipment's own values are the fallback.
       const match = item.productId
         ? pickHomeBin(homeRules, {

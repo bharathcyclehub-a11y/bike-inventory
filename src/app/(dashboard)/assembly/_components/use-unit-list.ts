@@ -16,7 +16,7 @@ export interface UnitFilters {
   sort: SortKey;
 }
 
-export const EMPTY_FILTERS: UnitFilters = { q: "", productId: "", brandId: "", warehouseId: "", binId: "", sort: "delivery" };
+export const EMPTY_FILTERS: UnitFilters = { q: "", productId: "", brandId: "", warehouseId: "", binId: "", sort: "received" };
 
 /** `only=pending` (Awaiting) or `only=no-assembly` (R42). */
 export type UnitListMode = "pending" | "no-assembly";

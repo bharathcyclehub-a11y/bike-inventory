@@ -185,6 +185,9 @@ export async function PUT(
       if (!lineItem) {
         return errorResponse("Line item for that barcode could not be resolved.", 404);
       }
+      if (lineItem.sku === "NON_STOCK") {
+        return errorResponse("Non-stock Store Purchase Equipment items do not enter warehouse stock or bins.", 400);
+      }
       if (!binId) {
         return errorResponse("Choose the destination bin before scanning.", 400);
       }
@@ -212,7 +215,11 @@ export async function PUT(
           // Idempotent claim: only EXPECTED -> active transitions increment stock once
           const claim = await tx.inventoryUnit.updateMany({
             where: { id: unit.id, status: "EXPECTED" },
-            data: { warehouseId: targetBin.warehouse.id },
+            data: {
+              status: "RECEIVED",
+              warehouseId: targetBin.warehouse.id,
+              receivedAt: unit.receivedAt ?? new Date(),
+            },
           });
           if (claim.count === 0) {
             return { scanned: false, alreadyScanned: true, lineCompleted: false, shipmentDelivered: false, snapshot: null };
@@ -608,8 +615,13 @@ export async function PUT(
             if (remainingExpected.length > 0) {
               const targetUnitIds = remainingExpected.slice(0, effectiveQty).map((u) => u.id);
               await tx.inventoryUnit.updateMany({
-                where: { id: { in: targetUnitIds } },
-                data: { warehouseId: warehouse.id, sourceTransactionId: inward.id },
+                where: { id: { in: targetUnitIds }, status: "EXPECTED" },
+                data: {
+                  status: "RECEIVED",
+                  warehouseId: warehouse.id,
+                  sourceTransactionId: inward.id,
+                  receivedAt: new Date(),
+                },
               });
               await placeUnitsInBin(tx, targetUnitIds, binId);
             } else {

@@ -7,18 +7,14 @@ import { ApprovalsBadge } from "@/components/approvals-badge";
 import { NotificationsBell } from "@/components/notifications-bell";
 import { clearPermissionCache } from "@/lib/use-permissions";
 import { createLogger } from "@/lib/logger";
+import { getUserInitials } from "@/lib/utils";
 
 const log = createLogger("layout:header");
 
 export function Header() {
   const { data: session } = useSession();
   const userName = session?.user?.name || "User";
-  const initials = userName
-    .split(" ")
-    .map((n: string) => n[0])
-    .join("")
-    .toUpperCase()
-    .slice(0, 2);
+  const initials = getUserInitials(userName);
 
   function handleSignOut() {
     log.info("sign out");

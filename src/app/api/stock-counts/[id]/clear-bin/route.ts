@@ -47,7 +47,16 @@ export async function POST(
         storeId: true,
         warehouseId: true,
         stockCountBins: {
-          select: { id: true, binId: true, bin: { select: { code: true } } },
+          select: {
+            id: true,
+            binId: true,
+            status: true,
+            startedById: true,
+            savedById: true,
+            startedBy: { select: { name: true } },
+            savedBy: { select: { name: true } },
+            bin: { select: { code: true } },
+          },
         },
       },
     });
@@ -78,6 +87,13 @@ export async function POST(
       : null;
     if (binId && sc.stockCountBins.length > 0 && !targetBinRow) {
       return errorResponse("That bin is not part of this warehouse audit", 400);
+    }
+
+    if (!canApprove && sc.stockCountBins.length > 0 && clearAll) {
+      return errorResponse(
+        "Only a Store Manager can clear all bins at once.",
+        403
+      );
     }
 
     await prisma.$transaction(async (tx) => {
@@ -126,6 +142,8 @@ export async function POST(
           },
           data: {
             status: "PENDING",
+            startedAt: null,
+            startedById: null,
             savedAt: null,
             savedById: null,
           },

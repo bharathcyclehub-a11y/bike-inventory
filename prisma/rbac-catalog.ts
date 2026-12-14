@@ -338,6 +338,17 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     actions: ["view", "create", "edit", "approve"],
   },
   {
+    // Location-scoped Store Staff (custodian) desk for Assembly Station V3.
+    key: "custodian",
+    label: "Store Staff Desk",
+    description: "Location-scoped Store Staff intake, build acceptance, Display Prep / Final QC routing, and Display Bin placement",
+    icon: "ClipboardCheck",
+    route: null,
+    group: "Operations",
+    sortOrder: 92,
+    actions: ["view", "create", "edit", "approve"],
+  },
+  {
     // Sales group (plan 1709, R31).
     key: "complaints",
     label: "Customer Complaints",

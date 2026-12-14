@@ -24,6 +24,8 @@ export interface CreateUnitsInput {
   inboundLineItemId?: string | null;
   /** The INWARD ledger row that created them, so a cleanup can retire exactly these (P4). */
   sourceTransactionId?: string | null;
+  /** Verified physical inward timestamp for FIFO age; null displays "Age Unknown". */
+  receivedAt?: Date | null;
 }
 
 /**
@@ -63,6 +65,14 @@ export async function createUnits(tx: Tx, input: CreateUnitsInput): Promise<stri
         ? ("PUT_AWAY" as const)
         : ("RECEIVED" as const);
 
+  const resolvedReceivedAt = input.expected
+    ? null
+    : input.receivedAt !== undefined
+      ? input.receivedAt
+      : input.inboundShipmentId || input.sourceTransactionId
+        ? now
+        : null;
+
   const rows = codes.map((unitCode) => ({
     unitCode,
     productId: input.productId,
@@ -70,6 +80,7 @@ export async function createUnits(tx: Tx, input: CreateUnitsInput): Promise<stri
     binId: input.expected ? null : (input.binId ?? null),
     status,
     assembledAt: !input.expected && input.assembled ? now : null,
+    receivedAt: resolvedReceivedAt,
     nonAssemblable: input.expected ? false : binNonAssemblable,
     inboundShipmentId: input.inboundShipmentId ?? null,
     inboundLineItemId: input.inboundLineItemId ?? null,

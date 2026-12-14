@@ -2,17 +2,19 @@
 
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Bike, CheckCircle, Layers, PackageCheck, QrCode, Wrench } from "lucide-react";
+import { Bike, CheckCircle, Layers, PackageCheck, PauseCircle, QrCode, ShieldCheck, Store, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SkeletonList } from "@/components/ui/skeleton";
-import { WorkbenchHeader, KpiTile } from "@/components/ui/workbench";
+import { WorkbenchHeader } from "@/components/ui/workbench";
 import { usePermissions } from "@/lib/use-permissions";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { AdminPerformanceTab } from "./_components/admin-performance-tab";
 import { AwaitingTab } from "./_components/awaiting-tab";
 import { LabelsTab } from "./_components/labels-tab";
 import { MyQueueTab } from "./_components/my-queue-tab";
 import { NoAssemblyTab } from "./_components/no-assembly-tab";
+import { StoreStaffTab } from "./_components/store-staff-tab";
 import { TasksTab } from "./_components/tasks-tab";
 import { isTab, type AssemblyData, type AssemblyTask, type Mechanic, type ServiceAssemblyLogRef, type Tab } from "./_components/types";
 
@@ -35,14 +37,17 @@ export default function AssemblyPage() {
 }
 
 const TAB_META: Record<Tab, { label: string; icon: typeof Bike }> = {
-  awaiting: { label: "Awaiting Assignment", icon: Bike },
-  tasks: { label: "Assembly Tasks", icon: Layers },
-  mine: { label: "My Build Queue", icon: Wrench },
+  awaiting: { label: "To Assign", icon: Bike },
+  assigned: { label: "Assigned", icon: Layers },
+  "on-hold": { label: "On Hold", icon: PauseCircle },
+  mine: { label: "My Work", icon: Wrench },
+  "store-staff": { label: "Store Staff", icon: Store },
+  performance: { label: "Performance", icon: ShieldCheck },
   "no-assembly": { label: "No Assembly", icon: PackageCheck },
   labels: { label: "Labels", icon: QrCode },
 };
 
-const TAB_ORDER: Tab[] = ["awaiting", "tasks", "mine", "no-assembly", "labels"];
+const TAB_ORDER: Tab[] = ["awaiting", "assigned", "on-hold", "mine", "store-staff", "performance", "no-assembly", "labels"];
 
 function AssemblyScreen() {
   const router = useRouter();
@@ -53,6 +58,8 @@ function AssemblyScreen() {
 
   // Cosmetic, like every frontend check — each API re-checks its grant (R2).
   const isSupervisor = can("assembly", "approve");
+  const isStoreStaff = can("custodian", "view");
+  const [isAdmin, setIsAdmin] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [loadedOnce, setLoadedOnce] = useState(false);
@@ -93,6 +100,8 @@ function AssemblyScreen() {
         setServiceAssemblyLogs(all.data.serviceAssemblyLogs || []);
         setPendingTotal(all.data.pendingTotal ?? 0);
       }
+      const perfCheck = await apiTry("/api/assembly/admin-performance?days=1");
+      setIsAdmin(!perfCheck.error);
     }
 
     setLoading(false);
@@ -107,27 +116,40 @@ function AssemblyScreen() {
     })();
   }, [loadData, permsLoading]);
 
+  const activeTask = myTasks.find((t) => t.status === "IN_PROGRESS" || t.status === "ON_HOLD") ?? null;
+
   const allowed: Record<Tab, boolean> = {
     awaiting: isSupervisor,
-    tasks: isSupervisor,
-    mine: mayMine,
+    assigned: isSupervisor,
+    "on-hold": isSupervisor,
+    // Hide mechanic "My Work" tab from supervisors unless they have an active task.
+    mine: mayMine && (!isSupervisor || activeTask !== null),
+    "store-staff": isStoreStaff,
+    performance: isAdmin,
     labels: can("barcode", "view"),
     "no-assembly": can("assembly", "view"),
   };
 
-  const activeTask = myTasks.find((t) => t.status === "IN_PROGRESS" || t.status === "ON_HOLD") ?? null;
-
   // ── Which tab (R1, R2) ────────────────────────────────────────────────────────────────
-  const requested = searchParams.get("tab");
+  const rawRequested = searchParams.get("tab");
+  const requested = rawRequested === "tasks" && isSupervisor ? "assigned" : rawRequested;
   const visibleTabs = TAB_ORDER.filter((t) => allowed[t]);
   let tab: Tab | null = null;
   if (!permsLoading) {
     if (isTab(requested) && allowed[requested]) {
       tab = requested;
     } else if (!isSupervisor || loadedOnce) {
-      // Today's landing rule: a supervisor with no active build lands on Awaiting; everyone
-      // else on My Build Queue. Without those grants, the first tab they can see.
-      tab = isSupervisor && !activeTask ? "awaiting" : allowed.mine ? "mine" : visibleTabs[0] ?? null;
+      // Only auto-land on assembly/store-staff tabs; never silently drop onto Labels when assembly is forbidden.
+      tab =
+        isSupervisor && !activeTask
+          ? "awaiting"
+          : allowed.mine
+            ? "mine"
+            : allowed["store-staff"]
+              ? "store-staff"
+              : allowed["no-assembly"]
+                ? "no-assembly"
+                : null;
     }
   }
 
@@ -155,62 +177,25 @@ function AssemblyScreen() {
     setTimeout(() => setSuccessMessage(""), 7000);
   };
 
-  const openWorkshopTasks = allTasks.filter((t) => t.status === "PENDING" || t.status === "IN_PROGRESS" || t.status === "ON_HOLD").length;
+  const assignedCount = allTasks.filter((t) => t.status === "PENDING" || t.status === "IN_PROGRESS").length;
+  const onHoldCount = allTasks.filter((t) => t.status === "ON_HOLD").length;
   const counts: Record<Tab, number | null> = {
     awaiting: pendingTotal,
-    tasks: openWorkshopTasks,
+    assigned: assignedCount,
+    "on-hold": onHoldCount,
     mine: myTasks.filter((t) => t.status === "PENDING").length + (activeTask ? 1 : 0),
+    "store-staff": null,
+    performance: null,
     "no-assembly": null,
     labels: null,
   };
 
   return (
-    <div className="space-y-4 pb-12">
+    <div className="space-y-3 pb-12">
       <WorkbenchHeader
-        eyebrow="Workshop & Build Line"
+        eyebrow="Workshop"
         title="Assembly & Build Line"
-        subtitle="Workshop queue, bicycle assembly execution, and condition tracking"
       />
-
-      {/* S011_W_Assembly Operational KPI Strip */}
-      {loadedOnce && (isSupervisor || mayMine) && (
-        <div className={`grid gap-2.5 ${isSupervisor && mayMine ? "grid-cols-2 sm:grid-cols-3" : "grid-cols-2"}`}>
-          {isSupervisor && (
-            <KpiTile
-              label="Awaiting Assignment"
-              value={pendingTotal.toLocaleString("en-IN")}
-              hint="Unassembled units"
-              tone={pendingTotal > 0 ? "warning" : "neutral"}
-              icon={<Bike className="h-4 w-4" />}
-              active={tab === "awaiting"}
-              onClick={() => selectTab("awaiting")}
-            />
-          )}
-          {isSupervisor && (
-            <KpiTile
-              label="Active Workshop Queue"
-              value={openWorkshopTasks.toLocaleString("en-IN")}
-              hint="Pending, active & held"
-              tone="info"
-              icon={<Layers className="h-4 w-4" />}
-              active={tab === "tasks"}
-              onClick={() => selectTab("tasks")}
-            />
-          )}
-          {mayMine && (
-            <KpiTile
-              label="My Build Queue"
-              value={(counts.mine ?? 0).toLocaleString("en-IN")}
-              hint={activeTask ? "1 build in progress" : "Assigned to you"}
-              tone={activeTask ? "success" : "neutral"}
-              icon={<Wrench className="h-4 w-4" />}
-              active={tab === "mine"}
-              onClick={() => selectTab("mine")}
-              className={isSupervisor ? "col-span-2 sm:col-span-1" : undefined}
-            />
-          )}
-        </div>
-      )}
 
       {/* Tab bar — for anyone with two or more tabs. Scrolls sideways on a phone rather than wrapping. */}
       {visibleTabs.length > 1 && (
@@ -258,7 +243,7 @@ function AssemblyScreen() {
         </div>
       )}
 
-      {loadError && (tab === "mine" || tab === "tasks") && (
+      {loadError && (tab === "mine" || tab === "assigned" || tab === "on-hold") && (
         <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-700">
           <span>{loadError}</span>
           <Button size="sm" variant="outline" onClick={() => void loadData()} className="min-h-[36px] text-xs">
@@ -286,8 +271,9 @@ function AssemblyScreen() {
             void loadData();
           }}
         />
-      ) : tab === "tasks" ? (
+      ) : tab === "assigned" || tab === "on-hold" ? (
         <TasksTab
+          mode={tab}
           tasks={allTasks}
           mechanics={mechanics}
           serviceAssemblyLogs={serviceAssemblyLogs}
@@ -296,6 +282,10 @@ function AssemblyScreen() {
         />
       ) : tab === "mine" ? (
         <MyQueueTab tasks={myTasks} loading={loading} onChanged={() => void loadData()} onSuccess={showSuccess} />
+      ) : tab === "store-staff" ? (
+        <StoreStaffTab onChanged={() => void loadData()} onSuccess={showSuccess} />
+      ) : tab === "performance" ? (
+        <AdminPerformanceTab />
       ) : tab === "no-assembly" ? (
         <NoAssemblyTab initialProductId={seedProductId} initialWarehouseId={seedWarehouseId} onFiltersChanged={dropSeedParams} />
       ) : (

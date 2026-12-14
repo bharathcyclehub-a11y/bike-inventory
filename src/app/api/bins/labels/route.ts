@@ -9,6 +9,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
+import { getUserSiteScope } from "@/lib/site-scope";
 import {
   formatBinBarcode,
   loadDetailedWarehouseBinRules,
@@ -47,8 +48,13 @@ export async function GET(req: NextRequest) {
       return errorResponse("You do not have permission to print bin barcode labels", 403);
     }
 
+    const scope = getUserSiteScope(user);
     const { searchParams } = new URL(req.url);
-    const warehouseId = searchParams.get("warehouseId")?.trim() || undefined;
+    const requestedWarehouseId = searchParams.get("warehouseId")?.trim() || undefined;
+    if (scope.warehouseId && requestedWarehouseId && requestedWarehouseId !== scope.warehouseId) {
+      return errorResponse("You do not have access to this location's bin labels", 403);
+    }
+    const warehouseId = scope.warehouseId ?? requestedWarehouseId;
     const binIdsParam = searchParams.get("binIds")?.trim() || undefined;
 
     const binIds = binIdsParam
@@ -62,6 +68,7 @@ export async function GET(req: NextRequest) {
     const where: Prisma.BinWhereInput = {
       isActive: true,
       ...(warehouseId ? { warehouseId } : {}),
+      ...(scope.storeId ? { warehouse: { storeId: scope.storeId } } : {}),
       ...(binIds.length > 0 ? { id: { in: binIds } } : {}),
     };
 

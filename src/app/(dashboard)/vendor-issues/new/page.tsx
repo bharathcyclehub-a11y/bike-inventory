@@ -74,9 +74,12 @@ export default function NewVendorIssuePage() {
 
 function NewVendorIssueForm() {
   const router = useRouter();
-  // Pre-fill from a link — "Raise vendor issue" on a build held for Issue with the cycle
-  // (/assembly?tab=tasks, plan 1709 Q5) sends `description` and, when known, `vendorId`.
+  // Pre-fill from a link — "Report Supplier Issue" on a held build
+  // (/assembly?tab=on-hold) sends `description`, `returnTo`, and, when known, `vendorId`.
   const searchParams = useSearchParams();
+  const rawReturnTo = searchParams.get("returnTo") ?? "";
+  const returnTo = rawReturnTo.startsWith("/") && !rawReturnTo.startsWith("//") ? rawReturnTo : "/vendor-issues";
+  const backLabel = returnTo.startsWith("/assembly") ? "On Hold" : "Ops Issues";
   const initialVendorId = searchParams.get("vendorId") ?? "";
   const initialBrandName = searchParams.get("brandName") ?? "";
 
@@ -320,14 +323,14 @@ function NewVendorIssueForm() {
       setError(submitError);
       return;
     }
-    router.push("/vendor-issues");
+    router.push(returnTo);
   }
 
   return (
     <div className="space-y-4 max-w-2xl">
       <WorkbenchHeader
-        backHref="/vendor-issues"
-        backLabel="Ops Issues"
+        backHref={returnTo}
+        backLabel={backLabel}
         eyebrow="Supplier & Client Desk"
         title="New Ops Issue"
         subtitle="Log a brand warranty/shortage issue or client service escalation with photos and E-Way bill tracking."

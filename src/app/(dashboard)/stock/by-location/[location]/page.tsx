@@ -306,11 +306,15 @@ function StockByLocationScreen({ location }: { location: string }) {
   }
 
   function applyStockAdded(done: AddStockDone) {
+    const isReduce = done.mode === "reduce";
+    const changed = isReduce ? (done.reduced ?? Math.abs(done.delta ?? 0)) : done.added;
     setNotice({
       tone: "success",
       text: done.duplicate
-        ? `Already added — ${done.productName} is now ${fmt(done.newStock)}`
-        : `Added ${fmt(done.added)} to ${done.productName} — now ${fmt(done.newStock)} · bin ${done.binCode}`,
+        ? `Already updated — ${done.productName} is now ${fmt(done.newStock)}`
+        : isReduce
+          ? `Reduced ${fmt(changed)} from ${done.productName} — now ${fmt(done.newStock)} · bin ${done.binCode}`
+          : `Added ${fmt(changed)} to ${done.productName} — now ${fmt(done.newStock)} · bin ${done.binCode}`,
     });
     setAddTarget(null);
     void fetchProducts(page, true);

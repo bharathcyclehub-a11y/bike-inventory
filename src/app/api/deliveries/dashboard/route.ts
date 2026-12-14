@@ -6,6 +6,8 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { classifyInvoiceLine } from "@/lib/deliveries/item-class";
+import { serialsMatchForSku } from "@/lib/deliveries/serial-match";
+import { OUTBOUND_BICYCLE_INVOICE_WHERE } from "@/lib/deliveries/zoho-invoice";
 import { isDeliveryApproved } from "@/lib/approvals/actions/delivery";
 import { istDayBounds, toISTDateString } from "@/lib/deliveries/slots";
 import { LIVE_UNIT_STATUSES } from "@/lib/units";
@@ -78,9 +80,7 @@ export async function GET(req: NextRequest) {
     const now = new Date();
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    const baseNonService = {
-      OR: [{ invoiceType: null }, { invoiceType: { not: "SERVICE" } }],
-    };
+    const baseNonService = OUTBOUND_BICYCLE_INVOICE_WHERE;
 
     const [
       openDeliveries,
@@ -211,6 +211,7 @@ export async function GET(req: NextRequest) {
 
     const levelMap = new Map(stockLevels.map((l) => [`${l.productId}::${l.warehouseId}`, l]));
 
+    let pendingCount = 0;
     let walkoutReady = 0;
     let blrOpen = 0;
     let outstationOpen = 0;
@@ -221,16 +222,31 @@ export async function GET(req: NextRequest) {
 
     const enriched = openDeliveries.map((d) => {
       const isOutstation = d.deliveryZone === "OUTSTATION" || d.isOutstation;
+      const isPendingIntake =
+        d.status === "PENDING" &&
+        !isOutstation &&
+        !d.deliveryZone &&
+        !d.scheduledDate;
       const isWalkoutCandidate =
-        (d.status === "PENDING" || d.status === "VERIFIED") && !d.deliveryZone && !d.scheduledDate;
+        d.status === "VERIFIED" &&
+        !isOutstation &&
+        !d.deliveryZone &&
+        !d.scheduledDate;
+      const isBlrScheduledOrActive =
+        !isOutstation &&
+        d.status !== "DELIVERED" &&
+        d.status !== "WALK_OUT" &&
+        !isPendingIntake &&
+        !isWalkoutCandidate;
       const approved = isDeliveryApproved(d);
 
       if (d.status !== "DELIVERED" && d.status !== "WALK_OUT") {
         totalOpenValue += d.invoiceAmount || 0;
         if (d.zohoBalance) pendingBalanceValue += Number(d.zohoBalance);
+        if (isPendingIntake) pendingCount++;
         if (isWalkoutCandidate) walkoutReady++;
         if (isOutstation) outstationOpen++;
-        else blrOpen++;
+        else if (isBlrScheduledOrActive) blrOpen++;
         if (d.approvalRequestedAt && !approved) awaitingApproval++;
       }
 
@@ -253,7 +269,7 @@ export async function GET(req: NextRequest) {
         const cls = classifyInvoiceLine({ name: li.name, sku });
         const prod = sku ? prodBySku.get(sku) ?? null : null;
 
-        if (cls.requiresFloorStockHold && prod && d.warehouseId) {
+        if (cls.requiresUnitStickerCheck && prod && d.warehouseId) {
           neededHoldableQty += qty;
           const lvl = levelMap.get(`${prod.id}::${d.warehouseId}`);
           const usable = d.stockReservedAt
@@ -268,7 +284,7 @@ export async function GET(req: NextRequest) {
                 u.productId === prod.id &&
                 u.warehouseId === d.warehouseId &&
                 (u.reservedForDeliveryId === d.id ||
-                  (li.serialNumbers ?? []).some((sn) => sn.toUpperCase() === u.unitCode.toUpperCase()))
+                  (li.serialNumbers ?? []).some((sn) => serialsMatchForSku(sn, u.unitCode, sku)))
             ) ??
             liveUnits.find(
               (u) =>
@@ -328,10 +344,29 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // Apply channel filter on enriched rows
+    // Apply channel filter on enriched rows — each open order belongs to exactly one channel
     const filteredOrders = enriched.filter((o) => {
-      if (channel === "WALKOUT") return o.status === "PENDING" || o.status === "VERIFIED";
-      if (channel === "BLR") return !o.isOutstation && o.status !== "DELIVERED" && o.status !== "WALK_OUT";
+      const isPendingIntake =
+        o.status === "PENDING" &&
+        !o.isOutstation &&
+        !o.scheduledDate &&
+        !o.deliveryZone;
+      const isWalkout =
+        o.status === "VERIFIED" &&
+        !o.isOutstation &&
+        !o.scheduledDate &&
+        !o.deliveryZone;
+      if (channel === "PENDING") return isPendingIntake;
+      if (channel === "WALKOUT") return isWalkout;
+      if (channel === "BLR") {
+        return (
+          !o.isOutstation &&
+          o.status !== "DELIVERED" &&
+          o.status !== "WALK_OUT" &&
+          !isPendingIntake &&
+          !isWalkout
+        );
+      }
       if (channel === "OUTSTATION") return o.isOutstation && o.status !== "DELIVERED" && o.status !== "WALK_OUT";
       return true;
     });
@@ -350,6 +385,7 @@ export async function GET(req: NextRequest) {
       },
       kpis: {
         openTotal: openDeliveries.length,
+        pendingCount,
         walkoutReady,
         blrOpen,
         blrTodaySlots,

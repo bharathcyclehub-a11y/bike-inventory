@@ -1,6 +1,6 @@
 // Zoho Inventory.
 import { createLogger } from "@/lib/logger";
-import { IntegrationClient, type ProviderKey } from "./base";
+import { IntegrationClient, IntegrationRateLimitError, type ProviderKey } from "./base";
 
 const log = createLogger("zoho:taxonomy");
 
@@ -104,10 +104,16 @@ export class InventoryClient extends IntegrationClient {
     account_id?: string;
     purchase_account_id?: string;
     inventory_account_id?: string;
+    inventory_valuation_method?: string;
     hsn_or_sac?: string;
     brand?: string;
     category_id?: string;
     vendor_id?: string;
+    is_taxable?: boolean;
+    item_tax_preferences?: Array<{
+      tax_specification: "intra" | "inter";
+      tax_id: string;
+    }>;
     track_serial_number?: boolean;
     item_type?: string;
     product_type?: string;
@@ -141,8 +147,15 @@ export class InventoryClient extends IntegrationClient {
   /**
    * Query Zoho Inventory for existing serial numbers on `itemId` matching `{prefix}-{N}`
    * and return the highest trailing integer `N` (or `0` if none / endpoint unavailable).
+   *
+   * Propagates `IntegrationRateLimitError` when requested (`throwOnRateLimit`) so callers
+   * do not silently risk colliding serials during rate-limit cooldowns.
    */
-  async getLastSerialNumberForPrefix(itemId: string, prefix: string): Promise<number> {
+  async getLastSerialNumberForPrefix(
+    itemId: string,
+    prefix: string,
+    opts?: { throwOnRateLimit?: boolean; signal?: AbortSignal }
+  ): Promise<number> {
     if (!itemId || !prefix) return 0;
     const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const re = new RegExp(`^${escaped}-([0-9]+)$`, "i");
@@ -160,7 +173,9 @@ export class InventoryClient extends IntegrationClient {
           // "Invalid URL Passed" (seen in production logs, 9 Dec 2026).
           `/items/serialnumbers?item_id=${encodeURIComponent(itemId)}&page=${page}&per_page=200`,
           undefined,
-          "serialnumbers.list.inventory"
+          "serialnumbers.list.inventory",
+          0,
+          opts?.signal
         );
         const rows = res.serial_numbers || res.serialnumbers || [];
         for (const row of rows) {
@@ -174,6 +189,9 @@ export class InventoryClient extends IntegrationClient {
         if (!res.page_context?.has_more_page) break;
       }
     } catch (err) {
+      if (opts?.throwOnRateLimit && err instanceof IntegrationRateLimitError) {
+        throw err;
+      }
       log.debug("serialnumbers lookup skipped", {
         itemId,
         prefix,

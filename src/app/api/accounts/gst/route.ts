@@ -23,6 +23,7 @@ export interface ZohoLiveBillRow {
   taxAmount: number;
   totalAmount: number;
   slabPercent: number;
+  billKind?: "INVENTORY" | "NON_STOCK" | "MIXED";
   reconStatus: "MATCHED_2B" | "MISSING_IN_2B" | "TAX_VARIANCE" | "AWAITING_2B_UPLOAD";
 }
 
@@ -86,6 +87,9 @@ export interface GstEntitySummary {
   inwardGrossTotal: number;
   booksTotalItc: number;
   eligibleItc2bVerified: number;
+  claimedItc: number;
+  nonStockBillCount: number;
+  nonStockRecordedItc: number;
   unresolvedItcHold: number;
   ineligibleBlockedItc: number;
   netGstPayableCash: number;
@@ -153,6 +157,7 @@ interface StoredPortalUploadsState {
     GstEntityCode,
     {
       ineligibleBlockedItc: number;
+      claimedItc?: number;
       accountantNote: string;
     }
   >;
@@ -350,6 +355,18 @@ async function fetchLiveZohoGstSnapshot(
                 : 5
               : 12;
 
+          const rawLineItems = Array.isArray(full.line_items)
+            ? (full.line_items as Array<{ item_id?: string | null }>)
+            : [];
+          const hasInvLines = rawLineItems.some((li) => Boolean(li.item_id));
+          const hasNonStockLines = rawLineItems.some((li) => !li.item_id);
+          const billKind: "INVENTORY" | "NON_STOCK" | "MIXED" =
+            hasInvLines && hasNonStockLines
+              ? "MIXED"
+              : hasNonStockLines
+              ? "NON_STOCK"
+              : "INVENTORY";
+
           return {
             billId: b.bill_id,
             billNumber: String(full.bill_number || b.bill_number || ""),
@@ -363,6 +380,7 @@ async function fetchLiveZohoGstSnapshot(
             taxAmount: tax,
             totalAmount: Math.round(total),
             slabPercent,
+            billKind,
             reconStatus: "AWAITING_2B_UPLOAD" as const,
           };
         } catch {
@@ -750,6 +768,13 @@ function buildLiveComparisonsAndSummaries(
 
     const ineligibleBlockedItc =
       portalState.itcAdjustments[ent.code]?.ineligibleBlockedItc ?? 0;
+    const claimedItc =
+      portalState.itcAdjustments[ent.code]?.claimedItc ?? p3b?.taxTotal ?? 0;
+    const nonStockBills = entBills.filter(
+      (b) => b.billKind === "NON_STOCK" || b.billKind === "MIXED"
+    );
+    const nonStockBillCount = nonStockBills.length;
+    const nonStockRecordedItc = nonStockBills.reduce((s, b) => s + b.taxAmount, 0);
 
     // Eligible ITC: if GSTR-2B is uploaded, booksTotalItc minus unresolved mismatches; before GSTR-2B upload, booksTotalItc minus blocked ITC
     const eligibleItc2bVerified = Math.max(
@@ -779,6 +804,9 @@ function buildLiveComparisonsAndSummaries(
       inwardGrossTotal: booksInGross,
       booksTotalItc: booksInTax,
       eligibleItc2bVerified,
+      claimedItc,
+      nonStockBillCount,
+      nonStockRecordedItc,
       unresolvedItcHold: unresolvedFromMismatches,
       ineligibleBlockedItc,
       netGstPayableCash,
@@ -1186,6 +1214,20 @@ export async function POST(request: NextRequest) {
       portalState.mismatches.unshift(newMismatch);
       await savePortalUploadsState(period, portalState);
       return successResponse({ mismatch: newMismatch });
+    }
+
+    if (action === "save_itc_adjustments") {
+      const entity: GstEntityCode = body.entity === "CENTRE" ? "CENTRE" : "HUB";
+      const ineligibleBlockedItc = Math.max(0, Number(body.ineligibleBlockedItc ?? 0) || 0);
+      const claimedItc = Math.max(0, Number(body.claimedItc ?? 0) || 0);
+      const accountantNote = String(body.accountantNote || "").trim();
+      portalState.itcAdjustments[entity] = {
+        ineligibleBlockedItc,
+        claimedItc,
+        accountantNote,
+      };
+      await savePortalUploadsState(period, portalState);
+      return successResponse({ itcAdjustments: portalState.itcAdjustments[entity] });
     }
 
     return errorResponse("Unsupported GST action", 400);

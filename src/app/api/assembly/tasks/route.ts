@@ -6,12 +6,15 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
+import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
 import { assemblyTaskCreateSchema } from "@/lib/validations";
 import { assemblyLevelLabel } from "@/lib/assembly-level";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
 import { notifyAssemblyAssigned } from "@/lib/notify/stock-audit";
-import type { AssemblyLevel, Prisma } from "@prisma/client";
+import { requireWarehouseAssemblyBin } from "@/lib/units/assembly-bin";
+import { getEligibleActivities } from "@/lib/units/activity-eligibility";
+import type { AssemblyActivityType, AssemblyAssignmentMode, AssemblyLevel, Prisma } from "@prisma/client";
 
 const log = createLogger("assembly:tasks");
 
@@ -123,11 +126,24 @@ export async function GET(req: NextRequest) {
     const pendingPage = Math.max(1, parseInt(searchParams.get("pendingPage") ?? "1", 10) || 1);
 
     const isSupervisor = await userCan(user.id, "assembly", "approve");
-    const returnSupervisorData = isSupervisor && !mine;
+    const isCustodian = await userCan(user.id, "custodian", "view");
+    const scope = getUserSiteScope(user);
+    const scopeFilter: Prisma.InventoryUnitWhereInput = scope.warehouseId
+      ? { warehouseId: scope.warehouseId }
+      : scope.storeId
+        ? { warehouse: { storeId: scope.storeId } }
+        : {};
+    const callerRole = await prisma.user.findUnique({
+      where: { id: user.id },
+      select: { role: { select: { hierarchyLevel: true } } },
+    });
+    const isAdmin = (callerRole?.role?.hierarchyLevel ?? 99) <= 1;
+    const returnSupervisorData = (isSupervisor || isCustodian) && !mine;
 
     // The No assembly tab is `assembly.view` (R42) — anyone who can open the screen.
     if (onlyNoAssembly) {
       const base: Prisma.InventoryUnitWhereInput = {
+        ...scopeFilter,
         nonAssemblable: true,
         status: { notIn: [...GONE_UNIT_STATUSES] },
       };
@@ -137,12 +153,19 @@ export async function GET(req: NextRequest) {
 
     if (onlyPending || wantIds) {
       if (!isSupervisor) return errorResponse("You do not have permission to approve assembly", 403);
-      const args: ListArgs = { base: awaitingBase(), q, productId, brandId, warehouseId, binId, unreservedOnly, sort, page: pendingPage, wantFilters, mode: "awaiting" };
+      const args: ListArgs = { base: { ...awaitingBase(), ...scopeFilter }, q, productId, brandId, warehouseId, binId, unreservedOnly, sort, page: pendingPage, wantFilters, mode: "awaiting" };
       return successResponse(wantIds ? await readUnitIds(args) : await readUnitList(args));
     }
 
     const where: Prisma.AssemblyTaskWhereInput = {};
-    if (!isSupervisor || mine) where.assignedToId = user.id;
+    if (scope.warehouseId) where.warehouseId = scope.warehouseId;
+    else if (scope.storeId) where.warehouse = { storeId: scope.storeId };
+    if (!isSupervisor || mine) {
+      where.OR = [
+        { assignedToId: user.id },
+        { assignmentMode: "TEAM", assignedToId: null },
+      ];
+    }
     if (warehouseId) where.warehouseId = warehouseId;
     if (status) where.status = status as Prisma.AssemblyTaskWhereInput["status"];
     if (level) where.level = level;
@@ -172,10 +195,10 @@ export async function GET(req: NextRequest) {
         orderBy: [{ status: "asc" }, { createdAt: "desc" }],
       }),
       returnSupervisorData && !onlyTasks
-        ? readUnitList({ base: awaitingBase(), q, productId, brandId, warehouseId, binId, unreservedOnly, sort, page: pendingPage, wantFilters: false, mode: "awaiting" })
+        ? readUnitList({ base: { ...awaitingBase(), ...scopeFilter }, q, productId, brandId, warehouseId, binId, unreservedOnly, sort, page: pendingPage, wantFilters: false, mode: "awaiting" })
         : Promise.resolve(null),
       // ?only=tasks: just the Awaiting count, for the tab badge.
-      returnSupervisorData && onlyTasks ? prisma.inventoryUnit.count({ where: awaitingBase() }) : Promise.resolve(0),
+      returnSupervisorData && onlyTasks ? prisma.inventoryUnit.count({ where: { ...awaitingBase(), ...scopeFilter } }) : Promise.resolve(0),
       // Active users for the mechanic picker
       returnSupervisorData
         ? prisma.user.findMany({
@@ -184,7 +207,7 @@ export async function GET(req: NextRequest) {
             orderBy: { name: "asc" },
           })
         : Promise.resolve([]),
-      returnSupervisorData
+      isAdmin
         ? prisma.assemblyLog.findMany({
             select: {
               id: true,
@@ -200,7 +223,7 @@ export async function GET(req: NextRequest) {
         : Promise.resolve([]),
     ]);
 
-    // ★ builds first (R20). Array.prototype.sort is stable, so unstarred keep the query order.
+    // ★ builds first (R20). Strip all timing/duration fields for non-admin callers.
     const tasks = rawTasks
       .map((t) => {
         const { reservedForDelivery, inboundShipment, ...unit } = t.unit;
@@ -209,7 +232,11 @@ export async function GET(req: NextRequest) {
           inboundShipment?.brand?.vendors[0]?.vendorId ??
           unit.product.brand.vendors[0]?.vendorId ??
           null;
-        return { delivery: reservedForDelivery, row: { ...t, unit: { ...unit, reservedFor: reservedFor(reservedForDelivery), vendorId } } };
+        const { startedAt, holdStartedAt, totalHoldSeconds, completedAt, ...safeTask } = t;
+        const taskRow = isAdmin
+          ? { ...t, unit: { ...unit, reservedFor: reservedFor(reservedForDelivery), vendorId } }
+          : { ...safeTask, unit: { ...unit, reservedFor: reservedFor(reservedForDelivery), vendorId } };
+        return { delivery: reservedForDelivery, row: taskRow };
       })
       .sort((a, b) => compareStar(a.delivery, b.delivery))
       .map((x) => x.row);
@@ -324,8 +351,8 @@ async function readUnitList(a: ListArgs) {
   const plainOrder: Prisma.InventoryUnitOrderByWithRelationInput[] =
     a.sort === "model"
       ? [{ product: { name: "asc" } }, { unitCode: "asc" }]
-      : // delivery and received: unstarred units have no delivery day, so both are oldest first.
-        [{ createdAt: "asc" }, { unitCode: "asc" }];
+      : // FIFO by verified physical inward date (`receivedAt`), Age Unknown (`null`) last
+        [{ receivedAt: { sort: "asc", nulls: "last" } }, { createdAt: "asc" }, { unitCode: "asc" }];
 
   const [total, starredTotal] = await Promise.all([
     prisma.inventoryUnit.count({ where }),
@@ -418,7 +445,7 @@ async function readFilterOptions(base: Prisma.InventoryUnitWhereInput) {
  * it and anything sent is ignored (plan 1509, D3/D4).
  */
 const assignBodySchema = assemblyTaskCreateSchema
-  .omit({ unitId: true })
+  .omit({ unitId: true, assignedToId: true })
   .extend({
     unitId: z.string().min(1).optional(),
     unitIds: z
@@ -426,8 +453,15 @@ const assignBodySchema = assemblyTaskCreateSchema
       .min(1, "Choose at least one bicycle")
       .max(MAX_BULK_ASSIGN, `Assign at most ${MAX_BULK_ASSIGN} bicycles at a time`)
       .optional(),
+    assignedToId: z.string().min(1).nullable().optional(),
+    activityType: z.enum(["ASSEMBLY", "DISPLAY_PREP", "FINAL_QC"]).optional(),
+    assignmentMode: z.enum(["INDIVIDUAL", "TEAM"]).optional(),
   })
-  .refine((b) => !!b.unitId || (b.unitIds && b.unitIds.length > 0), { message: "Choose a bicycle", path: ["unitIds"] });
+  .refine((b) => !!b.unitId || (b.unitIds && b.unitIds.length > 0), { message: "Choose a bicycle", path: ["unitIds"] })
+  .refine((b) => b.assignmentMode === "TEAM" || Boolean(b.assignedToId), {
+    message: "Choose a mechanic or select Team Pool mode",
+    path: ["assignedToId"],
+  });
 
 /**
  * POST — assign one or many bicycles to a mechanic, in ONE transaction.
@@ -440,7 +474,13 @@ const assignBodySchema = assemblyTaskCreateSchema
  */
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireFeature("assembly", "approve");
+    const user = await requireFeature("assembly", "approve").catch(async (err) => {
+      if (err instanceof AuthError) {
+        return requireFeature("custodian", "edit");
+      }
+      throw err;
+    });
+    const scope = getUserSiteScope(user);
 
     const parsed = assignBodySchema.safeParse(await req.json().catch(() => null));
     if (!parsed.success) {
@@ -448,17 +488,30 @@ export async function POST(req: NextRequest) {
       log.warn("assignment refused", { field: issue?.path.join("."), code: issue?.code });
       return errorResponse(issue?.message ?? "Invalid assignment", 400);
     }
-    const { unitId, unitIds: sentIds, assignedToId, level: sentLevel, notes } = parsed.data;
+    const {
+      unitId,
+      unitIds: sentIds,
+      assignedToId: rawAssignedToId,
+      level: sentLevel,
+      notes,
+      activityType: rawActivityType,
+      assignmentMode: rawAssignmentMode,
+    } = parsed.data;
+    const activityType: AssemblyActivityType = rawActivityType ?? "ASSEMBLY";
+    const assignmentMode: AssemblyAssignmentMode = rawAssignmentMode ?? "INDIVIDUAL";
+    const assignedToId = assignmentMode === "TEAM" ? null : (rawAssignedToId ?? null);
     const unitIds = [...new Set(sentIds ?? [unitId!])];
 
-    // The picker lists active users; a stale screen could still send a deactivated one.
-    const assignee = await prisma.user.findUnique({
-      where: { id: assignedToId },
-      select: { id: true, name: true, isActive: true },
-    });
-    if (!assignee || !assignee.isActive) {
-      log.warn("assignment refused", { reason: "assignee not active", units: unitIds.length, assignedToId });
-      return errorResponse("That mechanic is not an active user — pick another", 400);
+    let assignee: { id: string; name: string; isActive: boolean } | null = null;
+    if (assignedToId) {
+      assignee = await prisma.user.findUnique({
+        where: { id: assignedToId },
+        select: { id: true, name: true, isActive: true },
+      });
+      if (!assignee || !assignee.isActive) {
+        log.warn("assignment refused", { reason: "assignee not active", units: unitIds.length, assignedToId });
+        return errorResponse("That mechanic is not an active user — pick another", 400);
+      }
     }
 
     // For the mechanic's push after the commit — kept out of the response shape.
@@ -468,17 +521,34 @@ export async function POST(req: NextRequest) {
       async (tx) => {
         const units = await tx.inventoryUnit.findMany({
           where: { id: { in: unitIds } },
-          include: { product: { select: { id: true, name: true, sku: true, assemblyLevel: true } } },
+          include: {
+            product: { select: { id: true, name: true, sku: true, assemblyLevel: true } },
+            warehouse: { select: { id: true, storeId: true, name: true } },
+          },
         });
         productNames = units.map((u) => u.product.name);
         if (units.length !== unitIds.length) {
           throw new Refusal(unitIds.length === 1 ? "Unit not found" : `${unitIds.length - units.length} of the chosen bicycles no longer exist — reload the list`, 404);
         }
+        const outOfScope = units.find((u) => !canAccessWarehouse(scope, { id: u.warehouseId, storeId: u.warehouse.storeId }));
+        if (outOfScope) {
+          throw new Refusal(`Unit ${outOfScope.unitCode} is in ${outOfScope.warehouse.name}, outside your assigned location`, 403);
+        }
 
-        const assembled = units.find((u) => u.assembledAt);
-        if (assembled) throw new Refusal(`Unit ${assembled.unitCode} is already assembled`);
-        const noAssembly = units.find((u) => u.nonAssemblable);
-        if (noAssembly) throw new Refusal(`Unit ${noAssembly.unitCode} is in a non-assemblable bin — it needs no build`);
+        if (activityType === "ASSEMBLY") {
+          const assembled = units.find((u) => u.assembledAt);
+          if (assembled) throw new Refusal(`Unit ${assembled.unitCode} is already assembled`);
+          const noAssembly = units.find((u) => u.nonAssemblable);
+          if (noAssembly) throw new Refusal(`Unit ${noAssembly.unitCode} is in a non-assemblable bin — it needs no build`);
+        } else {
+          for (const u of units) {
+            const elig = getEligibleActivities(u);
+            if (!elig.eligible.includes(activityType)) {
+              const lockedReason = elig.locked.find((l) => l.activity === activityType)?.reason ?? "Not eligible";
+              throw new Refusal(`Unit ${u.unitCode}: ${lockedReason}`);
+            }
+          }
+        }
 
         // Level resolution happens before any write, so a refusal changes nothing.
         const needLevel = [...new Map(units.filter((u) => !u.product.assemblyLevel).map((u) => [u.product.id, u.product])).values()];
@@ -523,33 +593,29 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        // 1. The assembly staging bin of every warehouse involved.
-        const asmBinByWarehouse = new Map<string, string>();
-        for (const warehouseId of new Set(units.map((u) => u.warehouseId))) {
-          const asmBin =
-            (await tx.bin.findFirst({ where: { warehouseId, isAssemblyArea: true, isActive: true } })) ??
-            (await tx.bin.findFirst({ where: { warehouseId, code: "ASM", isActive: true } })) ??
-            (await tx.bin.create({
-              data: {
-                code: "ASM",
-                name: "Assembly Staging Area",
-                warehouseId,
-                directions: "Workshop assembly build floor",
-                isAssemblyArea: true,
-              },
-            }));
-          asmBinByWarehouse.set(warehouseId, asmBin.id);
+        // 1. Validate that an Assembly Bin is configured for every warehouse involved (never auto-create).
+        // Physical bin movement happens when the mechanic scans the bicycle to start, not at assignment time.
+        if (activityType === "ASSEMBLY") {
+          for (const warehouseId of new Set(units.map((u) => u.warehouseId))) {
+            try {
+              await requireWarehouseAssemblyBin(tx, warehouseId);
+            } catch (err) {
+              throw new Refusal(err instanceof Error ? err.message : "Assembly Bin not configured", 409);
+            }
+          }
         }
 
-        // 2. Tasks, unit moves and movement logs — batched, so 500 bicycles are a handful of
-        //    statements rather than 1,500 round trips.
+        // 2. Tasks and unit assignment status (no physical bin movement until scan-to-start)
         const now = new Date();
         const trimmedNotes = notes?.trim() || null;
         await tx.assemblyTask.createMany({
           data: units.map((u) => ({
             unitId: u.id,
             warehouseId: u.warehouseId,
+            deliveryId: activityType === "FINAL_QC" ? (u.reservedForDeliveryId ?? null) : null,
             level: levelByProduct.get(u.product.id)!.level,
+            activityType,
+            assignmentMode,
             status: "PENDING" as const,
             assignedToId,
             assignedById: user.id,
@@ -557,24 +623,12 @@ export async function POST(req: NextRequest) {
             notes: trimmedNotes,
           })),
         });
-        for (const [warehouseId, asmBinId] of asmBinByWarehouse) {
+        if (activityType === "ASSEMBLY") {
           await tx.inventoryUnit.updateMany({
-            where: { id: { in: units.filter((u) => u.warehouseId === warehouseId).map((u) => u.id) } },
-            data: { binId: asmBinId, status: "ASSIGNED" },
+            where: { id: { in: units.map((u) => u.id) } },
+            data: { status: "ASSIGNED" },
           });
         }
-        await tx.binMovementLog.createMany({
-          data: units.map((u) => ({
-            warehouseId: u.warehouseId,
-            unitId: u.id,
-            productId: u.productId,
-            quantity: 1,
-            fromBinId: u.binId,
-            toBinId: asmBinByWarehouse.get(u.warehouseId)!,
-            reason: `Moved by assembly assignment to ${assignee.name} (${levelByProduct.get(u.product.id)!.level})`,
-            movedById: user.id,
-          })),
-        });
 
         const tasks = await tx.assemblyTask.findMany({
           where: { unitId: { in: unitIds }, status: "PENDING" },
@@ -585,7 +639,9 @@ export async function POST(req: NextRequest) {
         const savedNow = needLevel.filter((p) => levelByProduct.get(p.id)?.source === "saved-now");
         return {
           assigned: units.length,
-          assignedTo: { id: assignee.id, name: assignee.name },
+          assignedTo: assignee ? { id: assignee.id, name: assignee.name } : null,
+          assignmentMode,
+          activityType,
           // Kept for the single-unit message: "U-000481 assigned … at 85% · Semi-built".
           level: levels.length === 1 ? levels[0] : null,
           levelSource: savedNow.length > 0 ? ("saved-now" as const) : ("product" as const),
@@ -603,15 +659,15 @@ export async function POST(req: NextRequest) {
       levelsSaved: result.levelsSaved.length,
     });
 
-    // ONE push for the whole assignment, after the commit (plan 2409-stock-audit-push, R5/Q6).
-    // Silent when the supervisor assigned the bikes to themselves.
-    notifyAssemblyAssigned({
-      assignedToId,
-      actorId: user.id,
-      actorName: user.name,
-      unitCount: result.assigned,
-      productNames,
-    });
+    if (assignedToId) {
+      notifyAssemblyAssigned({
+        assignedToId,
+        actorId: user.id,
+        actorName: user.name,
+        unitCount: result.assigned,
+        productNames,
+      });
+    }
 
     return successResponse(result, 201);
   } catch (error) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, use } from "react";
+import { useState, useEffect, useCallback, useRef, use } from "react";
 import { useSession } from "next-auth/react";
 import { usePermissions } from "@/lib/use-permissions";
 import { useRouter } from "next/navigation";
@@ -161,6 +161,28 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
   const [approvalNotes, setApprovalNotes] = useState("");
   const [showApproveSheet, setShowApproveSheet] = useState(false);
   const [approved, setApproved] = useState<{ mode: ApproveMode; applied: AppliedSummary | null } | null>(null);
+  const approveDialogRef = useRef<HTMLDialogElement>(null);
+  const rejectDialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dlg = approveDialogRef.current;
+    if (!dlg) return;
+    if (showApproveSheet) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [showApproveSheet]);
+
+  useEffect(() => {
+    const dlg = rejectDialogRef.current;
+    if (!dlg) return;
+    if (showRejectModal) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [showRejectModal]);
 
   // No synchronous setState before the first await: `loading` starts true, and the retry
   // button resets it itself, so the mount effect never sets state in its own body
@@ -181,6 +203,12 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
         return;
       }
       setData(summaryRes.data);
+      if (
+        summaryRes.data.canCorrectStock &&
+        (summaryRes.data.queuedMisplacedCount ?? 0) === 0
+      ) {
+        setMode("apply");
+      }
       setItems(Array.isArray(itemsRes.data) ? itemsRes.data : itemsRes.data.items);
     }).finally(() => setLoading(false));
   }, [id]);
@@ -227,15 +255,22 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
 
   // What stock in the scope is NOW, per line. The items route sends `liveQty`; a response
   // without it (an older server) falls back to the snapshot so nothing renders undefined.
-  const liveOf = (i: StockCountItem) => i.liveQty ?? i.systemQty;
-  const anyStale = items.some((i) => i.liveQty !== undefined && i.liveQty !== i.systemQty);
+  const isHistorical = data.status === "APPROVED" || data.status === "REJECTED";
+  const liveOf = (i: StockCountItem) => (isHistorical ? i.systemQty : (i.liveQty ?? i.systemQty));
+  const effectiveVarianceOf = (i: StockCountItem) =>
+    i.countedQty === null
+      ? null
+      : isHistorical
+        ? (i.variance ?? i.countedQty - i.systemQty)
+        : i.countedQty - liveOf(i);
+  const anyStale = !isHistorical && items.some((i) => i.liveQty !== undefined && i.liveQty !== i.systemQty);
 
   // The differences the approver is deciding on — against LIVE stock, which is what "set
   // system stock" would actually change. The summary cards above keep the snapshot figures
   // the counter worked from; both are shown, neither pretends to be the other.
   const countedLines = items.filter((i) => i.countedQty !== null);
-  const differing = countedLines.filter((i) => (i.countedQty ?? 0) - liveOf(i) !== 0);
-  const netUnits = differing.reduce((sum, i) => sum + ((i.countedQty ?? 0) - liveOf(i)), 0);
+  const differing = countedLines.filter((i) => (effectiveVarianceOf(i) ?? 0) !== 0);
+  const netUnits = differing.reduce((sum, i) => sum + (effectiveVarianceOf(i) ?? 0), 0);
   const zeroLines = countedLines.filter((i) => i.countedQty === 0);
   const writtenOff = zeroLines.reduce((sum, i) => sum + liveOf(i), 0);
 
@@ -244,8 +279,11 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
     : tab === "zero"
     ? items.filter((i) => i.countedQty === 0)
     : tab === "variance"
-    ? items.filter((i) => i.variance !== null && i.variance !== 0)
-    : items.filter((i) => i.systemQty > 0 || (i.countedQty ?? 0) > 0);
+    ? items.filter((i) => {
+        const v = effectiveVarianceOf(i);
+        return v !== null && v !== 0;
+      })
+    : items.filter((i) => i.systemQty > 0 || liveOf(i) > 0 || (i.countedQty ?? 0) > 0);
 
   const exportData = filtered.map((i) => ({
     sku: i.product.sku,
@@ -254,17 +292,20 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
     systemQty: i.systemQty,
     liveQty: liveOf(i),
     countedQty: i.countedQty ?? "—",
-    variance: i.variance ?? "—",
+    variance: effectiveVarianceOf(i) ?? "—",
     bin: i.bin?.code || i.product.bin?.code || "—",
   }));
 
-  const applyReady = mode === "verify" || (data.canCorrectStock && queuedMisplaced === 0);
+  // Guard against mode="apply" if user lacks stock_correction.approve
+  const effectiveMode: ApproveMode =
+    mode === "apply" && (!data.canCorrectStock || !canCorrectStockPerm) ? "verify" : mode;
+  const applyReady = effectiveMode === "verify" || (data.canCorrectStock && queuedMisplaced === 0);
 
   const handleApprove = async () => {
     setActionLoading(true);
     setActionError("");
     const body: Record<string, unknown> = { status: "APPROVED" };
-    if (mode === "apply") {
+    if (effectiveMode === "apply") {
       body.applyToStock = true;
       if (approvalNotes.trim()) body.notes = approvalNotes.trim();
     }
@@ -278,17 +319,17 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
     if (error) {
       // The API's sentence, verbatim — it names the reason (a warehouse gone inactive, a
       // count that changed underneath, an assignee signing their own work).
-      log.error("approve failed", { countId: id, mode, message: error });
+      log.error("approve failed", { countId: id, mode: effectiveMode, message: error });
       setActionError(error);
       return;
     }
     log.info("stock count approved", {
       countId: id,
-      mode,
+      mode: effectiveMode,
       changed: res?.applied?.changed ?? 0,
       unitsCreated: res?.applied?.units?.created ?? 0,
     });
-    setApproved({ mode, applied: res?.applied ?? null });
+    setApproved({ mode: effectiveMode, applied: res?.applied ?? null });
   };
 
   const handleReject = async () => {
@@ -309,7 +350,7 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
       setActionError(error);
       return;
     }
-    router.push(`/stock-audit/${id}`);
+    router.push("/stock-audit");
   };
 
   const getVarianceColor = (v: number | null) => {
@@ -332,8 +373,8 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
       <WorkbenchHeader
         eyebrow={`Stock Audit Review${data.countNo ? ` · ${data.countNo}` : ""}`}
         title={data.title}
-        backHref={`/stock-audit/${id}`}
-        backLabel="Back to count"
+        backHref="/stock-audit"
+        backLabel="All audits"
         badge={
           <Badge variant={data.status === "COMPLETED" ? "success" : data.status === "APPROVED" ? "success" : data.status === "REJECTED" ? "danger" : "info"}>
             {data.status === "IN_PROGRESS" ? "In Progress" : data.status.charAt(0) + data.status.slice(1).toLowerCase()}
@@ -496,8 +537,8 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
             >
               {t === "counted" ? `Stock > 0 (${items.filter((i) => (i.countedQty ?? 0) > 0).length})`
                 : t === "zero" ? `Zero Stock (${items.filter((i) => i.countedQty === 0).length})`
-                : t === "variance" ? `Variance (${items.filter((i) => i.variance && i.variance !== 0).length})`
-                : `All (${items.filter((i) => i.systemQty > 0 || (i.countedQty ?? 0) > 0).length})`}
+                : t === "variance" ? `Variance (${items.filter((i) => { const v = effectiveVarianceOf(i); return v !== null && v !== 0; }).length})`
+                : `All (${items.filter((i) => i.systemQty > 0 || liveOf(i) > 0 || (i.countedQty ?? 0) > 0).length})`}
             </button>
           );
         })}
@@ -688,68 +729,114 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
         <p className="text-sm text-slate-400 text-center py-6">No items in this view</p>
       )}
 
-      {/* Approve confirm sheet — repeats the choice, so nothing that overwrites stock fires on one tap */}
-      {showApproveSheet && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-end justify-center"
-          onClick={() => !actionLoading && setShowApproveSheet(false)}>
-          <div className="bg-white w-full max-w-lg rounded-t-2xl p-4 pb-8 animate-in slide-in-from-bottom"
-            onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-base font-bold text-slate-900">
-                {mode === "apply" ? "Set system stock to the counts?" : "Approve as a record of the differences?"}
-              </h3>
-              <button onClick={() => setShowApproveSheet(false)} disabled={actionLoading} className="p-1 rounded-full hover:bg-slate-100">
-                <X className="h-5 w-5 text-slate-400" />
-              </button>
-            </div>
-            <div className="text-xs text-slate-600 space-y-1 mb-3">
-              <p><span className="font-medium text-slate-900">{countedLines.length}</span> counted line{countedLines.length === 1 ? "" : "s"}, <span className="font-medium text-slate-900">{differing.length}</span> differ from current stock, net <span className="font-medium text-slate-900">{signed(netUnits)}</span> units.</p>
-              {zeroLines.length > 0 && (
-                <p><span className="font-medium text-slate-900">{zeroLines.length}</span> line{zeroLines.length === 1 ? "" : "s"} counted 0{writtenOff > 0 ? <> — <span className="font-medium text-red-700">{writtenOff}</span> units {mode === "apply" ? "will be written off" : "are on the books for them"}</> : ""}.</p>
-              )}
-              {mode === "apply" ? (
-                <p className="text-red-700 font-medium flex items-start gap-1 pt-1">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                  This overwrites stock in {binScopeLabel}. There is no undo except another audit.
-                </p>
-              ) : (
-                <p className="pt-1">System stock stays as it is. The differences remain on this audit for reference.</p>
-              )}
-            </div>
-            {mode === "apply" && (
-              <div className="mb-3">
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Adjustment reason <span className="text-red-600">*</span>
-                </label>
-                <input
-                  type="text"
-                  placeholder="Why live stock differs from count (required)"
-                  value={approvalNotes}
-                  onChange={(e) => setApprovalNotes(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
-                />
-              </div>
+      {/* Approve confirm sheet — native Top-Layer <dialog> so mobile bottom nav never overlaps buttons */}
+      <dialog
+        ref={approveDialogRef}
+        onCancel={(e) => {
+          if (actionLoading) {
+            e.preventDefault();
+            return;
+          }
+          setShowApproveSheet(false);
+        }}
+        onClose={() => {
+          if (!actionLoading) setShowApproveSheet(false);
+        }}
+        onClick={(e) => {
+          if (e.target === e.currentTarget && !actionLoading) {
+            setShowApproveSheet(false);
+          }
+        }}
+        className="m-0 p-0 w-full max-w-none sm:m-auto sm:max-w-lg border-0 bg-transparent backdrop:bg-slate-950/50 backdrop:[overscroll-behavior:contain] [overscroll-behavior:contain] fixed inset-x-0 bottom-0 top-auto sm:inset-0"
+      >
+        <div className="bg-white w-full rounded-t-2xl sm:rounded-2xl p-4 pb-6 safe-bottom shadow-2xl border border-slate-200">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h3 className="text-base font-bold text-slate-900">
+              {mode === "apply" ? "Set system stock to the counts?" : "Approve as a record of the differences?"}
+            </h3>
+            <button
+              type="button"
+              aria-label="Close"
+              onClick={() => setShowApproveSheet(false)}
+              disabled={actionLoading}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-full hover:bg-slate-100 cursor-pointer shrink-0"
+            >
+              <X className="h-5 w-5 text-slate-500" />
+            </button>
+          </div>
+          <div className="text-xs text-slate-600 space-y-1.5 mb-3.5">
+            <p>
+              <span className="font-semibold text-slate-900">{countedLines.length}</span> counted line{countedLines.length === 1 ? "" : "s"},{" "}
+              <span className="font-semibold text-slate-900">{differing.length}</span> differ from current stock, net{" "}
+              <span className="font-semibold text-slate-900">{signed(netUnits)}</span> units.
+            </p>
+            {zeroLines.length > 0 && (
+              <p>
+                <span className="font-semibold text-slate-900">{zeroLines.length}</span> line{zeroLines.length === 1 ? "" : "s"} counted 0
+                {writtenOff > 0 ? (
+                  <>
+                    {" "}— <span className="font-semibold text-red-700">{writtenOff}</span> units{" "}
+                    {mode === "apply" ? "will be written off" : "are on the books for them"}
+                  </>
+                ) : (
+                  ""
+                )}
+                .
+              </p>
             )}
-            <div className="flex gap-2">
-              <button onClick={() => setShowApproveSheet(false)} disabled={actionLoading}
-                className="flex-1 py-2.5 rounded-lg text-sm font-medium bg-slate-100 text-slate-600 disabled:opacity-50">
-                Cancel
-              </button>
-              <button onClick={handleApprove} disabled={actionLoading || (mode === "apply" && !approvalNotes.trim() && !(data.notes ?? "").trim())}
-                className={`flex-1 flex items-center justify-center gap-2 text-white py-2.5 rounded-lg text-sm font-medium disabled:opacity-50 transition-colors ${mode === "apply" ? "bg-[#b32432] hover:bg-[#931d29]" : "bg-[#11633e] hover:bg-[#0d4f31]"}`}>
-                {actionLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
-                {actionLoading ? "Approving…" : mode === "apply" ? "Set stock & approve" : "Approve"}
-              </button>
+            {mode === "apply" ? (
+              <p className="text-red-700 font-medium flex items-start gap-1.5 pt-1">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                <span>This overwrites stock in {binScopeLabel}. There is no undo except another audit.</span>
+              </p>
+            ) : (
+              <p className="pt-1">System stock stays as it is. The differences remain on this audit for reference.</p>
+            )}
+          </div>
+          {mode === "apply" && (
+            <div className="mb-3.5">
+              <label htmlFor="audit-approval-reason" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Adjustment reason <span className="text-red-600">*</span>
+              </label>
+              <input
+                id="audit-approval-reason"
+                type="text"
+                placeholder="Why live stock differs from count (required)"
+                value={approvalNotes}
+                onChange={(e) => setApprovalNotes(e.target.value)}
+                className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-slate-900"
+              />
             </div>
+          )}
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setShowApproveSheet(false)}
+              disabled={actionLoading}
+              className="flex-1 min-h-[46px] rounded-xl text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 disabled:opacity-50 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleApprove}
+              disabled={actionLoading || (mode === "apply" && !approvalNotes.trim() && !(data.notes ?? "").trim())}
+              className={`flex-1 min-h-[46px] flex items-center justify-center gap-2 text-white rounded-xl text-sm font-semibold disabled:opacity-50 transition-colors cursor-pointer ${
+                mode === "apply" ? "bg-[#b32432] hover:bg-[#931d29]" : "bg-[#11633e] hover:bg-[#0d4f31]"
+              }`}
+            >
+              {actionLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+              <span>{actionLoading ? "Approving…" : mode === "apply" ? "Set stock & approve" : "Approve"}</span>
+            </button>
           </div>
         </div>
-      )}
+      </dialog>
 
       {/* Receipt — what the approval did; closing it returns to the count screen */}
       {approved && (
         <ActionConfirmation
           open
-          onClose={() => router.push(`/stock-audit/${id}`)}
+          onClose={() => router.push("/stock-audit")}
           type="success"
           title={approved.mode === "apply" ? "Stock corrected" : "Approved"}
           referenceId={data.countNo || data.title}
@@ -832,49 +919,81 @@ export default function StockCountReviewPage({ params }: { params: Promise<{ id:
         </ActionConfirmation>
       )}
 
-      {/* Rejection Bottom Sheet Modal */}
-      {showRejectModal && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-end justify-center"
-          onClick={() => setShowRejectModal(false)}>
-          <div className="bg-white w-full max-w-lg rounded-t-2xl p-4 pb-8 animate-in slide-in-from-bottom"
-            onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-base font-bold text-slate-900">Reject Stock Count</h3>
-              <button onClick={() => setShowRejectModal(false)} className="p-1 rounded-full hover:bg-slate-100">
-                <X className="h-5 w-5 text-slate-400" />
+      {/* Rejection Bottom Sheet Modal — native Top-Layer <dialog> */}
+      <dialog
+        ref={rejectDialogRef}
+        onCancel={(e) => {
+          if (actionLoading) {
+            e.preventDefault();
+            return;
+          }
+          setShowRejectModal(false);
+        }}
+        onClose={() => {
+          if (!actionLoading) setShowRejectModal(false);
+        }}
+        onClick={(e) => {
+          if (e.target === e.currentTarget && !actionLoading) {
+            setShowRejectModal(false);
+          }
+        }}
+        className="m-0 p-0 w-full max-w-none sm:m-auto sm:max-w-lg border-0 bg-transparent backdrop:bg-slate-950/50 backdrop:[overscroll-behavior:contain] [overscroll-behavior:contain] fixed inset-x-0 bottom-0 top-auto sm:inset-0"
+      >
+        <div className="bg-white w-full rounded-t-2xl sm:rounded-2xl p-4 pb-6 safe-bottom shadow-2xl border border-slate-200">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h3 className="text-base font-bold text-slate-900">Reject Stock Count</h3>
+            <button
+              type="button"
+              aria-label="Close"
+              onClick={() => setShowRejectModal(false)}
+              disabled={actionLoading}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-full hover:bg-slate-100 cursor-pointer shrink-0"
+            >
+              <X className="h-5 w-5 text-slate-500" />
+            </button>
+          </div>
+          <p className="text-xs text-slate-500 mb-3">Select a reason or type your own:</p>
+          <div className="flex flex-wrap gap-2 mb-3">
+            {REJECTION_REASONS.map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => setSelectedChip(selectedChip === r ? null : r)}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+                  selectedChip === r ? "bg-red-600 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                }`}
+              >
+                {r}
               </button>
-            </div>
-            <p className="text-xs text-slate-500 mb-3">Select a reason or type your own:</p>
-            <div className="flex flex-wrap gap-2 mb-3">
-              {REJECTION_REASONS.map((r) => (
-                <button key={r} onClick={() => setSelectedChip(selectedChip === r ? null : r)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
-                    selectedChip === r ? "bg-red-600 text-white" : "bg-slate-100 text-slate-600"
-                  }`}>
-                  {r}
-                </button>
-              ))}
-            </div>
-            <textarea
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-500 min-h-[80px]"
-              placeholder="Add details (optional)..."
-              value={rejectReason}
-              onChange={(e) => setRejectReason(e.target.value)}
-            />
-            <div className="flex gap-2 mt-3">
-              <button onClick={() => setShowRejectModal(false)}
-                className="flex-1 py-2.5 rounded-lg text-sm font-medium bg-slate-100 text-slate-600">
-                Cancel
-              </button>
-              <button onClick={handleReject}
-                disabled={actionLoading || (!selectedChip && !rejectReason.trim())}
-                className="flex-1 flex items-center justify-center gap-2 bg-red-600 text-white py-2.5 rounded-lg text-sm font-medium disabled:opacity-50">
-                <XCircle className="h-4 w-4" /> {actionLoading ? "Rejecting..." : "Confirm Reject"}
-              </button>
-            </div>
+            ))}
+          </div>
+          <textarea
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-500 min-h-[80px]"
+            placeholder="Add details (optional)..."
+            value={rejectReason}
+            onChange={(e) => setRejectReason(e.target.value)}
+          />
+          <div className="flex gap-2 mt-3.5">
+            <button
+              type="button"
+              onClick={() => setShowRejectModal(false)}
+              disabled={actionLoading}
+              className="flex-1 min-h-[46px] rounded-xl text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleReject}
+              disabled={actionLoading || (!selectedChip && !rejectReason.trim())}
+              className="flex-1 min-h-[46px] flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-sm font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              <XCircle className="h-4 w-4" />
+              <span>{actionLoading ? "Rejecting…" : "Confirm Reject"}</span>
+            </button>
           </div>
         </div>
-      )}
+      </dialog>
     </div>
   );
 }

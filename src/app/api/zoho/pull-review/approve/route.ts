@@ -14,6 +14,7 @@ import {
   floorWarehouseForInvoice,
   listFloorWarehousesWithPrefix,
   deliveryFieldsFromInvoiceDetail,
+  invoiceHasMainBicycle,
   type DeliveryFieldsFromInvoice,
 } from "@/lib/deliveries/zoho-invoice";
 import { logActivity } from "@/lib/activity-log";
@@ -682,6 +683,20 @@ export async function POST(req: NextRequest) {
 
           const previewLineItems =
             (d.lineItems as Array<{ name: string; sku: string; quantity: number; rate: number; itemTotal: number }>) || [];
+          const effectiveLineItems =
+            fields && fields.lineItems.length > 0 ? fields.lineItems : previewLineItems;
+
+          if (!(await invoiceHasMainBicycle(prisma, effectiveLineItems))) {
+            results.skipped++;
+            log.debug("skipped non-bicycle invoice in pull-review approve", {
+              pullId, previewId: preview.id, invoiceNo,
+            });
+            await prisma.zohoPullPreview.update({
+              where: { id: preview.id },
+              data: { status: "REJECTED", reviewedAt: new Date(), reviewedById: user.id },
+            });
+            continue;
+          }
 
           // The detail supplies the rich fields; the PREVIEW wins on the four it already knows
           // authoritatively, because those came from the listing this import is approving.

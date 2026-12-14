@@ -107,11 +107,11 @@ export function playScanSound(tone: ScanSoundTone = "success"): void {
   attachGlobalUnlockListeners();
 
   if (tone === "success") {
-    triggerHaptic(25);
+    triggerHaptic(40);
   } else if (tone === "warning") {
-    triggerHaptic([35, 30, 35]);
+    triggerHaptic([55, 35, 55]);
   } else {
-    triggerHaptic([60, 40, 60]);
+    triggerHaptic([90, 45, 90]);
   }
 
   const ctx = getAudioContext();
@@ -124,13 +124,13 @@ export function playScanSound(tone: ScanSoundTone = "success"): void {
     const now = ctx.currentTime;
 
     if (tone === "success") {
-      scheduleTone(ctx, 1900, now, 0.09, "sine", 0.26);
+      scheduleTone(ctx, 2100, now, 0.14, "square", 0.9);
     } else if (tone === "warning") {
-      scheduleTone(ctx, 980, now, 0.06, "sine", 0.22);
-      scheduleTone(ctx, 980, now + 0.1, 0.06, "sine", 0.22);
+      scheduleTone(ctx, 1100, now, 0.09, "triangle", 0.8);
+      scheduleTone(ctx, 1100, now + 0.12, 0.09, "triangle", 0.8);
     } else {
-      scheduleTone(ctx, 340, now, 0.11, "triangle", 0.28);
-      scheduleTone(ctx, 230, now + 0.12, 0.15, "triangle", 0.28);
+      scheduleTone(ctx, 360, now, 0.14, "sawtooth", 0.95);
+      scheduleTone(ctx, 220, now + 0.15, 0.2, "sawtooth", 0.95);
     }
   } catch {
     // Ignore audio playback errors so scanning never fails

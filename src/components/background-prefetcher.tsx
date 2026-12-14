@@ -23,7 +23,7 @@ export function BackgroundPrefetcher() {
     const apiUrls: string[] = ["/api/stores", "/api/warehouses"];
 
     if (can("stock_audit", "view")) {
-      routes.push("/stock-audit", "/stock-audit/new");
+      routes.push("/stock-audit");
       apiUrls.push("/api/stock-counts/dashboard", "/api/stock-counts?page=1&limit=20");
     }
     if (can("inbound", "view")) {

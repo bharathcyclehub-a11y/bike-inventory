@@ -45,3 +45,20 @@ export const OPEN_TASK_STATUSES: AssemblyTaskStatus[] = ["PENDING", "IN_PROGRESS
  * the dashboard all spread this into their `where`.
  */
 export const assemblableUnitWhere = { nonAssemblable: false } satisfies Prisma.InventoryUnitWhereInput;
+
+/**
+ * Physical stock expectation filter: excludes SOLD, LOST, RESET, EXPECTED, TRANSFERRED,
+ * any unit linked to an already-DELIVERED delivery, and any unit on an IN_TRANSIT/DISPATCHED transfer.
+ */
+export const physicalLiveUnitWhere: Prisma.InventoryUnitWhereInput = {
+  status: { in: LIVE_UNIT_STATUSES },
+  OR: [
+    { reservedForDeliveryId: null },
+    { reservedForDelivery: { status: { not: "DELIVERED" } } },
+  ],
+  transferItems: {
+    none: {
+      transferOrder: { status: "IN_TRANSIT" },
+    },
+  },
+};

@@ -70,7 +70,7 @@ export function DateFilter({ value, onChange, className = "" }: DateFilterProps)
 
   return (
     <div className={className}>
-      <div className="flex gap-1.5 overflow-x-auto scrollbar-hide pb-1">
+      <div className="flex flex-wrap gap-1.5 pb-1">
         {CHIPS.map((chip) => (
           <button
             key={chip.key}
@@ -87,19 +87,19 @@ export function DateFilter({ value, onChange, className = "" }: DateFilterProps)
         ))}
       </div>
       {value === "custom" && (
-        <div className="flex items-center gap-2 mt-2">
+        <div className="flex flex-wrap items-center gap-2 mt-2">
           <input
             type="date"
             value={customFrom}
             onChange={(e) => setCustomFrom(e.target.value)}
-            className="flex-1 px-2 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-400"
+            className="min-w-[125px] flex-1 px-2 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-400"
           />
           <span className="text-xs text-slate-400">to</span>
           <input
             type="date"
             value={customTo}
             onChange={(e) => setCustomTo(e.target.value)}
-            className="flex-1 px-2 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-400"
+            className="min-w-[125px] flex-1 px-2 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-400"
           />
           <button
             onClick={handleCustomApply}

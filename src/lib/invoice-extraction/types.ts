@@ -13,12 +13,19 @@ export interface ExtractedInvoiceLineItem {
   matchedProductName?: string | null;
   matchedProductSku?: string | null;
   matchStatus?: InvoiceLineMatchStatus;
+  remembered?: boolean;
   proposedSku?: string | null;
   sellingPrice?: number | null;
   brandId?: string | null;
   categoryId?: string | null;
   generateSerials?: boolean;
   serialNumbers?: string[];
+  zohoBatchTracked?: boolean;
+  previewBatchNumber?: string | null;
+  batchNumber?: string | null;
+  batches?: Array<{ batchNumber: string; inQuantity: number }>;
+  expenseAccountId?: string | null;
+  trackingType?: "SERIALIZED" | "QUANTITY_ONLY" | "NON_STOCK";
 }
 
 export interface ExtractedVendorInvoice {

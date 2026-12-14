@@ -10,6 +10,7 @@ import {
   floorWarehouseForInvoice,
   listFloorWarehousesWithPrefix,
   deliveryFieldsFromInvoiceDetail,
+  invoiceHasMainBicycle,
 } from "@/lib/deliveries/zoho-invoice";
 import { toPlus91 } from "@/lib/phone";
 import { getTodayIST } from "@/lib/services/timezone";
@@ -17,6 +18,7 @@ import { createLogger } from "@/lib/logger";
 
 const log = createLogger("zoho:sync-sales");
 const SALES_AUTOSYNC_KEY = "zoho_sales_autosync_v1";
+const SKIPPED_NON_BIKE_KEY = "zoho_skipped_non_bike_v1";
 
 /**
  * Idempotent Zoho sales-invoice sync for Outbound Deliveries (Q7 — 30-min external trigger).
@@ -37,7 +39,7 @@ export async function POST(req: NextRequest) {
     }
 
     const [zoho, zakya] = await Promise.all([getBooks(), getZakya()]);
-    const client: IntegrationClient | null = zoho ?? zakya;
+    const client: IntegrationClient | null = zakya ?? zoho;
     if (!client) {
       return errorResponse("Zoho is not connected", 400);
     }
@@ -60,20 +62,32 @@ export async function POST(req: NextRequest) {
       .map((i) => i.invoice_number)
       .filter((n): n is string => Boolean(n));
 
-    const existingDeliveries = invoiceNos.length
-      ? await prisma.delivery.findMany({
-          where: { invoiceNo: { in: invoiceNos } },
-          select: { invoiceNo: true },
-        })
-      : [];
+    const [existingDeliveries, skippedSetting] = await Promise.all([
+      invoiceNos.length
+        ? prisma.delivery.findMany({
+            where: { invoiceNo: { in: invoiceNos } },
+            select: { invoiceNo: true },
+          })
+        : Promise.resolve([]),
+      prisma.appSetting.findUnique({ where: { key: SKIPPED_NON_BIKE_KEY }, select: { value: true } }),
+    ]);
     const alreadySet = new Set(existingDeliveries.map((d) => d.invoiceNo));
+    let skippedNonBikeList: string[] = [];
+    try {
+      const parsed = skippedSetting?.value ? JSON.parse(skippedSetting.value) : [];
+      if (Array.isArray(parsed)) skippedNonBikeList = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      skippedNonBikeList = [];
+    }
+    const skippedNonBikeSet = new Set(skippedNonBikeList);
 
     let imported = 0;
     let skipped = 0;
+    let skippedNonBikeCount = 0;
     const errors: string[] = [];
 
     for (const summaryInv of invoices) {
-      if (alreadySet.has(summaryInv.invoice_number)) {
+      if (alreadySet.has(summaryInv.invoice_number) || skippedNonBikeSet.has(summaryInv.invoice_number)) {
         skipped++;
         continue;
       }
@@ -84,6 +98,18 @@ export async function POST(req: NextRequest) {
         if (!inv?.invoice_number) continue;
 
         const fields = deliveryFieldsFromInvoiceDetail(inv);
+
+        // Only import main bicycle sales — skip accessory-only / spare-only / service-only / toy bills
+        // and cache skipped invoice numbers so getInvoice() is never called twice for them.
+        const hasBicycle = await invoiceHasMainBicycle(prisma, fields.lineItems);
+        if (!hasBicycle) {
+          skippedNonBikeSet.add(fields.invoiceNo);
+          skippedNonBikeList.push(fields.invoiceNo);
+          skippedNonBikeCount++;
+          skipped++;
+          continue;
+        }
+
         const attribution = floorWarehouseForInvoice(fields.invoiceNo, floors);
 
         const rawPhone =
@@ -106,19 +132,57 @@ export async function POST(req: NextRequest) {
     }
 
     const syncedAt = new Date().toISOString();
-    await prisma.appSetting.upsert({
-      where: { key: SALES_AUTOSYNC_KEY },
-      update: {
-        value: JSON.stringify({ lastSyncAt: syncedAt, imported, skipped, errors: errors.slice(0, 10) }),
-      },
-      create: {
-        key: SALES_AUTOSYNC_KEY,
-        value: JSON.stringify({ lastSyncAt: syncedAt, imported, skipped, errors: errors.slice(0, 10) }),
-      },
-    });
+    await Promise.all([
+      prisma.appSetting.upsert({
+        where: { key: SALES_AUTOSYNC_KEY },
+        update: {
+          value: JSON.stringify({
+            lastSyncAt: syncedAt,
+            imported,
+            skipped,
+            skippedNonBike: skippedNonBikeCount,
+            errors: errors.slice(0, 10),
+          }),
+        },
+        create: {
+          key: SALES_AUTOSYNC_KEY,
+          value: JSON.stringify({
+            lastSyncAt: syncedAt,
+            imported,
+            skipped,
+            skippedNonBike: skippedNonBikeCount,
+            errors: errors.slice(0, 10),
+          }),
+        },
+      }),
+      ...(skippedNonBikeCount > 0
+        ? [
+            prisma.appSetting.upsert({
+              where: { key: SKIPPED_NON_BIKE_KEY },
+              update: { value: JSON.stringify(skippedNonBikeList.slice(-500)) },
+              create: { key: SKIPPED_NON_BIKE_KEY, value: JSON.stringify(skippedNonBikeList.slice(-500)) },
+            }),
+          ]
+        : []),
+    ]);
 
-    log.info("zoho sales sync completed", { dateStart, dateEnd: todayIst, imported, skipped, errors: errors.length });
-    return successResponse({ syncedAt, dateStart, dateEnd: todayIst, imported, skipped, errors });
+    log.info("zoho sales sync completed", {
+      dateStart,
+      dateEnd: todayIst,
+      imported,
+      skipped,
+      skippedNonBike: skippedNonBikeCount,
+      errors: errors.length,
+    });
+    return successResponse({
+      syncedAt,
+      dateStart,
+      dateEnd: todayIst,
+      imported,
+      skipped,
+      skippedNonBike: skippedNonBikeCount,
+      errors,
+    });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     log.error("zoho sales sync failed", { message: error instanceof Error ? error.message : String(error) });

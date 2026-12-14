@@ -9,6 +9,8 @@ import { createLogger } from "@/lib/logger";
 import { logActivity } from "@/lib/activity-log";
 import { adjustWarehouseQty } from "@/lib/stock-location";
 import { createUnits } from "@/lib/units/create";
+import { pickUnitsUpTo } from "@/lib/units/pick";
+import { retireUnits } from "@/lib/units/lifecycle";
 import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { resolveAddStockBin } from "@/lib/stock/add-stock-bin";
 import { quickAddStockSchema } from "@/lib/validations";
@@ -73,6 +75,12 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       }),
       resolveAddStockBin(prisma, product),
     ]);
+    const warehouseLevel = placement.ok
+      ? await prisma.stockLevel.findUnique({
+          where: { productId_warehouseId: { productId: id, warehouseId: placement.bin.warehouseId } },
+          select: { quantity: true, reservedQuantity: true },
+        })
+      : null;
     if (!placement.ok) log.info("add-stock context: product has no usable bin", { productId: id, homeBinId: product.binId });
 
     return successResponse({
@@ -82,6 +90,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       },
       tracked,
       withoutCodes: Math.max(0, product.currentStock - liveUnits),
+      warehouseStock: warehouseLevel?.quantity ?? 0,
+      warehouseReserved: warehouseLevel?.reservedQuantity ?? 0,
       bin: placement.ok ? placement.bin : null,
       binSource: placement.ok ? placement.source : null,
       binRule: placement.ok ? placement.rule : null,
@@ -107,6 +117,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     });
     const input = quickAddStockSchema.parse(body ?? {});
     const qty = input.assembled + input.unassembled;
+    const isReduce = input.mode === "reduce";
 
     step = "check";
     const product = await prisma.product.findUnique({
@@ -114,14 +125,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       select: { id: true, name: true, sku: true, status: true, binId: true, brandId: true, categoryId: true },
     });
     if (!product) return errorResponse("Product not found", 404);
-    if (product.status !== "ACTIVE") return errorResponse(`${product.name} is not active — restore it before adding stock`, 400);
+    if (product.status !== "ACTIVE") {
+      return errorResponse(`${product.name} is not active — restore it before adjusting stock`, 400);
+    }
 
     // THE product's bin, decided here and nowhere else (owner, 14 Oct 2026): the rule's bin in
-    // its warehouse, else its home bin. No bin → no Add stock. The body's binId is only the bin
-    // the sheet showed — any other is refused, so a stale sheet cannot put stock elsewhere.
+    // its warehouse, else its home bin. No bin → no stock adjustment. The body's binId is only the bin
+    // the sheet showed — any other is refused, so a stale sheet cannot touch stock elsewhere.
     const placement = await resolveAddStockBin(prisma, product);
     if (!placement.ok) {
-      log.warn("add-stock refused: no bin", { productId, homeBinId: product.binId });
+      log.warn("adjust-stock refused: no bin", { productId, homeBinId: product.binId });
       return errorResponse(placement.reason, 409);
     }
     const bin = {
@@ -131,19 +144,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       warehouse: { id: placement.bin.warehouseId, name: placement.bin.warehouseName },
     };
     if (input.binId !== bin.id) {
-      log.warn("add-stock refused: not the product's bin", { productId, sentBinId: input.binId, binId: bin.id, source: placement.source });
-      return errorResponse(`${product.name} goes into bin ${bin.code} (${bin.warehouse.name}) — reload and add again`, 409);
+      log.warn("adjust-stock refused: not the product's bin", { productId, sentBinId: input.binId, binId: bin.id, source: placement.source });
+      return errorResponse(`${product.name} goes into bin ${bin.code} (${bin.warehouse.name}) — reload and try again`, 409);
     }
-    if (bin.nonAssemblable && input.assembled > 0) {
+    if (!isReduce && bin.nonAssemblable && input.assembled > 0) {
       return errorResponse(`Bin ${bin.code} holds items that are never assembled — add them without the assembled figure`, 400);
     }
 
     step = "write";
-    const referenceNo = `QA-${input.requestId}`;
+    const referenceNo = `${isReduce ? "QR" : "QA"}-${input.requestId}`;
     const result = await prisma.$transaction(
       async (tx) => {
         // ── Lock, then dedupe ──
-        // adjustWarehouseQty reads and writes an absolute value, so two adds at once could lose
+        // adjustWarehouseQty reads and writes an absolute value, so two adjustments at once could lose
         // one. Locking this product's row for this warehouse makes the second wait for the
         // first; the reference then turns a double tap into a no-op.
         await tx.stockLevel.upsert({
@@ -160,7 +173,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         if (already) return { duplicate: true as const, ledgerId: already.id, newStock: already.newStock, codes: 0 };
 
         const tracked = await isUnitTracked(tx, productId);
-        if (!tracked && input.assembled > 0) {
+        if (!isReduce && !tracked && input.assembled > 0) {
           throw new QuickAddRefused(
             `${product.name} has no unit codes yet, so assembled and not assembled are not tracked for it — add the quantity only`,
             400
@@ -169,6 +182,92 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
         const current = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { currentStock: true } });
         const previousStock = current.currentStock;
+
+        if (isReduce) {
+          const whLevel = await tx.stockLevel.findUniqueOrThrow({
+            where: { productId_warehouseId: { productId, warehouseId: bin.warehouse.id } },
+            select: { quantity: true, reservedQuantity: true },
+          });
+          const maxReducible = Math.max(0, whLevel.quantity - whLevel.reservedQuantity);
+          if (qty > whLevel.quantity) {
+            throw new QuickAddRefused(
+              `${bin.warehouse.name} only has ${whLevel.quantity} in stock — cannot reduce by ${qty}`,
+              400
+            );
+          }
+          if (qty > maxReducible) {
+            throw new QuickAddRefused(
+              `${whLevel.reservedQuantity} reserved for deliveries in ${bin.warehouse.name} — at most ${maxReducible} can be reduced`,
+              400
+            );
+          }
+
+          const newStock = await adjustWarehouseQty(tx, productId, bin.warehouse.id, -qty);
+          const ledger = await tx.inventoryTransaction.create({
+            data: {
+              type: "ADJUSTMENT",
+              productId,
+              quantity: -qty,
+              previousStock,
+              newStock,
+              referenceNo,
+              notes: `[QUICK_REDUCE] -${qty} from ${bin.warehouse.name} / bin ${bin.code} — ${input.reason}`.slice(0, 1000),
+              userId: user.id,
+            },
+            select: { id: true },
+          });
+
+          let retiredCount = 0;
+          if (tracked) {
+            const unitIds = await pickUnitsUpTo(tx, {
+              productId,
+              warehouseId: bin.warehouse.id,
+              qty,
+              preferBinId: bin.id,
+              order: "shortage",
+            });
+            retiredCount = await retireUnits(tx, unitIds, "LOST");
+          } else {
+            const existingBin = await tx.binStock.findUnique({
+              where: { binId_productId: { binId: bin.id, productId } },
+              select: { quantity: true },
+            });
+            if (existingBin) {
+              await tx.binStock.update({
+                where: { binId_productId: { binId: bin.id, productId } },
+                data: { quantity: Math.max(0, existingBin.quantity - qty) },
+              });
+            }
+          }
+
+          await tx.binMovementLog.create({
+            data: {
+              warehouseId: bin.warehouse.id,
+              productId,
+              quantity: qty,
+              fromBinId: bin.id,
+              toBinId: null,
+              reason: `Quick reduce — ${input.reason}`.slice(0, 500),
+              movedById: user.id,
+            },
+          });
+
+          await logActivity(tx, {
+            module: MODULE,
+            action: "stock_reduced",
+            entityType: "Product",
+            entityId: productId,
+            entityRef: product.sku ?? product.name,
+            fromValue: String(previousStock),
+            toValue: String(newStock),
+            details: `${product.name} -${qty} ← ${bin.warehouse.name} / ${bin.code} — ${input.reason}`.slice(0, 1000),
+            userId: user.id,
+            userName: user.name,
+          });
+
+          return { duplicate: false as const, ledgerId: ledger.id, newStock, codes: retiredCount, tracked };
+        }
+
         const newStock = await adjustWarehouseQty(tx, productId, bin.warehouse.id, qty);
 
         const split = bin.nonAssemblable
@@ -249,14 +348,25 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     );
 
     if (result.duplicate) {
-      log.info("add-stock repeated request — nothing added again", { productId, referenceNo, ledgerId: result.ledgerId });
+      log.info("adjust-stock repeated request — nothing changed again", { productId, referenceNo, ledgerId: result.ledgerId });
     } else {
-      log.info("stock added", {
-        productId, warehouseId: bin.warehouse.id, binId: bin.id, qty, codes: result.codes, tracked: result.tracked, userId: user.id,
+      log.info(isReduce ? "stock reduced" : "stock added", {
+        productId, warehouseId: bin.warehouse.id, binId: bin.id, delta: isReduce ? -qty : qty, codes: result.codes, tracked: result.tracked, userId: user.id,
       });
     }
     return successResponse(
-      { productId, added: result.duplicate ? 0 : qty, newStock: result.newStock, codes: result.codes, duplicate: result.duplicate, binCode: bin.code, warehouseName: bin.warehouse.name },
+      {
+        productId,
+        mode: input.mode,
+        delta: result.duplicate ? 0 : isReduce ? -qty : qty,
+        added: !result.duplicate && !isReduce ? qty : 0,
+        reduced: !result.duplicate && isReduce ? qty : 0,
+        newStock: result.newStock,
+        codes: result.codes,
+        duplicate: result.duplicate,
+        binCode: bin.code,
+        warehouseName: bin.warehouse.name,
+      },
       result.duplicate ? 200 : 201
     );
   } catch (error) {

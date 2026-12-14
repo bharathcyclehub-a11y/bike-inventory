@@ -28,6 +28,9 @@ interface ManifestLine {
   requiresBarcodeScan: boolean;
   productId: string | null;
   defaultBinCode: string | null;
+  floorStockQty?: number;
+  floorStockUsable?: number;
+  missingFromLocalInventory?: boolean;
   billedSerials: string[];
   floorUnits: Array<{
     id: string;
@@ -248,49 +251,73 @@ export function ScanHandoverCard({
 
   const isCompletedOrder = manifest.status === "DELIVERED" || manifest.status === "WALK_OUT";
   const effectiveReadOnly = readOnly || isCompletedOrder;
+  const hasAnyBikeLine = manifest.lines.some((l) => l.itemClass === "BICYCLE");
+  const hasUnmatchedProduct = manifest.lines.some((l) => l.requiresFloorStockHold && !l.productId);
+  const missingLocalStockLines = manifest.lines.filter((l) => l.missingFromLocalInventory);
+  const hasAnyScanOrCheck =
+    Boolean(manifest.serialVerifiedAt) || manifest.lines.some((l) => l.scans.length > 0);
+  const showScannerBar = !effectiveReadOnly && (!manifest.allVerified || hasAnyBikeLine);
+  const scannerState: "success" | "error" | null =
+    error || mismatch || unassembledPrompt
+      ? "error"
+      : manifest.allVerified && hasAnyScanOrCheck
+        ? "success"
+        : null;
+  const scannerBoxClass =
+    scannerState === "success"
+      ? "border-[#059669] bg-[#ECFDF5]"
+      : scannerState === "error"
+        ? "border-[#BE123C] bg-[#FFF1F2]"
+        : "border-slate-300 bg-white";
 
   return (
     <div className="space-y-3">
-      {/* 1. 48px Mobile Scanner Command Bar */}
-      {!effectiveReadOnly && !manifest.allVerified && (
-        <InlineBarcodeInput
-          label="Scan cycle barcode"
-          placeholder="Scan cycle barcode"
-          buttonLabel="Verify"
-          loading={busy}
-          onScan={(code) => submitScan(code)}
-        />
-      )}
-
-      {/* 2. Sealed Box-Piece Switch Card (Screen 2) */}
-      {!effectiveReadOnly && (
-        <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 min-w-0">
-            <Box className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />
-            <p className="text-[13px] font-semibold text-slate-900 truncate">
-              Box-Piece (Unassembled)
+      {/* 1. 48px Mobile Scanner Command Bar — always visible for cycle orders */}
+      {showScannerBar && (
+        <div className={`rounded-xl border p-3.5 space-y-2 shadow-xs transition-colors ${scannerBoxClass}`}>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700">
+              Step: Scan Cycle Barcode to Mark Out
             </p>
+            {manifest.allVerified && hasAnyScanOrCheck && (
+              <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-white px-2 py-0.5 text-[10px] font-semibold uppercase text-[#047857]">
+                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                Verified
+              </span>
+            )}
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={boxPieceMode}
-            aria-label="Deliver as Sealed Box-Piece (Unassembled Carton)"
-            onClick={() => {
-              const next = !boxPieceMode;
-              setBoxPieceMode(next);
-              onBoxPieceChange?.(next || manifest.hasBoxPiece);
-            }}
-            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full px-0.5 transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900 ${
-              boxPieceMode ? "bg-slate-900" : "bg-slate-300"
-            }`}
-          >
-            <span
-              className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
-                boxPieceMode ? "translate-x-5" : "translate-x-0"
-              }`}
-            />
-          </button>
+          <InlineBarcodeInput
+            label="Scan cycle barcode"
+            placeholder="Scan cycle barcode"
+            hideSubmitButton
+            feedback={scannerState}
+            loading={busy}
+            onScan={(code) => submitScan(code)}
+          />
+          {hasUnmatchedProduct && (
+            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              One or more invoice SKUs are not linked to a catalog product yet — you can still scan the cycle barcode above.
+            </p>
+          )}
+          {missingLocalStockLines.length > 0 && (
+            <div className="text-[11px] text-[#9F1239] bg-[#FFF1F2] border border-[#FECDD3] rounded-lg px-2.5 py-2 space-y-1">
+              <p className="font-semibold">
+                Stock missing on {manifest.warehouseName || "showroom floor"} — cannot validate handover yet:
+              </p>
+              <ul className="list-disc pl-4 space-y-0.5">
+                {missingLocalStockLines.map((l) => (
+                  <li key={`${l.index}-${l.sku}`}>
+                    <span className="font-mono font-semibold">{l.sku}</span> ({l.name}):{" "}
+                    {l.floorStockUsable ?? 0} on floor, needs {l.quantity}
+                    {l.billedSerials.length > 0 ? ` · Zoho serial: ${l.billedSerials.join(", ")}` : ""}
+                  </li>
+                ))}
+              </ul>
+              <p className="text-[#881337]">
+                Receive via Inward, transfer from Godown, or add via Stock Audit / Temp Stock Entry first, then scan here.
+              </p>
+            </div>
+          )}
         </div>
       )}
 
@@ -466,7 +493,17 @@ export function ScanHandoverCard({
                         {line.defaultBinCode}
                       </span>
                     )}
-                    {line.sku && <span className="truncate">{line.sku}</span>}
+                    {line.billedSerials.length > 0 ? (
+                      <span className="truncate font-mono text-slate-800 font-semibold">
+                        {line.billedSerials.join(" · ")}
+                      </span>
+                    ) : line.floorUnits.length > 0 ? (
+                      <span className="truncate font-mono text-slate-700">
+                        {line.floorUnits[0].unitCode}
+                      </span>
+                    ) : (
+                      line.sku && <span className="truncate">{line.sku}</span>
+                    )}
                   </p>
                 )}
               </div>
@@ -481,42 +518,6 @@ export function ScanHandoverCard({
                 </span>
               )}
             </div>
-
-            {line.billedSerials.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {line.billedSerials.map((sn) => (
-                  <span
-                    key={sn}
-                    className="rounded border border-[#BFDBFE] bg-[#EFF6FF] font-mono text-[11px] font-semibold text-[#1D4ED8] px-2 py-0.5 tabular-nums"
-                  >
-                    {sn}
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {/* Quick-tap On Floor Chips */}
-            {!line.isComplete && !effectiveReadOnly && line.floorUnits.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {line.floorUnits.slice(0, 6).map((u) => (
-                  <button
-                    key={u.id}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void submitScan(u.unitCode)}
-                    className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-[#F8FAFC] hover:border-slate-900 px-2 py-1 text-[11px] font-mono font-medium text-slate-900 cursor-pointer"
-                  >
-                    <span>+ {u.unitCode}</span>
-                    {u.binCode && u.binCode !== line.defaultBinCode && (
-                      <span className="text-[10px] font-semibold text-slate-500">{u.binCode}</span>
-                    )}
-                    <span className="font-sans text-[10px] uppercase text-slate-500">
-                      {u.assembled ? "Built" : "Box"}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
 
             {/* 0 in Showroom -> Bring from Godown (Screen 3) */}
             {!line.isComplete && line.floorUnits.length === 0 && line.godowns.length > 0 && (

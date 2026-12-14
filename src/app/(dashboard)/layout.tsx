@@ -17,7 +17,7 @@ import { invalidateApiCache } from "@/lib/api-client";
 import { BackgroundPrefetcher } from "@/components/background-prefetcher";
 import { useInboxSync } from "@/stores/inbox";
 import { createLogger } from "@/lib/logger";
-import { cn } from "@/lib/utils";
+import { cn, getUserInitials } from "@/lib/utils";
 
 const log = createLogger("dashboard:layout");
 
@@ -49,12 +49,7 @@ export default function DashboardLayout({
   }
 
   const userName = sessionUser.name || "Operator";
-  const initials = userName
-    .split(" ")
-    .map((n: string) => n[0])
-    .join("")
-    .toUpperCase()
-    .slice(0, 2);
+  const initials = getUserInitials(userName, "OP");
 
   function handleSignOut() {
     log.info("sign out");

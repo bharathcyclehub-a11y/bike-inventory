@@ -177,3 +177,17 @@ export function getDifficultyColor(difficulty: string): string {
     default: return 'text-gray-600 bg-gray-50';
   }
 }
+
+/** Extract clean avatar initials, ignoring parenthetical tags like "Ramesh (Godown)". */
+export function getUserInitials(name: string | null | undefined, fallback = "U"): string {
+  const cleaned = (name ?? "").replace(/\([^)]*\)/g, "").trim();
+  const letters = cleaned
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part.replace(/[^a-zA-Z0-9]/g, "")[0])
+    .filter(Boolean)
+    .join("")
+    .toUpperCase()
+    .slice(0, 2);
+  return letters || fallback;
+}

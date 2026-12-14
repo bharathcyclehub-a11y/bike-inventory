@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Wrench, X } from "lucide-react";
+import { Check, Users, Wrench, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiTry } from "@/lib/api-client";
@@ -13,7 +13,7 @@ const log = createLogger("assembly:assign-modal");
 
 interface AssignResult {
   assigned: number;
-  assignedTo: { id: string; name: string };
+  assignedTo: { id: string; name: string } | null;
   level: AssemblyLevelValue | null;
   levelSource: "product" | "saved-now";
   levelsSaved: Array<{ productId: string; productName: string; level: AssemblyLevelValue }>;
@@ -30,11 +30,13 @@ interface AssignModalProps {
 }
 
 /**
- * Assign one or many bicycles to a mechanic (R9). The level is the PRODUCT's (plan 1509,
- * D3/D4): a product with a level is assigned at it; a product with none is asked once and the
- * answer is saved to it. The level starts EMPTY — never defaulted.
+ * 3-step assignment sheet:
+ * Step 1: Review selected boxes
+ * Step 2: Pick Mechanic or Team Pool
+ * Step 3: Confirm assignment (physical bin move happens when mechanic scans at start)
  */
 export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: AssignModalProps) {
+  const [assignmentMode, setAssignmentMode] = useState<"INDIVIDUAL" | "TEAM">("INDIVIDUAL");
   const [mechanicId, setMechanicId] = useState("");
   const [level, setLevel] = useState<AssemblyLevelValue | null>(null);
   const [notes, setNotes] = useState("");
@@ -47,15 +49,14 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
   ];
   const unloaded = unitIds.length - units.length;
   const levelRequired = productsWithoutLevel.length > 0;
-  // Units not on screen may still belong to a product with no level — offer the choice, and the
-  // server refuses naming the products if it turns out to be needed.
   const levelOffered = levelRequired || unloaded > 0;
 
-  const blockReason = !mechanicId
-    ? "Choose a mechanic"
-    : levelRequired && !level
-    ? "Choose the assembly condition level"
-    : "";
+  const blockReason =
+    assignmentMode === "INDIVIDUAL" && !mechanicId
+      ? "Choose a mechanic or switch to Team Pool"
+      : levelRequired && !level
+      ? "Choose the assembly level"
+      : "";
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -66,8 +67,8 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
       method: "POST",
       json: {
         unitIds,
-        assignedToId: mechanicId,
-        // The server ignores the level for products that already have one (D4).
+        assignmentMode,
+        ...(assignmentMode === "INDIVIDUAL" ? { assignedToId: mechanicId } : {}),
         ...(level ? { level } : {}),
         notes: notes.trim() || undefined,
       },
@@ -75,13 +76,13 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
     setSaving(false);
 
     if (failed || !data) {
-      log.error("assign failed", { units: unitIds.length, assignedToId: mechanicId, status });
+      log.error("assign failed", { units: unitIds.length, assignmentMode, assignedToId: mechanicId, status });
       setError(failed || "Failed to assign");
       return;
     }
 
-    log.info("assigned", { units: data.assigned, assignedToId: mechanicId });
-    const who = data.assignedTo?.name ?? "the mechanic";
+    log.info("assigned", { units: data.assigned, assignmentMode, assignedToId: mechanicId });
+    const who = assignmentMode === "TEAM" ? "Team Pool" : data.assignedTo?.name ?? "the mechanic";
     const saved =
       data.levelsSaved.length === 1
         ? ` — saved to ${data.levelsSaved[0].productName}, the next one won't ask.`
@@ -90,78 +91,123 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
         : ".";
     onAssigned(
       single
-        ? `${single.unitCode} assigned to ${who}${data.level ? ` at ${assemblyLevelLabel(data.level)}` : ""}${saved}`
-        : `${data.assigned} bicycles assigned to ${who}${saved}`
+        ? `${single.unitCode} assigned to ${who}${data.level ? ` (${assemblyLevelLabel(data.level)})` : ""}${saved}`
+        : `${data.assigned} boxes assigned to ${who}${saved}`
     );
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-      <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-5 shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-4 backdrop-blur-xs">
+      <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:rounded-2xl">
         <div className="flex items-center justify-between">
           <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
             <Wrench className="h-4 w-4 text-[#185ad8]" />
-            {single ? "Assign Bicycle to Mechanic" : `Assign ${unitIds.length} Bicycles to a Mechanic`}
+            {single ? "Assign Box" : `Assign ${unitIds.length} Boxes`}
           </h3>
-          <button type="button" onClick={onClose} aria-label="Close" className="text-slate-400 hover:text-slate-600">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {single ? (
-          <div className="mt-2 rounded-xl bg-slate-50 p-3 text-xs">
-            <span className="font-mono font-bold text-[#185ad8]">{single.unitCode}</span>
-            <div className="font-semibold text-slate-900">{single.product.name}</div>
-            <div className="text-[11px] text-slate-500">
-              {single.product.brand.name} · Warehouse: {single.warehouse.code}
-            </div>
-          </div>
-        ) : (
-          <div className="mt-2 rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
-            <div className="font-semibold text-slate-900">{unitIds.length} bicycles selected</div>
-            {units.length > 0 && (
-              <div className="mt-0.5 line-clamp-2 font-mono text-[11px] text-slate-500">
-                {units.slice(0, 8).map((u) => u.unitCode).join(", ")}
-                {unitIds.length > 8 ? ` +${unitIds.length - 8} more` : ""}
+        {/* Step 1 summary */}
+        <div className="mt-3 rounded-xl bg-slate-50 p-3 text-xs">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Step 1 · Selected</div>
+          {single ? (
+            <>
+              <div className="mt-0.5 flex items-center gap-1.5">
+                <span className="font-mono font-bold text-[#185ad8]">{single.unitCode}</span>
+                <span className="text-slate-400">·</span>
+                <span className="font-semibold text-slate-900">{single.product.name}</span>
               </div>
-            )}
-          </div>
-        )}
+              <div className="text-[11px] text-slate-500">
+                {single.product.brand.name} · {single.warehouse.code}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="mt-0.5 font-semibold text-slate-900">{unitIds.length} boxes selected</div>
+              {units.length > 0 && (
+                <div className="mt-0.5 line-clamp-2 font-mono text-[11px] text-slate-500">
+                  {units.slice(0, 6).map((u) => u.unitCode).join(", ")}
+                  {unitIds.length > 6 ? ` +${unitIds.length - 6} more` : ""}
+                </div>
+              )}
+            </>
+          )}
+        </div>
 
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3 text-xs">
+        <form onSubmit={handleSubmit} className="mt-4 space-y-3.5 text-xs">
+          {/* Step 2: Mechanic or Team Pool */}
           <div>
-            <label htmlFor="assign-mechanic" className="mb-1 block font-semibold text-slate-700">
-              Assign To Mechanic *
-            </label>
-            <select
-              id="assign-mechanic"
-              required
-              value={mechanicId}
-              onChange={(e) => setMechanicId(e.target.value)}
-              className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white p-2.5 text-xs text-slate-800"
-            >
-              <option value="">Select mechanic...</option>
-              {mechanics.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.email})
-                </option>
-              ))}
-            </select>
+            <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              Step 2 · Who builds it?
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setAssignmentMode("INDIVIDUAL")}
+                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 font-semibold transition-colors ${
+                  assignmentMode === "INDIVIDUAL"
+                    ? "border-[#185ad8] bg-[#edf4ff] text-[#14243b]"
+                    : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                <span>Mechanic</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAssignmentMode("TEAM")}
+                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 font-semibold transition-colors ${
+                  assignmentMode === "TEAM"
+                    ? "border-[#185ad8] bg-[#edf4ff] text-[#14243b]"
+                    : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>Team Pool</span>
+              </button>
+            </div>
+
+            {assignmentMode === "INDIVIDUAL" ? (
+              <div className="mt-2">
+                <select
+                  id="assign-mechanic"
+                  required
+                  value={mechanicId}
+                  onChange={(e) => setMechanicId(e.target.value)}
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white p-2.5 text-xs text-slate-800"
+                >
+                  <option value="">Choose mechanic...</option>
+                  {mechanics.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <p className="mt-2 rounded-xl bg-slate-50 p-2.5 text-[11px] text-slate-600">
+                Any mechanic in this location can scan the box barcode to claim and start it.
+              </p>
+            )}
           </div>
 
           {single && single.product.assemblyLevel ? (
-            <div className="rounded-lg border border-[#d6e4ff] bg-[#edf4ff] p-2.5">
+            <div className="rounded-xl border border-[#d6e4ff] bg-[#edf4ff] p-2.5">
               <div className="font-semibold text-slate-700">
-                Assembly condition level:{" "}
-                <span className="text-[#185ad8]">{assemblyLevelLabel(single.product.assemblyLevel)}</span>{" "}
-                <span className="font-normal text-slate-500">(product setting)</span>
+                Build Level: <span className="text-[#185ad8]">{assemblyLevelLabel(single.product.assemblyLevel)}</span>
               </div>
-              <p className="mt-0.5 text-[10px] text-slate-500">Change it from Stock → product.</p>
             </div>
           ) : levelOffered ? (
             <div>
               <label className="mb-1 block font-semibold text-slate-700">
-                Assembly Condition Level {levelRequired ? "*" : "(for products with no level)"}
+                Build Level {levelRequired ? "*" : "(for products with no level)"}
               </label>
               <div className="grid grid-cols-3 gap-2">
                 {ASSEMBLY_LEVELS.map((lvl) => (
@@ -170,7 +216,7 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
                     key={lvl.value}
                     onClick={() => setLevel(lvl.value)}
                     aria-pressed={level === lvl.value}
-                    className={`min-h-[44px] rounded-lg border p-2 text-center transition-all ${
+                    className={`min-h-[44px] rounded-xl border p-2 text-center transition-all ${
                       level === lvl.value
                         ? "border-[#185ad8] bg-[#edf4ff] text-[#14243b]"
                         : "border-slate-200 text-slate-600 hover:bg-slate-50"
@@ -181,44 +227,38 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
                   </button>
                 ))}
               </div>
-              <p className="mt-1 text-[10px] text-slate-500">
-                {single
-                  ? <>Saved to this product — the next {single.product.name} won&apos;t ask.</>
-                  : productsWithoutLevel.length > 0
-                  ? `Saved to ${productsWithoutLevel.map((p) => p.name).slice(0, 3).join(", ")}${productsWithoutLevel.length > 3 ? ` and ${productsWithoutLevel.length - 3} more` : ""}. Products that already have a level keep it.`
-                  : "Used only for a product that has no level yet. Products that have one keep it."}
-              </p>
             </div>
-          ) : (
-            <div className="rounded-lg border border-[#d6e4ff] bg-[#edf4ff] p-2.5 text-slate-700">
-              Each bicycle is built at its product&apos;s level.
-            </div>
-          )}
+          ) : null}
 
           <div>
-            <label className="mb-1 block font-semibold text-slate-700">Supervisor Notes (Optional)</label>
+            <label className="mb-1 block font-semibold text-slate-700">Note (Optional)</label>
             <Input
-              placeholder="e.g. Check disc brake alignment"
+              placeholder="e.g. Urgent customer order"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              className="min-h-[44px] text-xs"
+              className="min-h-[44px] rounded-xl text-xs"
             />
           </div>
 
-          {error && <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-700">{error}</div>}
+          <p className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+            Box stays in its current bin until the mechanic scans the barcode to start.
+          </p>
 
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
-            {blockReason && !saving && <span className="mr-auto text-[10px] text-slate-500">{blockReason} to continue.</span>}
-            <Button size="sm" type="button" variant="outline" onClick={onClose} className="min-h-[44px]">
+          {error && <div className="rounded-xl border border-red-200 bg-red-50 p-2.5 text-xs text-red-700">{error}</div>}
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            {blockReason && !saving && <span className="mr-auto text-[11px] text-slate-500">{blockReason}</span>}
+            <Button size="sm" type="button" variant="outline" onClick={onClose} className="min-h-[44px] rounded-xl">
               Cancel
             </Button>
             <Button
               size="sm"
               type="submit"
               disabled={saving || !!blockReason}
-              className="min-h-[44px] bg-[#185ad8] font-bold text-white hover:bg-[#1047b3]"
+              className="min-h-[44px] gap-1.5 rounded-xl bg-[#185ad8] px-4 font-bold text-white hover:bg-[#1047b3]"
             >
-              {saving ? "Assigning..." : single ? "Confirm & Move to ASM" : `Assign ${unitIds.length}`}
+              <Check className="h-4 w-4" />
+              {saving ? "Assigning..." : "Confirm Assignment"}
             </Button>
           </div>
         </form>

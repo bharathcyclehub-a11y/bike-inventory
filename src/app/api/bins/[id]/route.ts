@@ -74,6 +74,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (body.location !== undefined) updateData.location = body.location ? String(body.location).trim() : null;
     if (body.capacity !== undefined) updateData.capacity = body.capacity !== null && body.capacity !== "" ? Number(body.capacity) : null;
     if (body.isAssemblyArea !== undefined) updateData.isAssemblyArea = Boolean(body.isAssemblyArea);
+    if (body.isDisplayBin !== undefined) updateData.isDisplayBin = Boolean(body.isDisplayBin);
 
     const updated = await prisma.bin.update({
       where: { id },

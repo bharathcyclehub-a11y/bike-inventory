@@ -7,6 +7,7 @@ import { deliveryCreateSchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { parseZoneFilter } from "@/lib/deliveries/zone";
 import { istDayBounds } from "@/lib/deliveries/slots";
+import { invoiceHasMainBicycle, OUTBOUND_BICYCLE_INVOICE_WHERE } from "@/lib/deliveries/zoho-invoice";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("deliveries:list");
@@ -33,9 +34,7 @@ export async function GET(req: NextRequest) {
     // By default, exclude service invoices from delivery pages
     // NOTE: Must use OR with null check — Prisma's NOT filter excludes NULL rows in PostgreSQL
     if (!includeService) {
-      where.AND = [
-        { OR: [{ invoiceType: null }, { invoiceType: { not: "SERVICE" } }] },
-      ];
+      where.AND = [OUTBOUND_BICYCLE_INVOICE_WHERE];
     }
     if (hasBoxPiece) {
       where.hasBoxPiece = true;
@@ -134,6 +133,16 @@ export async function POST(req: NextRequest) {
     const user = await requireFeature("deliveries", "create");
     const body = await req.json();
     const data = deliveryCreateSchema.parse(body);
+
+    if (Array.isArray(data.lineItems) && data.lineItems.length > 0) {
+      const hasBicycle = await invoiceHasMainBicycle(prisma, data.lineItems);
+      if (!hasBicycle) {
+        return errorResponse(
+          "Only invoices containing at least one bicycle or electric bicycle can be added to Outbound.",
+          400
+        );
+      }
+    }
 
     // Check duplicate invoice
     const existing = await prisma.delivery.findFirst({

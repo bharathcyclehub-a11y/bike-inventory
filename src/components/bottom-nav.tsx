@@ -38,7 +38,7 @@ export function BottomNav() {
     <>
       <nav
         aria-label="Mobile bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-xs border-t border-[#dce3ed] safe-bottom"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xs border-t border-[#dce3ed] safe-bottom"
       >
         <div className="flex items-center justify-around h-16 max-w-xl mx-auto px-1.5 gap-1">
           {tabs.map((tab) => {

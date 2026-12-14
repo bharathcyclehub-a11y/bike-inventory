@@ -9,7 +9,9 @@ import {
   floorWarehouseForInvoice,
   listFloorWarehousesWithPrefix,
   deliveryFieldsFromInvoiceDetail,
+  invoiceHasMainBicycle,
 } from "@/lib/deliveries/zoho-invoice";
+import { serialLookupCandidates } from "@/lib/deliveries/serial-match";
 import { toPlus91 } from "@/lib/phone";
 import { createLogger } from "@/lib/logger";
 
@@ -99,6 +101,10 @@ export async function POST(req: NextRequest) {
         // paths cannot drift. They HAD drifted — only this one read the address, area,
         // pincode and salesperson.
         const fields = deliveryFieldsFromInvoiceDetail(inv);
+        if (!(await invoiceHasMainBicycle(prisma, fields.lineItems))) {
+          errors.push(`${invoiceNo}: skipped (spares / service / accessories / non-bicycle invoice)`);
+          continue;
+        }
         const match = floorWarehouseForInvoice(invoiceNo, floors);
 
         const created = await prisma.delivery.create({
@@ -119,14 +125,22 @@ export async function POST(req: NextRequest) {
           select: { id: true },
         });
 
-        // Auto-reserve billed serials on the matched floor warehouse (R2)
-        const billedSerials = fields.lineItems.flatMap((li) => li.serialNumbers ?? []);
-        if (billedSerials.length > 0 && match?.warehouseId) {
+        // Auto-reserve billed serials on the matched floor warehouse (supports both `9149-3` and `C275SS-9149-3`).
+        const billedSerialCandidates = Array.from(
+          new Set(
+            fields.lineItems.flatMap((li) =>
+              (li.serialNumbers ?? []).flatMap((sn) => serialLookupCandidates(sn, li.sku))
+            )
+          )
+        );
+        if (billedSerialCandidates.length > 0 && match?.warehouseId) {
           await prisma.inventoryUnit.updateMany({
             where: {
               warehouseId: match.warehouseId,
               reservedForDeliveryId: null,
-              OR: billedSerials.map((sn) => ({ unitCode: { equals: sn, mode: "insensitive" as const } })),
+              OR: billedSerialCandidates.map((sn) => ({
+                unitCode: { equals: sn, mode: "insensitive" as const },
+              })),
             },
             data: { reservedForDeliveryId: created.id, reservedAt: new Date() },
           });

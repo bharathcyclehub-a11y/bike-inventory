@@ -1,5 +1,4 @@
 import { Prisma } from "@prisma/client";
-import { nextSequenceBlock } from "@/lib/sequence";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("inward:serials");
@@ -51,16 +50,116 @@ const NON_CYCLE_EXCLUDE_TOKENS = [
   "saddle",
   "uncategorized",
   "service",
+  "goggle",
+  "packing",
 ];
 
 const NUMERIC_WHEEL_SIZE_REGEX = /^(10|12|14|16|18|20|22|24|26|27\.5|28|29|700c?)(t|"|'|-|\s|$)/i;
 const CYCLE_SKU_REGEX = /^C(10|12|14|16|18|20|22|24|26|27\.5|275|28|29)/i;
+export const NON_CYCLE_SKU_PREFIX_REGEX = /^(SPR|ACC|SVC|TOY|GOG|PKG|PART|SPARE|LAB|SER)-/i;
+
+export const STORE_PURCHASE_EQUIPMENT_CATEGORY_NAME = "Store Purchase Equipment";
+export type TrackingType = "SERIALIZED" | "QUANTITY_ONLY" | "NON_STOCK";
+
+export function isNonStockCategoryName(name: string | null | undefined): boolean {
+  const n = (name ?? "").trim().toLowerCase();
+  if (!n) return false;
+  return n === STORE_PURCHASE_EQUIPMENT_CATEGORY_NAME.toLowerCase();
+}
+
+export function isNonCycleSkuPrefix(sku: string | null | undefined): boolean {
+  const clean = (sku ?? "").trim();
+  return Boolean(clean && NON_CYCLE_SKU_PREFIX_REGEX.test(clean));
+}
+
+export function isQuantityOnlyCategoryName(name: string | null | undefined): boolean {
+  const n = (name ?? "").trim().toLowerCase();
+  if (!n) return false;
+  return NON_CYCLE_EXCLUDE_TOKENS.some((tok) => n.includes(tok));
+}
 
 export function isCycleHint(opts: { hsn?: string | null; sku?: string | null }): boolean {
+  const sku = (opts.sku ?? "").trim();
+  if (isNonCycleSkuPrefix(sku)) return false;
   const hsn = (opts.hsn ?? "").trim();
   if (hsn.startsWith("8712")) return true;
-  const sku = (opts.sku ?? "").trim();
   return Boolean(sku && CYCLE_SKU_REGEX.test(sku));
+}
+
+export interface CategoryTreeNode {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+/**
+ * Build fast in-memory cycle & quantity-only classifiers from all `Category` rows fetched in
+ * one query, avoiding per-line recursive `category.findUnique` loops on multi-line invoices.
+ */
+export function buildCategoryTrackingClassifier(categories: CategoryTreeNode[]) {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+
+  const inspect = (
+    categoryId: string | null | undefined
+  ): { isCycle: boolean; isQuantityOnly: boolean; isNonStock: boolean } => {
+    let cursor = categoryId ?? null;
+    for (let depth = 0; depth < 6 && cursor; depth++) {
+      const cat = byId.get(cursor);
+      if (!cat) return { isCycle: false, isQuantityOnly: false, isNonStock: false };
+      if (isNonStockCategoryName(cat.name)) {
+        return { isCycle: false, isQuantityOnly: true, isNonStock: true };
+      }
+      if (isQuantityOnlyCategoryName(cat.name)) {
+        return { isCycle: false, isQuantityOnly: true, isNonStock: false };
+      }
+      if (isBicycleCategoryName(cat.name)) {
+        return { isCycle: true, isQuantityOnly: false, isNonStock: false };
+      }
+      cursor = cat.parentId;
+    }
+    return { isCycle: false, isQuantityOnly: false, isNonStock: false };
+  };
+
+  return {
+    isCycleCategory: (categoryId: string | null | undefined) => inspect(categoryId).isCycle,
+    isQuantityOnlyCategory: (categoryId: string | null | undefined) => inspect(categoryId).isQuantityOnly,
+    isNonStockCategory: (categoryId: string | null | undefined) => inspect(categoryId).isNonStock,
+    classifyLine: (opts: {
+      sku?: string | null;
+      hsn?: string | null;
+      categoryId?: string | null;
+    }): {
+      trackingType: TrackingType;
+      isNonStock: boolean;
+      isQuantityOnly: boolean;
+      isCycle: boolean;
+    } => {
+      const catState = inspect(opts.categoryId);
+      if (catState.isNonStock) {
+        return {
+          trackingType: "NON_STOCK",
+          isNonStock: true,
+          isQuantityOnly: true,
+          isCycle: false,
+        };
+      }
+      if (isNonCycleSkuPrefix(opts.sku) || catState.isQuantityOnly) {
+        return {
+          trackingType: "QUANTITY_ONLY",
+          isNonStock: false,
+          isQuantityOnly: true,
+          isCycle: false,
+        };
+      }
+      const isCycle = catState.isCycle || isCycleHint({ hsn: opts.hsn, sku: opts.sku });
+      return {
+        trackingType: isCycle ? "SERIALIZED" : "QUANTITY_ONLY",
+        isNonStock: false,
+        isQuantityOnly: false,
+        isCycle,
+      };
+    },
+  };
 }
 
 export function isBicycleCategoryName(name: string | null | undefined): boolean {
@@ -138,35 +237,38 @@ function escapeRegex(s: string): string {
 }
 
 /**
- * Return the highest trailing integer `N` already used locally for `{prefix}-{N}`
- * across `inventory_units`, `InboundLineItem.serialNumbers`, and `counter`.
+ * Return the highest trailing integer `N` ACTUALLY persisted locally for `{prefix}-{N}`
+ * across `inventory_units` and `InboundLineItem.serialNumbers`.
+ *
+ * Deliberately ignores `counter` here so an aborted remote Zoho `POST /bills` call can never
+ * inflate serial previews or skip numbers (e.g. jumping from -1..-2 to -5..-6 on retry).
  */
-export async function getLocalMaxSerialNumber(db: Db, prefix: string): Promise<number> {
+export async function getActualUsedMaxSerialNumber(db: Db, prefix: string): Promise<number> {
   const likePattern = `${prefix}-%`;
   const trailingIntRegex = `^${escapeRegex(prefix)}-([0-9]+)$`;
-  const key = `SERIAL:${prefix}`;
 
-  const [rows, counter] = await Promise.all([
-    db.$queryRaw<Array<{ max_num: number | null }>>(Prisma.sql`
-      SELECT GREATEST(
-        COALESCE((
-          SELECT MAX((substring("unit_code" FROM ${trailingIntRegex}))::int)
-          FROM "inventory_units"
-          WHERE "unit_code" LIKE ${likePattern}
-            AND "unit_code" ~ ${trailingIntRegex}
-        ), 0),
-        COALESCE((
-          SELECT MAX((substring(sn FROM ${trailingIntRegex}))::int)
-          FROM "InboundLineItem", LATERAL unnest("serialNumbers") AS sn
-          WHERE sn LIKE ${likePattern}
-            AND sn ~ ${trailingIntRegex}
-        ), 0)
-      )::int AS max_num
-    `),
-    db.counter.findUnique({ where: { key }, select: { current: true } }),
-  ]);
+  const rows = await db.$queryRaw<Array<{ max_num: number | null }>>(Prisma.sql`
+    SELECT GREATEST(
+      COALESCE((
+        SELECT MAX((substring("unit_code" FROM ${trailingIntRegex}))::int)
+        FROM "inventory_units"
+        WHERE "unit_code" LIKE ${likePattern}
+          AND "unit_code" ~ ${trailingIntRegex}
+      ), 0),
+      COALESCE((
+        SELECT MAX((substring(sn FROM ${trailingIntRegex}))::int)
+        FROM "InboundLineItem", LATERAL unnest("serialNumbers") AS sn
+        WHERE sn LIKE ${likePattern}
+          AND sn ~ ${trailingIntRegex}
+      ), 0)
+    )::int AS max_num
+  `);
 
-  return Math.max(rows[0]?.max_num ?? 0, counter?.current ?? 0);
+  return rows[0]?.max_num ?? 0;
+}
+
+export async function getLocalMaxSerialNumber(db: Db, prefix: string): Promise<number> {
+  return getActualUsedMaxSerialNumber(db, prefix);
 }
 
 /**
@@ -200,29 +302,88 @@ export async function allocateProductSerialCodes(
   const key = `SERIAL:${prefix}`;
   const floor = Number.isInteger(minSeed) && minSeed > 0 ? minSeed : 0;
 
-  const seedSql = Prisma.sql`
-    SELECT GREATEST(
-      ${floor},
-      COALESCE((
-        SELECT MAX((substring("unit_code" FROM ${trailingIntRegex}))::int)
-        FROM "inventory_units"
-        WHERE "unit_code" LIKE ${likePattern}
-          AND "unit_code" ~ ${trailingIntRegex}
-      ), 0),
-      COALESCE((
-        SELECT MAX((substring(sn FROM ${trailingIntRegex}))::int)
-        FROM "InboundLineItem", LATERAL unnest("serialNumbers") AS sn
-        WHERE sn LIKE ${likePattern}
-          AND sn ~ ${trailingIntRegex}
-      ), 0)
-    )::int
-  `;
+  // Atomically advance the counter past BOTH its previous value and the live max in
+  // `inventory_units` / `InboundLineItem.serialNumbers` so stale counters never collide.
+  const rows = await tx.$queryRaw<{ current: number }[]>(Prisma.sql`
+    WITH seed AS (
+      SELECT GREATEST(
+        ${floor},
+        COALESCE((
+          SELECT MAX((substring("unit_code" FROM ${trailingIntRegex}))::int)
+          FROM "inventory_units"
+          WHERE "unit_code" LIKE ${likePattern}
+            AND "unit_code" ~ ${trailingIntRegex}
+        ), 0),
+        COALESCE((
+          SELECT MAX((substring(sn FROM ${trailingIntRegex}))::int)
+          FROM "InboundLineItem", LATERAL unnest("serialNumbers") AS sn
+          WHERE sn LIKE ${likePattern}
+            AND sn ~ ${trailingIntRegex}
+        ), 0)
+      )::int AS max_used
+    )
+    INSERT INTO "counter" ("key", "current")
+    SELECT ${key}, seed.max_used + ${count} FROM seed
+    ON CONFLICT ("key") DO UPDATE
+      SET "current" = GREATEST("counter"."current", (SELECT max_used FROM seed)) + ${count}
+    RETURNING "current"
+  `);
 
-  // pad = 0 emits bare integers ("1", "2", ... "10") matching `{CAT}-{SKU}-{N}` (C20-2282-1).
-  const nums = await nextSequenceBlock(tx, key, 0, seedSql, count);
-  const codes = nums.map((n) => `${prefix}-${n}`);
+  const endNum = rows[0].current;
+  const startNum = endNum - count + 1;
+  const codes: string[] = [];
+  for (let n = startNum; n <= endNum; n++) {
+    codes.push(`${prefix}-${n}`);
+  }
   log.info("allocated Zoho-style serial numbers", { productId, prefix, count, first: codes[0], last: codes[codes.length - 1] });
   return codes;
+}
+
+/**
+ * Extract the highest numeric suffix `N` from existing Zakya batch numbers matching `{prefix}-B{N}`.
+ */
+export function maxBatchSuffixFromZoho(
+  prefix: string,
+  zohoBatches: Array<{ batch_number?: string }> | undefined | null
+): number {
+  if (!Array.isArray(zohoBatches) || zohoBatches.length === 0) return 0;
+  const re = new RegExp(`^${escapeRegex(prefix)}-B([0-9]+)$`, "i");
+  let max = 0;
+  for (const b of zohoBatches) {
+    const raw = typeof b?.batch_number === "string" ? b.batch_number.trim() : "";
+    const m = re.exec(raw);
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      if (n > max) max = n;
+    }
+  }
+  return max;
+}
+
+/**
+ * Atomically allocate a unique internal batch number (`{PREFIX}-B{N}`, e.g. `SPR-9104-B1`)
+ * for a batch-tracked purchase line, advancing past both the local `counter` and any existing
+ * Zakya batches on the item.
+ */
+export async function allocateProductBatchCode(
+  tx: Db,
+  prefix: string,
+  zohoBatches?: Array<{ batch_number?: string }> | null
+): Promise<string> {
+  const cleanPrefix = prefix.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "") || "BATCH";
+  const zohoMax = maxBatchSuffixFromZoho(cleanPrefix, zohoBatches);
+  const key = `BATCH:${cleanPrefix}`;
+
+  const rows = await tx.$queryRaw<{ current: number }[]>(Prisma.sql`
+    INSERT INTO "counter" ("key", "current")
+    VALUES (${key}, ${zohoMax + 1})
+    ON CONFLICT ("key") DO UPDATE
+      SET "current" = GREATEST("counter"."current", ${zohoMax}) + 1
+    RETURNING "current"
+  `);
+
+  const seq = rows[0].current;
+  return `${cleanPrefix}-B${seq}`;
 }
 
 export interface PreGenLineInput {

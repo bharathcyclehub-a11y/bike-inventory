@@ -6,16 +6,26 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
+import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
+import { placeUnitsInBin } from "@/lib/units/bins";
+import { validateFinalQcChecklist } from "@/lib/units/qc-checklist";
 
 const log = createLogger("assembly:complete");
 
 const completeBodySchema = z.object({
+  scannedCode: z.string().trim().optional(),
   photoUrl: z.string().optional(),
+  evidencePending: z.boolean().optional(),
   destinationBinId: z.string().optional(),
   frameNumber: z.string().max(100).optional(),
   notes: z.string().max(1000).optional(),
+  qcChecklist: z
+    .record(z.string(), z.union([z.boolean(), z.literal("NA")]))
+    .optional(),
+  qcPassed: z.boolean().optional(),
+  isEcycle: z.boolean().optional(),
 });
 
 export async function POST(
@@ -31,14 +41,17 @@ export async function POST(
       log.warn("complete refused", { taskId: id, field: issue?.path.join("."), code: issue?.code });
       return errorResponse(issue?.message ?? "Invalid completion", 400);
     }
-    const { photoUrl, destinationBinId, frameNumber, notes } = parsed.data;
+    const { scannedCode, photoUrl, evidencePending, destinationBinId, frameNumber, notes, qcChecklist, qcPassed, isEcycle } = parsed.data;
 
     const task = await prisma.assemblyTask.findUnique({
       where: { id },
       include: {
+        warehouse: { select: { id: true, storeId: true } },
         unit: {
           include: {
-            product: { select: { id: true, name: true, sku: true } },
+            product: {
+              select: { id: true, name: true, sku: true, category: { select: { name: true } } },
+            },
           },
         },
         assignedTo: { select: { id: true, name: true } },
@@ -46,9 +59,14 @@ export async function POST(
     });
 
     if (!task) return errorResponse("Assembly task not found", 404);
+    const scope = getUserSiteScope(user);
+    if (!canAccessWarehouse(scope, task.warehouse)) {
+      return errorResponse("Task belongs to a different store or warehouse location", 403);
+    }
 
     const isSupervisor = await userCan(user.id, "assembly", "approve");
-    if (!isSupervisor && task.assignedToId !== user.id) {
+    const isTeamPool = task.assignmentMode === "TEAM" && !task.assignedToId;
+    if (!isSupervisor && !isTeamPool && task.assignedToId !== user.id) {
       log.warn("complete refused", { taskId: id, reason: "not assignee", userId: user.id });
       return errorResponse("You can only complete tasks assigned to you", 403);
     }
@@ -60,23 +78,56 @@ export async function POST(
       log.warn("complete refused: task cancelled or not open", { taskId: id, status: task.status });
       return errorResponse("Cannot complete a cancelled assembly task", 400);
     }
-    if (["SOLD", "LOST", "RESET", "TRANSFERRED", "ASSEMBLED"].includes(task.unit.status)) {
+    if (["SOLD", "LOST", "RESET", "TRANSFERRED"].includes(task.unit.status)) {
       log.warn("complete refused: unit no longer buildable", {
         taskId: id,
         unitId: task.unitId,
         unitStatus: task.unit.status,
       });
       return errorResponse(
-        `Cannot complete assembly: cycle ${task.unit.unitCode} is already ${task.unit.status.toLowerCase()}`,
+        `Cannot complete ${task.activityType}: cycle ${task.unit.unitCode} is ${task.unit.status.toLowerCase()}`,
         409
       );
     }
-
-    const finalPhotoUrl = photoUrl?.trim() || task.photoUrl?.trim() || "";
-    if (!finalPhotoUrl) {
-      log.warn("complete refused: photo required", { taskId: id, userId: user.id });
-      return errorResponse("A build photo is required to complete assembly", 400);
+    if (task.activityType === "ASSEMBLY" && task.unit.status === "ASSEMBLED" && task.unit.assembledAt) {
+      return errorResponse(`Cycle ${task.unit.unitCode} is already assembled`, 409);
     }
+
+    const cleanedScan = scannedCode?.trim().replace(/^UNIT:/i, "").trim().toUpperCase() ?? "";
+    const unitMatches =
+      cleanedScan.length > 0 &&
+      (cleanedScan === task.unit.unitCode.toUpperCase() ||
+        (task.unit.frameNumber ? cleanedScan === task.unit.frameNumber.trim().toUpperCase() : false));
+    if (!unitMatches) {
+      return errorResponse(
+        `Scan the exact barcode for ${task.unit.unitCode} to confirm completion.`,
+        400
+      );
+    }
+
+    const finalPhotoUrl = photoUrl?.trim() || task.photoUrl?.trim() || null;
+    const isQcFail = task.activityType === "FINAL_QC" && qcPassed === false;
+    if (isQcFail && !finalPhotoUrl && !evidencePending) {
+      return errorResponse("A defect photo (or Evidence Pending flag) is required when Final QC fails", 400);
+    }
+
+    let normalizedChecklist: Record<string, boolean | "NA"> | undefined;
+    if (task.activityType === "FINAL_QC" && !isQcFail) {
+      const catName = task.unit.product.category?.name?.toLowerCase() ?? "";
+      const prodName = task.unit.product.name.toLowerCase();
+      const inferEcycle = isEcycle ?? (catName.includes("e-cycle") || catName.includes("electric") || prodName.includes("emotorad"));
+      const check = validateFinalQcChecklist(qcChecklist, inferEcycle);
+      if (!check.valid) {
+        return errorResponse(
+          `Complete all required 6-point Final QC items: ${check.missingLabels.join(", ")}`,
+          400
+        );
+      }
+      normalizedChecklist = check.normalized;
+    }
+
+    const mechanicId = task.assignedToId ?? user.id;
+    const mechanicName = task.assignedTo?.name ?? user.name;
 
     // Calculate final hold seconds if it was ON_HOLD
     let finalHoldAdd = 0;
@@ -86,47 +137,84 @@ export async function POST(
 
     const completedAt = new Date();
 
+    const isFirstAssembly = task.activityType === "ASSEMBLY" && !task.unit.assembledAt;
+
     const result = await prisma.$transaction(async (tx) => {
-      // 1. Claim AssemblyTask completion atomically so a concurrent cancel or double-submit cannot pass
+      // 1. Claim AssemblyTask completion atomically
       const taskClaim = await tx.assemblyTask.updateMany({
         where: { id, status: { in: ["PENDING", "IN_PROGRESS", "ON_HOLD"] } },
         data: {
-          status: "COMPLETED",
-          completedAt,
+          status: isQcFail ? "ON_HOLD" : "COMPLETED",
+          assignedToId: mechanicId,
+          completedAt: isQcFail ? null : completedAt,
           photoUrl: finalPhotoUrl,
+          evidencePending: Boolean(evidencePending),
           notes: notes?.trim() || task.notes,
-          holdStartedAt: null,
+          holdStartedAt: isQcFail ? completedAt : null,
+          holdIssue: isQcFail ? "CYCLE" : task.holdIssue,
           totalHoldSeconds: { increment: finalHoldAdd },
+          ...(normalizedChecklist ? { qcChecklistJson: normalizedChecklist } : {}),
+          ...(task.activityType === "FINAL_QC" ? { qcPassed: !isQcFail } : {}),
+          payrollEligible: isFirstAssembly,
         },
       });
       if (taskClaim.count !== 1) {
         throw new Error("Assembly task is no longer open for completion.");
       }
 
-      // 2. Update InventoryUnit only if still live and unbuilt (never revive a SOLD/LOST/TRANSFERRED unit)
-      const targetBinId = destinationBinId || task.unit.binId;
-      const unitClaim = await tx.inventoryUnit.updateMany({
-        where: {
-          id: task.unitId,
-          status: { in: ["RECEIVED", "PUT_AWAY", "ASSIGNED", "IN_ASSEMBLY", "RESERVED", "RETURNED", "DAMAGED"] },
-        },
-        data: {
-          status: "ASSEMBLED",
-          assembledById: task.assignedToId,
-          assembledAt: completedAt,
-          assemblyLevel: task.level,
-          frameNumber: frameNumber?.trim() || task.unit.frameNumber || null,
-          binId: targetBinId,
-        },
-      });
-      if (unitClaim.count !== 1) {
-        throw new Error(`Cycle ${task.unit.unitCode} is no longer in a buildable state.`);
+      // 2. Update InventoryUnit according to activityType (never auto-mark On Display on DISPLAY_PREP)
+      if (isQcFail) {
+        await tx.inventoryUnit.update({
+          where: { id: task.unitId },
+          data: {
+            status: "DAMAGED",
+            lastFinalQcAt: null,
+            lastFinalQcById: null,
+            lastFinalQcTaskId: null,
+            lastFinalQcDeliveryId: null,
+          },
+        });
+      } else if (task.activityType === "FINAL_QC") {
+        await tx.inventoryUnit.update({
+          where: { id: task.unitId },
+          data: {
+            lastFinalQcAt: completedAt,
+            lastFinalQcById: mechanicId,
+            lastFinalQcTaskId: id,
+            lastFinalQcDeliveryId: task.deliveryId ?? task.unit.reservedForDeliveryId ?? null,
+            status: task.unit.status === "IN_ASSEMBLY" ? "ASSEMBLED" : task.unit.status,
+          },
+        });
+      } else if (task.activityType === "DISPLAY_PREP") {
+        // Pedal fixing only — Store Staff scans into physical Display Bin separately.
+        if (task.unit.status === "IN_ASSEMBLY" || task.unit.status === "ASSIGNED") {
+          await tx.inventoryUnit.update({
+            where: { id: task.unitId },
+            data: { status: "ASSEMBLED" },
+          });
+        }
+      } else {
+        const unitClaim = await tx.inventoryUnit.updateMany({
+          where: {
+            id: task.unitId,
+            status: { in: ["RECEIVED", "PUT_AWAY", "ASSIGNED", "IN_ASSEMBLY", "RESERVED", "RETURNED"] },
+          },
+          data: {
+            status: "ASSEMBLED",
+            assembledById: mechanicId,
+            assembledAt: task.unit.assembledAt ?? completedAt,
+            assemblyLevel: task.level,
+            frameNumber: frameNumber?.trim() || task.unit.frameNumber || null,
+          },
+        });
+        if (unitClaim.count !== 1) {
+          throw new Error(`Cycle ${task.unit.unitCode} is no longer in a buildable state.`);
+        }
       }
 
-      const updatedTask = await tx.assemblyTask.findUniqueOrThrow({ where: { id } });
-
-      // 3. If relocated to a destination bin, log movement
-      if (destinationBinId && destinationBinId !== task.unit.binId) {
+      // 3. Relocate via placeUnitsInBin so BinStock + nonAssemblable stay authoritative
+      if (!isQcFail && destinationBinId && destinationBinId !== task.unit.binId) {
+        await placeUnitsInBin(tx, [task.unitId], destinationBinId);
         await tx.binMovementLog.create({
           data: {
             warehouseId: task.warehouseId,
@@ -135,25 +223,27 @@ export async function POST(
             quantity: 1,
             fromBinId: task.unit.binId,
             toBinId: destinationBinId,
-            reason: `Assembled cycle moved to destination bin by ${task.assignedTo.name}`,
+            reason: `${task.activityType} completed — moved to bin by ${mechanicName}`,
             movedById: user.id,
           },
         });
       }
 
-      // 4. Backward-compatible earn-sync: Write AssemblyLog so mechanic payroll/incentives credit automatically
-      await tx.assemblyLog.create({
-        data: {
-          mechanicId: task.assignedToId,
-          assemblyType: task.level,
-          bikeModel: task.unit.product.name,
-          notes: `Build completed on Assembly Line (${task.unit.unitCode})`,
-          photos: [finalPhotoUrl],
-          createdAt: completedAt,
-        },
-      });
+      // 4. Payroll earn-sync: ONLY first full ASSEMBLY writes AssemblyLog
+      if (isFirstAssembly) {
+        await tx.assemblyLog.create({
+          data: {
+            mechanicId,
+            assemblyType: task.level,
+            bikeModel: task.unit.product.name,
+            notes: `Build completed on Assembly Line (${task.unit.unitCode})`,
+            photos: finalPhotoUrl ? [finalPhotoUrl] : [],
+            createdAt: completedAt,
+          },
+        });
+      }
 
-      // 5. Defect 5 (plan 1709): the build is recorded in the activity log too.
+      // 5. Activity log (no duration/timing leaked)
       await logActivity(tx, {
         module: "assembly",
         action: "status_changed",
@@ -161,16 +251,31 @@ export async function POST(
         entityId: id,
         entityRef: task.unit.unitCode,
         fromValue: task.status,
-        toValue: "COMPLETED",
-        details: `Build completed by ${task.assignedTo.name}${destinationBinId && destinationBinId !== task.unit.binId ? " and moved to a destination bin" : ""}`,
+        toValue: isQcFail ? "ON_HOLD" : "COMPLETED",
+        details: `${task.activityType} ${isQcFail ? "failed QC" : "completed"} by ${mechanicName}`,
         userId: user.id,
         userName: user.name,
       });
 
-      return updatedTask;
+      return tx.assemblyTask.findUniqueOrThrow({
+        where: { id },
+        select: {
+          id: true,
+          unitId: true,
+          warehouseId: true,
+          level: true,
+          activityType: true,
+          assignmentMode: true,
+          status: true,
+          assignedToId: true,
+          qcPassed: true,
+          evidencePending: true,
+          payrollEligible: true,
+        },
+      });
     });
 
-    log.info("build completed", { taskId: id, unitId: task.unitId, mechanicId: task.assignedToId, holdSeconds: result.totalHoldSeconds });
+    log.info("activity completed", { taskId: id, unitId: task.unitId, activityType: task.activityType, mechanicId });
     return successResponse(result);
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);

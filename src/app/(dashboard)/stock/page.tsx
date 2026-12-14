@@ -24,6 +24,8 @@ import {
   Grid,
   Info,
   MoreHorizontal,
+  Printer,
+  QrCode,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
@@ -59,6 +61,8 @@ import { useStockLocations } from "./_components/use-stock-locations";
 import { CategoryTreeSelect } from "@/components/category-tree-select";
 import { ZohoStockImportSheet } from "./_components/zoho-stock-import-sheet";
 import { AddStockSheet, type AddStockTarget, type AddStockDone } from "./_components/add-stock-sheet";
+import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
+import { BinLabelSheet } from "@/components/bins/bin-label-sheet";
 
 const STOCK_COLUMNS: ExportColumn[] = [
   { header: "SKU", key: "sku" },
@@ -183,6 +187,16 @@ function StockScreen() {
 
   // Inspected product for Desktop Right Docked Quick-Inspect Panel
   const [inspectedProduct, setInspectedProduct] = useState<ProductItem | null>(null);
+  const [labelSheetTarget, setLabelSheetTarget] = useState<{
+    binId?: string;
+    productId?: string;
+    warehouseId?: string;
+    heading: string;
+  } | null>(null);
+  const [binStickerTarget, setBinStickerTarget] = useState<{
+    binId: string;
+    heading: string;
+  } | null>(null);
 
   const [sort, setSort] = useState<StockSort>(() => {
     const by = searchParams.get("sort");
@@ -643,11 +657,15 @@ function StockScreen() {
   }
 
   function applyStockAdded(done: AddStockDone) {
+    const isReduce = done.mode === "reduce";
+    const changed = isReduce ? (done.reduced ?? Math.abs(done.delta ?? 0)) : done.added;
     setNotice({
       tone: "success",
       text: done.duplicate
-        ? `Already added — ${done.productName} is now ${fmt(done.newStock)}`
-        : `Added ${fmt(done.added)} to ${done.productName} — now ${fmt(done.newStock)} · bin ${done.binCode}`,
+        ? `Already updated — ${done.productName} is now ${fmt(done.newStock)}`
+        : isReduce
+          ? `Reduced ${fmt(changed)} from ${done.productName} — now ${fmt(done.newStock)} · bin ${done.binCode}`
+          : `Added ${fmt(changed)} to ${done.productName} — now ${fmt(done.newStock)} · bin ${done.binCode}`,
     });
     fetchProducts(page, true);
     reloadLocations();
@@ -756,6 +774,14 @@ function StockScreen() {
       }),
     onSetStatus: (p, status) => {
       void setProductStatus(p, status);
+    },
+    onPrintLabels: (p) => {
+      setLabelSheetTarget({
+        productId: p.id,
+        warehouseId: selectedWarehouse || undefined,
+        binId: selectedBin && selectedBin !== "none" ? selectedBin : undefined,
+        heading: `${p.sku} · ${p.name}${scopeLabel ? ` (${scopeLabel})` : ""}`,
+      });
     },
   };
 
@@ -918,16 +944,52 @@ function StockScreen() {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 text-[11px]">
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              scopeStale ? "bg-red-600" : hasScope ? "bg-blue-600" : "bg-slate-400"
-            }`}
-            aria-hidden="true"
-          />
-          <span className={scopeStale ? "text-red-600 font-medium" : "text-slate-500"}>
-            {scopeCaption}
-          </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {scopedBin && (
+            <div className="flex items-center gap-1.5">
+              {scopedBin.items > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLabelSheetTarget({
+                      binId: scopedBin.id,
+                      heading: `Bin ${scopedBin.code} · ${scopedLocation?.name ?? ""}`,
+                    })
+                  }
+                  className="min-h-[34px] px-3 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+                >
+                  <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Print Bin Cycles ({fmt(scopedBin.items)})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setBinStickerTarget({
+                    binId: scopedBin.id,
+                    heading: `Bin ${scopedBin.code} · ${scopedLocation?.name ?? ""}`,
+                  })
+                }
+                title="Print 100×50 rack barcode sticker for this bin"
+                className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+              >
+                <QrCode className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                <span>Bin Sticker</span>
+              </button>
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5 text-[11px]">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                scopeStale ? "bg-red-600" : hasScope ? "bg-blue-600" : "bg-slate-400"
+              }`}
+              aria-hidden="true"
+            />
+            <span className={scopeStale ? "text-red-600 font-medium" : "text-slate-500"}>
+              {scopeCaption}
+            </span>
+          </div>
         </div>
       </section>
 
@@ -1315,101 +1377,103 @@ function StockScreen() {
 
       {/* 4. Counted Product Task Tabs Strip */}
       <div className="flex flex-wrap items-center justify-between gap-y-2">
-        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-hide max-w-full">
-          <button
-            type="button"
-            aria-pressed={quickFilter === "ALL"}
-            onClick={() => setQuickFilter("ALL")}
-            className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
-              quickFilter === "ALL"
-                ? "bg-[#185ad8] text-white shadow-2xs"
-                : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
-            }`}
-          >
-            <span>All products</span>
-            {tabCounts && (
-              <span
-                className={`px-1.5 py-0.5 rounded font-mono text-[11px] tabular-nums ${
-                  quickFilter === "ALL" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-800"
-                }`}
-              >
-                {fmt(tabCounts.all)}
-              </span>
-            )}
-          </button>
+        <div className="flex items-center gap-1.5 max-w-full">
+          <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-hide min-w-0">
+            <button
+              type="button"
+              aria-pressed={quickFilter === "ALL"}
+              onClick={() => setQuickFilter("ALL")}
+              className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                quickFilter === "ALL"
+                  ? "bg-[#185ad8] text-white shadow-2xs"
+                  : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
+              }`}
+            >
+              <span>All products</span>
+              {tabCounts && (
+                <span
+                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] tabular-nums ${
+                    quickFilter === "ALL" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  {fmt(tabCounts.all)}
+                </span>
+              )}
+            </button>
 
-          <button
-            type="button"
-            aria-pressed={quickFilter === "IN_STOCK"}
-            onClick={() => setQuickFilter("IN_STOCK")}
-            className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
-              quickFilter === "IN_STOCK"
-                ? "bg-[#185ad8] text-white shadow-2xs"
-                : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
-            }`}
-          >
-            <span>In stock</span>
-            {tabCounts && (
-              <span
-                className={`px-1.5 py-0.5 rounded font-mono text-[11px] tabular-nums ${
-                  quickFilter === "IN_STOCK" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-800"
-                }`}
-              >
-                {fmt(tabCounts.inStock)}
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              aria-pressed={quickFilter === "IN_STOCK"}
+              onClick={() => setQuickFilter("IN_STOCK")}
+              className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                quickFilter === "IN_STOCK"
+                  ? "bg-[#185ad8] text-white shadow-2xs"
+                  : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
+              }`}
+            >
+              <span>In stock</span>
+              {tabCounts && (
+                <span
+                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] tabular-nums ${
+                    quickFilter === "IN_STOCK" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  {fmt(tabCounts.inStock)}
+                </span>
+              )}
+            </button>
 
-          <button
-            type="button"
-            aria-pressed={quickFilter === "LOW_STOCK"}
-            onClick={() => setQuickFilter("LOW_STOCK")}
-            className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
-              quickFilter === "LOW_STOCK"
-                ? "bg-[#185ad8] text-white shadow-2xs"
-                : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-amber-500" aria-hidden="true" />
-              <span>Low stock (subset)</span>
-            </span>
-            {tabCounts && (
-              <span
-                className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-bold tabular-nums ${
-                  quickFilter === "LOW_STOCK"
-                    ? "bg-white/20 text-white"
-                    : "bg-[#fff6dd] text-[#865400]"
-                }`}
-              >
-                {fmt(tabCounts.lowStock)}
+            <button
+              type="button"
+              aria-pressed={quickFilter === "LOW_STOCK"}
+              onClick={() => setQuickFilter("LOW_STOCK")}
+              className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                quickFilter === "LOW_STOCK"
+                  ? "bg-[#185ad8] text-white shadow-2xs"
+                  : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-amber-500" aria-hidden="true" />
+                <span>Low stock (subset)</span>
               </span>
-            )}
-          </button>
+              {tabCounts && (
+                <span
+                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-bold tabular-nums ${
+                    quickFilter === "LOW_STOCK"
+                      ? "bg-white/20 text-white"
+                      : "bg-[#fff6dd] text-[#865400]"
+                  }`}
+                >
+                  {fmt(tabCounts.lowStock)}
+                </span>
+              )}
+            </button>
 
-          <button
-            type="button"
-            aria-pressed={quickFilter === "NO_STOCK"}
-            onClick={() => setQuickFilter("NO_STOCK")}
-            className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
-              quickFilter === "NO_STOCK"
-                ? "bg-[#185ad8] text-white shadow-2xs"
-                : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
-            }`}
-          >
-            <span>Out of stock</span>
-            {tabCounts && (
-              <span
-                className={`px-1.5 py-0.5 rounded font-mono text-[11px] tabular-nums ${
-                  quickFilter === "NO_STOCK" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-800"
-                }`}
-              >
-                {fmt(tabCounts.outOfStock)}
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              aria-pressed={quickFilter === "NO_STOCK"}
+              onClick={() => setQuickFilter("NO_STOCK")}
+              className={`min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                quickFilter === "NO_STOCK"
+                  ? "bg-[#185ad8] text-white shadow-2xs"
+                  : "text-[#526178] hover:bg-[#edf2fa] hover:text-[#18283e]"
+              }`}
+            >
+              <span>Out of stock</span>
+              {tabCounts && (
+                <span
+                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] tabular-nums ${
+                    quickFilter === "NO_STOCK" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  {fmt(tabCounts.outOfStock)}
+                </span>
+              )}
+            </button>
+          </div>
 
-          {/* More views menu (Needs details, No assembly, Inactive, Categories, Brands) */}
+          {/* More views menu kept outside overflow-x-auto so its dropdown never clips vertically */}
           <div className="relative inline-block shrink-0">
             <button
               type="button"
@@ -1757,6 +1821,14 @@ function StockScreen() {
                 canCreateTransfer={canCreateTransfer}
                 mayAddStock={mayAddStock}
                 onAddStock={(p) => setAddTarget({ id: p.id, name: p.name, sku: p.sku })}
+                onPrintLabels={(p) =>
+                  setLabelSheetTarget({
+                    productId: p.id,
+                    warehouseId: selectedWarehouse || undefined,
+                    binId: selectedBin && selectedBin !== "none" ? selectedBin : undefined,
+                    heading: `${p.sku} · ${p.name}${scopeLabel ? ` (${scopeLabel})` : ""}`,
+                  })
+                }
                 onClose={() => setInspectedProduct(null)}
               />
             </div>
@@ -1785,6 +1857,24 @@ function StockScreen() {
         onClose={() => setAddTarget(null)}
         onAdded={applyStockAdded}
       />
+
+      {labelSheetTarget && (
+        <UnitLabelSheet
+          binId={labelSheetTarget.binId}
+          productId={labelSheetTarget.productId}
+          warehouseId={labelSheetTarget.warehouseId}
+          heading={labelSheetTarget.heading}
+          onClose={() => setLabelSheetTarget(null)}
+        />
+      )}
+
+      {binStickerTarget && (
+        <BinLabelSheet
+          binIds={[binStickerTarget.binId]}
+          heading={binStickerTarget.heading}
+          onClose={() => setBinStickerTarget(null)}
+        />
+      )}
 
       <ZohoStockImportSheet
         isOpen={isZohoSheetOpen}

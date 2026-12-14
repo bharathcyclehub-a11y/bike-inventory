@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { X, Loader2, AlertTriangle, PackagePlus, RotateCcw } from "lucide-react";
+import { X, Loader2, AlertTriangle, PackagePlus, PackageMinus, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiTry } from "@/lib/api-client";
@@ -49,7 +49,10 @@ interface AddStockContext {
   tracked: boolean;
   /** Stock beyond the product's live units. */
   withoutCodes: number;
-  /** THE bin these go into (src/lib/stock/add-stock-bin.ts), or null — then no Add stock. */
+  /** Live quantity and reservation inside the resolved bin's warehouse. */
+  warehouseStock?: number;
+  warehouseReserved?: number;
+  /** THE bin these go into (src/lib/stock/add-stock-bin.ts), or null — then no adjustment. */
   bin: AddStockBin | null;
   /** "home" = the product's home bin; "rule" = a home-bin rule's bin (the rule wins). */
   binSource: "home" | "rule" | null;
@@ -62,7 +65,10 @@ interface AddStockContext {
 /** POST /api/products/[id]/add-stock — 201, or 200 with `duplicate: true` for a repeat. */
 export interface AddStockResult {
   productId: string;
+  mode?: "add" | "reduce";
+  delta?: number;
   added: number;
+  reduced?: number;
   newStock: number;
   codes: number;
   duplicate: boolean;
@@ -87,7 +93,8 @@ interface Props {
 const MAX_QTY = 5000;
 const REASON_MIN = 3;
 const REASON_MAX = 300;
-const REASON_EXAMPLES = ["Found in godown", "Customer return", "Count correction"];
+const ADD_REASON_EXAMPLES = ["Found in godown", "Customer return", "Count correction"];
+const REDUCE_REASON_EXAMPLES = ["Count correction", "Damaged / scrap", "Missing unit"];
 
 const n = (v: number) => v.toLocaleString("en-IN");
 
@@ -126,8 +133,9 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadNonce, setLoadNonce] = useState(0);
 
-  // In a split, these are the two figures. With one Quantity box, `unassembled` is that box
-  // and `assembled` stays empty — the route takes an uncoded or no-assembly add that way.
+  // In a split (Add only), these are the two figures. In Reduce mode or a single Quantity box,
+  // `unassembled` holds that quantity and `assembled` stays empty.
+  const [mode, setMode] = useState<"add" | "reduce">("add");
   const [assembled, setAssembled] = useState("");
   const [unassembled, setUnassembled] = useState("");
   const [reason, setReason] = useState("");
@@ -157,6 +165,7 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
   if (resetKey !== lastResetKey) {
     setLastResetKey(resetKey);
     if (resetKey) {
+      setMode("add");
       setCtx(null);
       setLoading(true);
       setLoadError(null);
@@ -223,38 +232,61 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
 
   if (!open || !product) return null;
 
+  const isReduce = mode === "reduce";
   const bin = ctx?.bin ?? null;
   const tracked = ctx?.tracked ?? false;
-  // The split is asked only where it means something: units get codes AND the bin builds.
-  const split = tracked && !(bin?.nonAssemblable ?? false);
+  // The split is asked only where adding tracked items in an assemblable bin.
+  const split = !isReduce && tracked && !(bin?.nonAssemblable ?? false);
   const a = split ? toInt(assembled) : 0;
   const u = toInt(unassembled);
   const qty = a + u;
-  const qtyOk = qty >= 1 && qty <= MAX_QTY;
+  const whStock = ctx?.warehouseStock ?? ctx?.product.currentStock ?? 0;
+  const whReserved = ctx?.warehouseReserved ?? 0;
+  const maxReducible = Math.max(0, whStock - whReserved);
+  const qtyOk = isReduce ? qty >= 1 && qty <= maxReducible : qty >= 1 && qty <= MAX_QTY;
   const inactive = ctx ? ctx.product.status !== "ACTIVE" : false;
 
-  // The first thing standing between the person and Add, said in words.
+  // The first thing standing between the person and submitting, said in words.
   const problem = !ctx
     ? null
     : inactive
-      ? `${ctx.product.name} is not active — restore it before adding stock`
+      ? `${ctx.product.name} is not active — restore it before adjusting stock`
       : !bin
-        ? "No bin — stock cannot be added to this product"
-        : qty < 1
-            ? "Enter how many to add"
-            : qty > MAX_QTY
-              ? `At most ${n(MAX_QTY)} at a time`
-              : reason.trim().length < REASON_MIN
-                ? "Say why stock is being added (at least 3 characters)"
-                : null;
+        ? "No bin — stock cannot be adjusted for this product"
+        : isReduce && maxReducible <= 0
+          ? whReserved > 0
+            ? `${n(whReserved)} reserved for deliveries in ${bin.warehouseName} — nothing available to reduce`
+            : `0 in stock in ${bin.warehouseName} — nothing to reduce`
+          : qty < 1
+            ? isReduce
+              ? "Enter how many to reduce"
+              : "Enter how many to add"
+            : isReduce && qty > maxReducible
+              ? `At most ${n(maxReducible)} available to reduce in ${bin.warehouseName}`
+              : qty > MAX_QTY
+                ? `At most ${n(MAX_QTY)} at a time`
+                : reason.trim().length < REASON_MIN
+                  ? `Say why stock is being ${isReduce ? "reduced" : "added"} (at least 3 characters)`
+                  : null;
   const canSubmit = Boolean(ctx) && !problem && !submitting && !loading;
 
   const preview =
     ctx && bin && qtyOk
-      ? `${n(ctx.product.currentStock)} → ${n(ctx.product.currentStock + qty)} in ${bin.warehouseName} · bin ${bin.code} · ${
-          tracked ? `${n(qty)} new unit code${qty === 1 ? "" : "s"}` : "no codes"
+      ? `${n(ctx.product.currentStock)} → ${n(isReduce ? Math.max(0, ctx.product.currentStock - qty) : ctx.product.currentStock + qty)} in ${bin.warehouseName} · bin ${bin.code} · ${
+          tracked ? `${n(qty)} unit code${qty === 1 ? "" : "s"} ${isReduce ? "retired" : "created"}` : "no codes"
         }`
       : null;
+
+  function switchMode(next: "add" | "reduce") {
+    if (next === mode || submitting) return;
+    setMode(next);
+    setAssembled("");
+    setUnassembled("");
+    setReason("");
+    setSubmitError(null);
+    setTimedOut(false);
+    requestIdRef.current = newRequestId();
+  }
 
   function retryLoad() {
     setLoadError(null);
@@ -272,14 +304,15 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
 
     const body = {
       binId: bin.id,
+      mode,
       assembled: split ? a : 0,
       unassembled: split ? u : qty,
       reason: reason.trim(),
       requestId,
     };
-    log.debug("add-stock submit", { productId: product.id, binId: bin.id, qty, split, tracked });
+    log.debug("adjust-stock submit", { productId: product.id, binId: bin.id, mode, qty, split, tracked });
     // 45 s: the route's transaction may take up to 30. A timeout is safe to retry — the same
-    // request id makes the second tap answer the first one's result instead of adding again.
+    // request id makes the second tap answer the first one's result instead of repeating.
     const res = await apiTry<AddStockResult>(`/api/products/${product.id}/add-stock`, {
       method: "POST",
       json: body,
@@ -288,21 +321,21 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
     setSubmitting(false);
 
     if (!res.data) {
-      const context = { productId: product.id, binId: bin.id, qty, status: res.status, message: res.error };
+      const context = { productId: product.id, binId: bin.id, mode, qty, status: res.status, message: res.error };
       // 4xx is the route refusing with a sentence (rule bin, inactive, no permission) — shown as
       // sent. Anything else is a fault.
-      if (res.status && res.status >= 400 && res.status < 500) log.warn("add-stock refused", context);
-      else log.error("add-stock failed", { ...context, timedOut: res.isTimeout });
-      setSubmitError(res.error || "Could not add the stock");
+      if (res.status && res.status >= 400 && res.status < 500) log.warn("adjust-stock refused", context);
+      else log.error("adjust-stock failed", { ...context, timedOut: res.isTimeout });
+      setSubmitError(res.error || "Could not update stock");
       setTimedOut(res.isTimeout);
       return;
     }
 
     if (res.data.duplicate) {
-      log.info("add-stock answered by an earlier request", { productId: product.id, newStock: res.data.newStock });
+      log.info("adjust-stock answered by an earlier request", { productId: product.id, mode, newStock: res.data.newStock });
     } else {
-      log.info("stock added", {
-        productId: product.id, binId: bin.id, added: res.data.added, newStock: res.data.newStock, codes: res.data.codes,
+      log.info(isReduce ? "stock reduced" : "stock added", {
+        productId: product.id, binId: bin.id, mode, delta: res.data.delta, newStock: res.data.newStock, codes: res.data.codes,
       });
     }
     onAdded({ ...res.data, productName: ctx.product.name });
@@ -326,7 +359,12 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
         <div className="flex items-start justify-between p-4 border-b border-slate-100 shrink-0">
           <div className="pr-3 min-w-0">
             <h2 id="add-stock-title" className="text-base font-bold text-slate-900 flex items-center gap-1.5">
-              <PackagePlus className="h-4 w-4 text-emerald-600" aria-hidden /> Add stock
+              {isReduce ? (
+                <PackageMinus className="h-4 w-4 text-rose-600" aria-hidden />
+              ) : (
+                <PackagePlus className="h-4 w-4 text-emerald-600" aria-hidden />
+              )}
+              <span>Adjust stock</span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 truncate" title={`${product.name} · ${product.sku}`}>
               {product.name} · {product.sku}
@@ -369,15 +407,54 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
               </div>
             ) : ctx ? (
               <>
-                {/* Where the product stands now. */}
-                <div className="flex items-baseline justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2.5">
-                  <span className="text-xs text-slate-500">Current stock</span>
-                  <span className="text-right tabular-nums">
-                    <span className="text-lg font-bold text-slate-900">{n(ctx.product.currentStock)}</span>
-                    {ctx.withoutCodes > 0 && (
-                      <span className="block text-[11px] text-slate-500">{n(ctx.withoutCodes)} without codes</span>
-                    )}
-                  </span>
+                {/* Where the product stands now + Up/Down mode switcher. */}
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200/80">
+                    <button
+                      type="button"
+                      disabled={submitting || inactive}
+                      onClick={() => switchMode("add")}
+                      className={`min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        !isReduce
+                          ? "bg-emerald-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      <PackagePlus className="h-3.5 w-3.5" aria-hidden />
+                      <span>+ Increase stock</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting || inactive}
+                      onClick={() => switchMode("reduce")}
+                      className={`min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        isReduce
+                          ? "bg-rose-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      <PackageMinus className="h-3.5 w-3.5" aria-hidden />
+                      <span>− Reduce stock</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2.5">
+                    <span className="text-xs text-slate-500">
+                      Current stock
+                      {bin && ctx.warehouseStock !== undefined && (
+                        <span className="block text-[11px] text-slate-400">
+                          {n(whStock)} in {bin.warehouseName}
+                          {whReserved > 0 ? ` (${n(maxReducible)} available)` : ""}
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-right tabular-nums">
+                      <span className="text-lg font-bold text-slate-900">{n(ctx.product.currentStock)}</span>
+                      {ctx.withoutCodes > 0 && (
+                        <span className="block text-[11px] text-slate-500">{n(ctx.withoutCodes)} without codes</span>
+                      )}
+                    </span>
+                  </div>
                 </div>
 
                 {inactive && (
@@ -469,7 +546,9 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
                       </fieldset>
                     ) : (
                       <div>
-                        <label htmlFor="add-stock-qty" className="text-xs font-medium text-slate-700">Quantity</label>
+                        <label htmlFor="add-stock-qty" className="text-xs font-medium text-slate-700">
+                          {isReduce ? "Quantity to reduce" : "Quantity"}
+                        </label>
                         <Input
                           id="add-stock-qty"
                           inputMode="numeric"
@@ -484,7 +563,12 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
                           }}
                           className="mt-1 h-11 text-base sm:text-sm tabular-nums"
                         />
-                        {!tracked ? (
+                        {isReduce ? (
+                          <p className="mt-1.5 text-[11px] text-slate-500">
+                            Max reducible in {bin.warehouseName}: <span className="font-semibold text-slate-700 tabular-nums">{n(maxReducible)}</span>
+                            {tracked ? " · retires unit codes automatically" : ""}
+                          </p>
+                        ) : !tracked ? (
                           <p className="mt-1.5 text-[11px] text-slate-500">
                             This product has no unit codes yet — it is added to the count without codes.
                             Give codes to the whole bin with a stock audit.
@@ -505,13 +589,13 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
                         value={reason}
                         maxLength={REASON_MAX}
                         autoComplete="off"
-                        placeholder="e.g. found in godown"
+                        placeholder={isReduce ? "e.g. count correction or damaged" : "e.g. found in godown"}
                         disabled={submitting || inactive}
                         onChange={(e) => setReason(e.target.value)}
                         className="mt-1 h-11 text-base sm:text-sm"
                       />
                       <div className="mt-1.5 flex flex-wrap gap-1.5">
-                        {REASON_EXAMPLES.map((r) => (
+                        {(isReduce ? REDUCE_REASON_EXAMPLES : ADD_REASON_EXAMPLES).map((r) => (
                           <button
                             key={r}
                             type="button"
@@ -534,7 +618,11 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
 
                     {preview && (
                       <p
-                        className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 tabular-nums break-words"
+                        className={`rounded-lg border px-3 py-2 text-xs font-medium tabular-nums break-words ${
+                          isReduce
+                            ? "border-rose-200 bg-rose-50 text-rose-800"
+                            : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        }`}
                         aria-live="polite"
                       >
                         {preview}
@@ -566,14 +654,22 @@ export function AddStockSheet({ open, product, onClose, onAdded }: Props) {
               <Button type="button" variant="outline" onClick={onClose} disabled={submitting} className="flex-1 min-h-[44px]">
                 Cancel
               </Button>
-              <Button type="submit" disabled={!canSubmit} className="flex-1 min-h-[44px]">
+              <Button
+                type="submit"
+                disabled={!canSubmit}
+                className={`flex-1 min-h-[44px] ${
+                  isReduce ? "bg-rose-600 hover:bg-rose-700 text-white" : ""
+                }`}
+              >
                 {submitting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                    <span className="sr-only">Adding…</span>
+                    <span className="sr-only">Saving…</span>
                   </>
                 ) : qtyOk ? (
-                  `Add ${n(qty)}`
+                  isReduce ? `Reduce ${n(qty)}` : `Add ${n(qty)}`
+                ) : isReduce ? (
+                  "Reduce"
                 ) : (
                   "Add"
                 )}

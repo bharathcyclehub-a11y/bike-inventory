@@ -101,7 +101,35 @@ export async function POST(req: NextRequest) {
         ? vendorBrands[0].brandId
         : activeBrands.find((b) => vendorText.includes(b.name.trim().toLowerCase()))?.id || null;
 
-    const inferCategoryId = (itemName: string): string | null => {
+    const inferCategoryId = (itemName: string, hsn?: string | null): string | null => {
+      const hsnClean = (hsn || "").trim();
+      const isNonCycleHsn = Boolean(hsnClean && !hsnClean.startsWith("8712"));
+      const lowerName = itemName.toLowerCase();
+      const isSpareOrPartText =
+        /\b(sprocket|cassette|lever|shifter|derailleur|brake|caliper|rotor|chain|freewheel|hub|crank|bottom bracket|pedal|saddle|grip|cable|housing|bearing|axle|cone|spoke|nipple|rim|tyre|tire|tube|helmet|glove|lock|light|bell|pump|kickstand|stand|mudguard|fender|carrier|bottle|cage|oil|lube|lubricant|grease|tool|toolkit|basket|reflector|goggle|spare)\b/i.test(
+          lowerName
+        );
+
+      if (isNonCycleHsn || isSpareOrPartText) {
+        const isAccessory =
+          /\b(helmet|glove|lock|light|bell|pump|bottle|cage|carrier|basket|reflector|goggle|accessor)\b/i.test(
+            lowerName
+          );
+        const preferredNames = isAccessory
+          ? ["accessories", "goggles", "spares"]
+          : ["spares", "accessories"];
+        for (const pref of preferredNames) {
+          const hit = activeCategories.find((c) => c.name.trim().toLowerCase() === pref);
+          if (hit) return hit.id;
+        }
+        const partial = activeCategories.find((c) => {
+          const cn = c.name.trim().toLowerCase();
+          return cn.length >= 3 && (cn.includes("spare") || cn.includes("accessor")) && lowerName.includes(cn);
+        });
+        if (partial) return partial.id;
+        return null;
+      }
+
       const sizeMatch = itemName.match(
         /(?:^|[^0-9.])(10|12|14|16|18|20|22|24|26|27\.5|28|29|700c?)(?=[^0-9.]|$)/i
       );
@@ -114,7 +142,6 @@ export async function POST(req: NextRequest) {
         );
         if (prefixCat) return prefixCat.id;
       }
-      const lowerName = itemName.toLowerCase();
       return (
         activeCategories.find((c) => {
           const cn = c.name.trim().toLowerCase();
@@ -137,8 +164,9 @@ export async function POST(req: NextRequest) {
         matchedProductName: match?.matchedProductName || null,
         matchedProductSku: match?.matchedProductSku || null,
         matchStatus: match?.matchStatus ?? "new",
+        remembered: Boolean(match?.remembered),
         brandId: itemBrandId,
-        categoryId: isNew ? inferCategoryId(li.name || "") : null,
+        categoryId: isNew ? inferCategoryId(li.name || "", li.hsn) : null,
       };
     });
 

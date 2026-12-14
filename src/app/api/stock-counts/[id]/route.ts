@@ -11,6 +11,7 @@ import { logActivity } from "@/lib/activity-log";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { syncBinStock } from "@/lib/units";
 import { getBinQtyMap } from "@/lib/units/bin-qty";
+import { reconcileActiveAuditItems, resolveLiveQtyByItem } from "@/lib/stock-counts/reconcile";
 import { applyBinCountLine } from "../_lib/apply-bin-line";
 import { assignBinToCountedProducts } from "../_lib/assign-product-bin";
 import { createLogger } from "@/lib/logger";
@@ -120,7 +121,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
                 nonAssemblable: true,
               },
             },
-            savedBy: { select: { name: true } },
+            startedBy: { select: { id: true, name: true } },
+            savedBy: { select: { id: true, name: true } },
           },
           orderBy: { bin: { code: "asc" } },
         },
@@ -149,12 +151,36 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
     if (!stockCount) return errorResponse("Stock count not found", 404);
 
-    const countedItems = stockCount.items.filter((i) => i.countedQty !== null).length;
-    const positiveItems = stockCount.items.filter((i) => (i.countedQty ?? 0) > 0).length;
-    const zeroItems = stockCount.items.filter((i) => i.countedQty === 0).length;
-    const totalCountedUnits = stockCount.items.reduce((sum, i) => sum + (i.countedQty || 0), 0);
-    const totalVariance = stockCount.items.reduce((sum, i) => sum + (i.variance || 0), 0);
-    const itemsWithVariance = stockCount.items.filter((i) => i.variance !== null && i.variance !== 0).length;
+    const isHistorical = stockCount.status === "APPROVED" || stockCount.status === "REJECTED";
+    const liveQtyByItem = !isHistorical
+      ? await resolveLiveQtyByItem(stockCount.items, {
+          warehouseId: stockCount.warehouseId,
+          storeId: stockCount.storeId,
+          binId: stockCount.binId,
+        })
+      : null;
+
+    const enrichedItems = stockCount.items.map((i) => {
+      const liveQty = liveQtyByItem ? (liveQtyByItem.get(i.id) ?? 0) : undefined;
+      const effectiveVariance =
+        !isHistorical && liveQty !== undefined && i.countedQty !== null
+          ? i.countedQty - liveQty
+          : i.variance;
+      return {
+        ...i,
+        ...(liveQty !== undefined ? { liveQty } : {}),
+        reconciledVariance: effectiveVariance,
+      };
+    });
+
+    const countedItems = enrichedItems.filter((i) => i.countedQty !== null).length;
+    const positiveItems = enrichedItems.filter((i) => (i.countedQty ?? 0) > 0).length;
+    const zeroItems = enrichedItems.filter((i) => i.countedQty === 0).length;
+    const totalCountedUnits = enrichedItems.reduce((sum, i) => sum + (i.countedQty || 0), 0);
+    const totalVariance = enrichedItems.reduce((sum, i) => sum + (i.reconciledVariance || 0), 0);
+    const itemsWithVariance = enrichedItems.filter(
+      (i) => i.reconciledVariance !== null && i.reconciledVariance !== 0
+    ).length;
 
     const totalBins = stockCount.stockCountBins.length;
     const savedBins = stockCount.stockCountBins.filter((b) => b.status === "SAVED").length;
@@ -202,6 +228,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
     return successResponse({
       ...stockCount,
+      items: enrichedItems,
+      isHistorical,
       canParticipate,
       canReviewThisAudit,
       stockCountBins: enrichedBins,
@@ -256,6 +284,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       include: {
         stockCountBins: {
           include: {
+            startedBy: { select: { name: true } },
             bin: {
               select: {
                 id: true,
@@ -517,14 +546,28 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       if (data.status === "COMPLETED") {
         updateData.completedAt = new Date();
 
-        // Multi-bin audit: require at least 1 saved bin. Any untouched / unsaved bins are pruned
-        // from this audit on submission so partial bin counts (e.g. auditing 1 or 2 racks today)
-        // can be submitted and applied cleanly without touching or zeroing unvisited bins.
+        // Multi-bin audit: require at least 1 saved bin, and refuse submission if ANY other bin is still
+        // actively IN_PROGRESS (teammates counting) so nobody's unsaved scans are wiped.
         if (isMultiBin) {
           const allBins = await tx.stockCountBin.findMany({
             where: { stockCountId: id },
-            select: { id: true, binId: true, status: true },
+            select: {
+              id: true,
+              binId: true,
+              status: true,
+              bin: { select: { code: true } },
+              startedBy: { select: { name: true } },
+            },
           });
+          const inProgressBins = allBins.filter((b) => b.status === "IN_PROGRESS");
+          if (inProgressBins.length > 0) {
+            const labels = inProgressBins
+              .map((b) => `${b.bin.code}${b.startedBy?.name ? ` (${b.startedBy.name})` : ""}`)
+              .join(", ");
+            throw new Error(
+              `Cannot submit audit yet — ${labels} ${inProgressBins.length === 1 ? "is" : "are"} still being counted. Save or Clear active bin(s) first.`
+            );
+          }
           const savedBinRows = allBins.filter((b) => b.status === "SAVED");
           if (savedBinRows.length === 0) {
             throw new Error(
@@ -564,6 +607,14 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         if (uncountedItems > 0) {
           throw new Error(`${uncountedItems} item${uncountedItems > 1 ? "s" : ""} not yet counted. Count all items, or record 0 for the rest, before completing.`);
         }
+
+        // Reconcile mid-audit sales, transfers, and bin movements before submitting for approval.
+        await reconcileActiveAuditItems(tx, id, {
+          warehouseId: existing.warehouseId,
+          storeId: existing.storeId,
+          binId: existing.binId,
+          status: existing.status,
+        });
       }
       if (data.status === "APPROVED") {
         updateData.approvedById = user.id;
@@ -629,7 +680,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
               summary.zeroLines += 1;
               summary.writtenOff += live;
             }
-            if (live !== item.systemQty) {
+            if (live !== item.systemQty || delta !== item.variance) {
               log.warn("stale line applied against live stock", {
                 stockCountId: id,
                 binId: target.binId,
@@ -637,6 +688,10 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
                 snapshot: item.systemQty,
                 live,
                 counted,
+              });
+              await tx.stockCountItem.update({
+                where: { id: item.id },
+                data: { systemQty: live, variance: delta },
               });
             }
 

@@ -22,6 +22,7 @@ import { notifyTransferNeeded } from "@/lib/deliveries/transfer-needed";
 import { APPROVAL_GATED_STATUSES, approvalRefusal, isDeliveryApproved } from "@/lib/approvals/actions/delivery";
 import { createLogger } from "@/lib/logger";
 import { sellDeliveryUnits } from "@/lib/units";
+import { assertDeliveryOutwardReady } from "@/lib/deliveries/qc-gate";
 
 const log = createLogger("deliveries:api");
 
@@ -113,6 +114,11 @@ export async function PUT(req: NextRequest) {
               invoiceNo: delivery.invoiceNo,
             });
             throw new BatchRefusal(`Invoice ${delivery.invoiceNo}: ${approvalRefusal(delivery)}`, 409);
+          }
+
+          const qcGate = await assertDeliveryOutwardReady(tx, delivery.id);
+          if (!qcGate.ready) {
+            throw new BatchRefusal(qcGate.reason ?? `Invoice ${delivery.invoiceNo}: Final QC required`, 409);
           }
 
           const short = await floorShortForDispatch(tx, delivery);

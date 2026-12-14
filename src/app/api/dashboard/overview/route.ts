@@ -1,9 +1,11 @@
 export const dynamic = "force-dynamic";
 
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { getAccess, userCan } from "@/lib/rbac";
+import { getUserSiteScope } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { listPendingApprovals } from "@/lib/approvals/pending";
 import { INBOUND_NOT_APPROVED_WHERE } from "@/lib/inbound/filters";
@@ -90,6 +92,33 @@ export async function GET() {
     // database read that backs the userCan calls below — zero extra queries.
     const access = await getAccess(user.id);
     const isAdmin = access.roleKey === "ADMIN";
+    const scope = getUserSiteScope(user);
+
+    const whScope: Prisma.AssemblyTaskWhereInput = scope.warehouseId
+      ? { warehouseId: scope.warehouseId }
+      : scope.storeId
+        ? { warehouse: { storeId: scope.storeId } }
+        : {};
+    const unitScope: Prisma.InventoryUnitWhereInput = scope.warehouseId
+      ? { warehouseId: scope.warehouseId }
+      : scope.storeId
+        ? { warehouse: { storeId: scope.storeId } }
+        : {};
+    const deliveryScope: Prisma.DeliveryWhereInput = scope.warehouseId
+      ? { warehouseId: scope.warehouseId }
+      : scope.storeId
+        ? { storeId: scope.storeId }
+        : {};
+    const transferScope: Prisma.TransferOrderWhereInput = scope.warehouseId
+      ? { OR: [{ fromWarehouseId: scope.warehouseId }, { toWarehouseId: scope.warehouseId }] }
+      : scope.storeId
+        ? { OR: [{ fromWarehouse: { storeId: scope.storeId } }, { toWarehouse: { storeId: scope.storeId } }] }
+        : {};
+    const auditScope: Prisma.StockCountWhereInput = scope.warehouseId
+      ? { warehouseId: scope.warehouseId }
+      : scope.storeId
+        ? { storeId: scope.storeId }
+        : {};
 
     // One `getAccess` read backs all of these — it is React-`cache`d per request.
     const [
@@ -99,6 +128,7 @@ export async function GET() {
       canInbound,
       canAssemblyView,
       canAssemblyApprove,
+      canCustodian,
       canTransfers,
       canAudit,
       canDeliveries,
@@ -110,6 +140,7 @@ export async function GET() {
       userCan(user.id, "inbound", "view"),
       userCan(user.id, "assembly", "view"),
       userCan(user.id, "assembly", "approve"),
+      userCan(user.id, "custodian", "view"),
       userCan(user.id, "transfers", "view"),
       userCan(user.id, "stock_audit", "view"),
       userCan(user.id, "deliveries", "view"),
@@ -144,6 +175,8 @@ export async function GET() {
       buildsInProgress,
       transfersInTransit,
       auditsInProgress,
+      awaitingCustodianAccept,
+      awaitingDisplayBin,
       outwardsDoneToday,
       buildsDoneToday,
       transfersReceivedToday,
@@ -230,22 +263,19 @@ export async function GET() {
         () =>
           prisma.assemblyTask.groupBy({
             by: ["holdIssue"],
-            where: { status: "ON_HOLD", holdStartedAt: { lt: holdsCutoff } },
+            where: { ...whScope, status: "ON_HOLD", holdStartedAt: { lt: holdsCutoff } },
             _count: { _all: true },
           }),
         [] as Array<{ holdIssue: "CYCLE" | "WORKFLOOR" | null; _count: { _all: number } }>
       ),
-      // A short outward is one that should be holding its floor's stock and is not. Holding is
-      // all-or-nothing (plan 1609, T5), so a null `stockReservedAt` in a pre-dispatch status IS
-      // the shortage — there is nothing to re-derive line by line. A Dummy (no warehouse) is
-      // excluded: R26a keeps it out of every stock rule.
       when(
         canDeliveries,
         () =>
           prisma.delivery.count({
             where: {
+              ...deliveryScope,
               status: { in: [...PRE_DISPATCH_STATUSES] },
-              warehouseId: { not: null },
+              warehouseId: scope.warehouseId ?? { not: null },
               stockReservedAt: null,
             },
           }),
@@ -253,13 +283,12 @@ export async function GET() {
       ),
 
       // ── In progress ──────────────────────────────────────────────────────────────────
-      // ★ builds open: units a starred outward has reserved that still owe somebody a build.
-      // Non-assemblable units are excluded — they are reserved but nobody is building them.
       when(
         canAssemblyView,
         () =>
           prisma.inventoryUnit.count({
             where: {
+              ...unitScope,
               reservedForDeliveryId: { not: null },
               status: { in: LIVE_UNIT_STATUSES },
               nonAssemblable: false,
@@ -270,17 +299,41 @@ export async function GET() {
       ),
       when(
         canAssemblyView,
-        () => prisma.assemblyTask.count({ where: { status: "IN_PROGRESS" } }),
+        () => prisma.assemblyTask.count({ where: { ...whScope, status: "IN_PROGRESS" } }),
         0
       ),
       when(
         canTransfers,
-        () => prisma.transferOrder.count({ where: { status: "IN_TRANSIT" } }),
+        () => prisma.transferOrder.count({ where: { ...transferScope, status: "IN_TRANSIT" } }),
         0
       ),
       when(
         canAudit,
-        () => prisma.stockCount.count({ where: { status: "IN_PROGRESS" } }),
+        () => prisma.stockCount.count({ where: { ...auditScope, status: "IN_PROGRESS" } }),
+        0
+      ),
+      when(
+        canCustodian,
+        () =>
+          prisma.assemblyTask.count({
+            where: { ...whScope, activityType: "ASSEMBLY", status: "COMPLETED", custodianAcceptedAt: null },
+          }),
+        0
+      ),
+      when(
+        canCustodian,
+        () =>
+          prisma.assemblyTask.count({
+            where: {
+              ...whScope,
+              activityType: "DISPLAY_PREP",
+              status: "COMPLETED",
+              unit: {
+                status: { in: ["ASSEMBLED", "PUT_AWAY"] },
+                OR: [{ binId: null }, { bin: { isDisplayBin: false } }],
+              },
+            },
+          }),
         0
       ),
 
@@ -290,6 +343,7 @@ export async function GET() {
         () =>
           prisma.delivery.count({
             where: {
+              ...deliveryScope,
               status: { in: ["DELIVERED", "WALK_OUT"] },
               deliveredAt: { gte: dayStart, lte: dayEnd },
             },
@@ -300,7 +354,7 @@ export async function GET() {
         canAssemblyView,
         () =>
           prisma.assemblyTask.count({
-            where: { status: "COMPLETED", completedAt: { gte: dayStart, lte: dayEnd } },
+            where: { ...whScope, status: "COMPLETED", completedAt: { gte: dayStart, lte: dayEnd } },
           }),
         0
       ),
@@ -308,7 +362,7 @@ export async function GET() {
         canTransfers,
         () =>
           prisma.transferOrder.count({
-            where: { status: "RECEIVED", receivedAt: { gte: dayStart, lte: dayEnd } },
+            where: { ...transferScope, status: "RECEIVED", receivedAt: { gte: dayStart, lte: dayEnd } },
           }),
         0
       ),
@@ -326,19 +380,24 @@ export async function GET() {
       // `assembled_at` set / null — so this row and /stock/condition can never disagree.
       when(
         canStock,
-        () =>
-          prisma.$queryRaw<
+        () => {
+          const siteSql = scope.warehouseId
+            ? Prisma.sql`AND u.warehouse_id = ${scope.warehouseId}`
+            : scope.storeId
+              ? Prisma.sql`AND w."storeId" = ${scope.storeId}`
+              : Prisma.empty;
+          return prisma.$queryRaw<
             [{ assembled: number; unassembled: number; no_assembly: number; oldest: Date | null }]
           >`
             SELECT COUNT(*) FILTER (WHERE NOT u.non_assemblable AND u.assembled_at IS NOT NULL)::int AS assembled,
                    COUNT(*) FILTER (WHERE NOT u.non_assemblable AND u.assembled_at IS NULL)::int     AS unassembled,
                    COUNT(*) FILTER (WHERE u.non_assemblable)::int                                    AS no_assembly,
-                   -- "createdAt" is quoted camelCase: InventoryUnit.createdAt carries no @map,
-                   -- unlike its snake_cased neighbours. Unquoted it folds to created_at and 500s.
-                   MIN(u."createdAt") FILTER (WHERE NOT u.non_assemblable AND u.assembled_at IS NULL) AS oldest
+                   MIN(u.received_at) FILTER (WHERE NOT u.non_assemblable AND u.assembled_at IS NULL) AS oldest
             FROM inventory_units u
-            WHERE u.status::text = ANY(${LIVE})
-          `,
+            JOIN "Warehouse" w ON w.id = u.warehouse_id
+            WHERE u.status::text = ANY(${LIVE}) ${siteSql}
+          `;
+        },
         [{ assembled: 0, unassembled: 0, no_assembly: 0, oldest: null }] as [
           { assembled: number; unassembled: number; no_assembly: number; oldest: Date | null },
         ]
@@ -435,7 +494,7 @@ export async function GET() {
           label: `On hold > ${hours.holds} h · cycle`,
           value: cycle,
           format: "count",
-          href: "/assembly?tab=tasks",
+          href: "/assembly?tab=on-hold",
           tone: cycle > 0 ? "warn" : "good",
         },
         {
@@ -443,7 +502,7 @@ export async function GET() {
           label: `On hold > ${hours.holds} h · workfloor`,
           value: workfloor,
           format: "count",
-          href: "/assembly?tab=tasks",
+          href: "/assembly?tab=on-hold",
           tone: workfloor > 0 ? "warn" : "good",
         }
       );
@@ -453,7 +512,7 @@ export async function GET() {
           label: `On hold > ${hours.holds} h · no issue recorded`,
           value: legacy,
           format: "count",
-          href: "/assembly?tab=tasks",
+          href: "/assembly?tab=on-hold",
           tone: "warn",
           hint: "Held before the two-option hold",
         });
@@ -480,7 +539,7 @@ export async function GET() {
           label: "★ builds open",
           value: starBuildsOpen,
           format: "count",
-          href: "/assembly?tab=awaiting",
+          href: canAssemblyApprove ? "/assembly?tab=awaiting" : "/assembly?tab=mine",
           tone: "neutral",
         },
         {
@@ -488,8 +547,28 @@ export async function GET() {
           label: "Builds in progress",
           value: buildsInProgress,
           format: "count",
-          href: "/assembly?tab=tasks",
+          href: canAssemblyApprove ? "/assembly?tab=assigned" : "/assembly?tab=mine",
           tone: "neutral",
+        }
+      );
+    }
+    if (canCustodian) {
+      progressCards.push(
+        {
+          key: "awaitingCustodianAccept",
+          label: "Awaiting Store Staff accept",
+          value: awaitingCustodianAccept,
+          format: "count",
+          href: "/assembly?tab=store-staff",
+          tone: awaitingCustodianAccept > 0 ? "warn" : "neutral",
+        },
+        {
+          key: "awaitingDisplayBin",
+          label: "Awaiting Display Bin move",
+          value: awaitingDisplayBin,
+          format: "count",
+          href: "/assembly?tab=store-staff",
+          tone: awaitingDisplayBin > 0 ? "warn" : "neutral",
         }
       );
     }
@@ -533,7 +612,7 @@ export async function GET() {
         label: "Builds completed",
         value: buildsDoneToday,
         format: "count",
-        href: "/assembly?tab=tasks",
+        href: canAssemblyApprove ? "/assembly?tab=assigned" : "/assembly?tab=mine",
         tone: "good",
       });
     }

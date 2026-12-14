@@ -453,8 +453,8 @@ export function ZohoImportFlow({ canFetch, onImported }: ZohoImportFlowProps) {
         <button
           onClick={openPanel}
           disabled={isBusy}
-          className="flex items-center gap-1 bg-slate-700 text-white px-3 min-h-[44px] rounded-lg text-xs font-medium disabled:opacity-50"
-          title="Fetch deliveries from Zoho"
+          className="flex items-center gap-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 px-2.5 h-9 rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer transition-colors"
+          title="Backup: manually fetch missed invoices from Zoho"
         >
           {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cloud className="h-3.5 w-3.5" />}
           Fetch

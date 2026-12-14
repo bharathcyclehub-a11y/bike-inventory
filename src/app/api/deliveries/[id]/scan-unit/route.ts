@@ -7,6 +7,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { classifyInvoiceLine } from "@/lib/deliveries/item-class";
+import { normalizeBarcodeInput, serialLookupCandidates, serialsMatchForSku } from "@/lib/deliveries/serial-match";
 import { LIVE_UNIT_STATUSES } from "@/lib/units";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
@@ -29,6 +30,7 @@ async function computeManifest(deliveryId: string, userId: string) {
         id: true,
         invoiceNo: true,
         status: true,
+        storeId: true,
         warehouseId: true,
         hasBoxPiece: true,
         serialVerifiedAt: true,
@@ -60,22 +62,45 @@ async function computeManifest(deliveryId: string, userId: string) {
 
   if (!delivery) return null;
 
+  // Resolve missing floor warehouseId on open deliveries so manifest & scan-unit never read 0 floor stock.
+  let effectiveWarehouseId = delivery.warehouseId;
+  let effectiveWarehouse = delivery.warehouse;
+  if (!effectiveWarehouseId) {
+    const fallbackWh = await prisma.warehouse.findFirst({
+      where: {
+        isActive: true,
+        kind: "FLOOR",
+        ...(delivery.storeId ? { storeId: delivery.storeId } : { isPrimary: true }),
+      },
+      select: { id: true, name: true, storeId: true },
+      orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }],
+    });
+    if (fallbackWh) {
+      effectiveWarehouseId = fallbackWh.id;
+      effectiveWarehouse = fallbackWh;
+      await prisma.delivery.update({
+        where: { id: delivery.id },
+        data: { warehouseId: fallbackWh.id, ...(delivery.storeId ? {} : { storeId: fallbackWh.storeId }) },
+      });
+    }
+  }
+
   const rawLines = Array.isArray(delivery.lineItems) ? (delivery.lineItems as RawInvoiceLine[]) : [];
   const skus = [...new Set(rawLines.map((l) => (l.sku ?? "").trim()).filter(Boolean))];
   const products = skus.length
     ? await prisma.product.findMany({
-        where: { sku: { in: skus } },
+        where: { OR: skus.map((sku) => ({ sku: { equals: sku, mode: "insensitive" } })) },
         select: { id: true, sku: true, name: true, bin: { select: { code: true } } },
       })
     : [];
-  const productBySku = new Map(products.map((p) => [p.sku, p]));
+  const productBySku = new Map(products.map((p) => [p.sku.toLowerCase(), p]));
 
   const productIds = products.map((p) => p.id);
-  const floorUnits =
-    delivery.warehouseId && productIds.length > 0
-      ? await prisma.inventoryUnit.findMany({
+  const [floorUnits, floorStockLevels, godownCounts] = await Promise.all([
+    effectiveWarehouseId && productIds.length > 0
+      ? prisma.inventoryUnit.findMany({
           where: {
-            warehouseId: delivery.warehouseId,
+            warehouseId: effectiveWarehouseId,
             productId: { in: productIds },
             status: { in: LIVE_UNIT_STATUSES },
             OR: [{ reservedForDeliveryId: null }, { reservedForDeliveryId: delivery.id }],
@@ -92,16 +117,19 @@ async function computeManifest(deliveryId: string, userId: string) {
           },
           orderBy: [{ reservedForDeliveryId: "asc" }, { assembledAt: "desc" }, { unitCode: "asc" }],
         })
-      : [];
-
-  // Also check if any short product sits in a Godown of the same store so UI shows "Available in Godown"
-  const godownCounts =
-    delivery.warehouse?.storeId && productIds.length > 0
-      ? await prisma.stockLevel.findMany({
+      : Promise.resolve([]),
+    effectiveWarehouseId && productIds.length > 0
+      ? prisma.stockLevel.findMany({
+          where: { warehouseId: effectiveWarehouseId, productId: { in: productIds } },
+          select: { productId: true, quantity: true, reservedQuantity: true },
+        })
+      : Promise.resolve([]),
+    effectiveWarehouse?.storeId && productIds.length > 0
+      ? prisma.stockLevel.findMany({
           where: {
             productId: { in: productIds },
-            warehouseId: { not: delivery.warehouseId ?? undefined },
-            warehouse: { isActive: true, storeId: delivery.warehouse.storeId, kind: "GODOWN" },
+            warehouseId: { not: effectiveWarehouseId ?? undefined },
+            warehouse: { isActive: true, storeId: effectiveWarehouse.storeId, kind: "GODOWN" },
             quantity: { gt: 0 },
           },
           select: {
@@ -111,13 +139,18 @@ async function computeManifest(deliveryId: string, userId: string) {
             warehouse: { select: { id: true, name: true } },
           },
         })
-      : [];
+      : Promise.resolve([]),
+  ]);
+  const floorStockByProd = new Map(floorStockLevels.map((s) => [s.productId, s]));
 
   const lines = rawLines.map((raw, idx) => {
     const sku = (raw.sku ?? "").trim();
     const qty = Math.max(1, Number(raw.quantity ?? 1));
     const cls = classifyInvoiceLine({ name: raw.name, sku });
-    const prod = sku ? productBySku.get(sku) ?? null : null;
+    const prod = sku ? productBySku.get(sku.toLowerCase()) ?? null : null;
+    const floorLevel = prod ? floorStockByProd.get(prod.id) ?? null : null;
+    const floorStockQty = floorLevel?.quantity ?? 0;
+    const floorStockUsable = Math.max(0, floorStockQty - (floorLevel?.reservedQuantity ?? 0));
     const unitsForProd = prod ? floorUnits.filter((u) => u.productId === prod.id) : [];
     const reservedForProd = prod ? delivery.reservedUnits.filter((u) => u.productId === prod.id) : [];
     const billedSerials = [
@@ -137,6 +170,11 @@ async function computeManifest(deliveryId: string, userId: string) {
       cls.requiresFloorStockHold &&
       Boolean(prod) &&
       (unitsForProd.length > 0 || billedSerials.length > 0);
+    const missingFromLocalInventory =
+      cls.requiresFloorStockHold &&
+      Boolean(prod) &&
+      floorStockQty < qty &&
+      unitsForProd.length < qty;
 
     const godowns = prod
       ? godownCounts
@@ -158,6 +196,9 @@ async function computeManifest(deliveryId: string, userId: string) {
       requiresBarcodeScan,
       productId: prod?.id ?? null,
       defaultBinCode: prod?.bin?.code ?? null,
+      floorStockQty,
+      floorStockUsable,
+      missingFromLocalInventory,
       billedSerials,
       floorUnits: unitsForProd.map((u) => ({
         id: u.id,
@@ -183,14 +224,17 @@ async function computeManifest(deliveryId: string, userId: string) {
     };
   });
 
+  const bikeLines = lines.filter((l) => l.itemClass === "BICYCLE");
   const holdableLines = lines.filter((l) => l.requiresFloorStockHold && l.productId);
-  const allVerified = holdableLines.length === 0 || holdableLines.every((l) => l.isComplete);
+  const allVerified =
+    (holdableLines.length === 0 || holdableLines.every((l) => l.isComplete)) &&
+    (bikeLines.length === 0 || Boolean(delivery.serialVerifiedAt) || delivery.unitScans.length > 0);
 
   return {
     deliveryId: delivery.id,
     invoiceNo: delivery.invoiceNo,
     status: delivery.status,
-    warehouseName: delivery.warehouse?.name ?? null,
+    warehouseName: effectiveWarehouse?.name ?? null,
     hasBoxPiece: delivery.hasBoxPiece,
     serialVerifiedAt: delivery.serialVerifiedAt,
     canApprove,
@@ -253,6 +297,7 @@ export async function POST(
         id: true,
         invoiceNo: true,
         status: true,
+        storeId: true,
         warehouseId: true,
         lineItems: true,
         warehouse: { select: { id: true, name: true } },
@@ -281,6 +326,7 @@ export async function POST(
             serialVerifiedAt: null,
             serialVerifiedById: null,
             hasBoxPiece: remainingBox > 0,
+            ...(remainingBox === 0 ? { boxPieceApprovedAt: null, boxPieceApprovedById: null } : {}),
           },
         });
       });
@@ -289,8 +335,18 @@ export async function POST(
     }
 
     if (input.action === "check_non_serial") {
-      const prod = await prisma.product.findUnique({
-        where: { sku: input.sku },
+      const rawLines = Array.isArray(delivery.lineItems) ? (delivery.lineItems as RawInvoiceLine[]) : [];
+      const matchingLines = rawLines.filter(
+        (l) => (l.sku ?? "").trim().toLowerCase() === input.sku.trim().toLowerCase()
+      );
+      if (matchingLines.length === 0) {
+        return errorResponse(`SKU "${input.sku}" is not on invoice ${delivery.invoiceNo}.`, 400);
+      }
+      const maxInvoicedQty = matchingLines.reduce((sum, l) => sum + Math.max(1, Number(l.quantity ?? 1)), 0);
+      const checkedQty = Math.min(input.quantity, maxInvoicedQty);
+
+      const prod = await prisma.product.findFirst({
+        where: { sku: { equals: input.sku.trim(), mode: "insensitive" } },
         select: { id: true, sku: true, name: true, binId: true },
       });
       if (!prod) return errorResponse(`SKU "${input.sku}" not found in Stock.`, 404);
@@ -298,12 +354,12 @@ export async function POST(
       const scanKey = `QTY:${prod.sku}`;
       await prisma.deliveryUnitScan.upsert({
         where: { deliveryId_scannedSerial: { deliveryId: id, scannedSerial: scanKey } },
-        update: { quantity: input.quantity, scannedById: user.id, scannedAt: new Date() },
+        update: { quantity: checkedQty, scannedById: user.id, scannedAt: new Date() },
         create: {
           deliveryId: id,
           productId: prod.id,
           sku: prod.sku,
-          quantity: input.quantity,
+          quantity: checkedQty,
           scannedSerial: scanKey,
           fromBinId: prod.binId,
           isBoxPiece: false,
@@ -323,13 +379,47 @@ export async function POST(
     }
 
     // `action === "scan"`: verify exact Cycle ID barcode
-    let cleanCode = input.barcode.trim();
-    if (cleanCode.toUpperCase().startsWith("UNIT:")) {
-      cleanCode = cleanCode.slice(5).trim();
+    const cleanCode = normalizeBarcodeInput(input.barcode);
+
+    // Ensure delivery has a resolved floor warehouse
+    let activeWarehouseId = delivery.warehouseId;
+    let activeWarehouseName = delivery.warehouse?.name ?? null;
+    if (!activeWarehouseId) {
+      const fallbackWh = await prisma.warehouse.findFirst({
+        where: {
+          isActive: true,
+          kind: "FLOOR",
+          ...(delivery.storeId ? { storeId: delivery.storeId } : { isPrimary: true }),
+        },
+        select: { id: true, name: true, storeId: true },
+        orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }],
+      });
+      if (fallbackWh) {
+        activeWarehouseId = fallbackWh.id;
+        activeWarehouseName = fallbackWh.name;
+        await prisma.delivery.update({
+          where: { id },
+          data: { warehouseId: fallbackWh.id, ...(delivery.storeId ? {} : { storeId: fallbackWh.storeId }) },
+        });
+      }
+    }
+
+    const rawLines = Array.isArray(delivery.lineItems) ? (delivery.lineItems as RawInvoiceLine[]) : [];
+    const scanCandidates = new Set<string>([cleanCode]);
+    for (const line of rawLines) {
+      if (line.sku) {
+        for (const cand of serialLookupCandidates(cleanCode, line.sku)) {
+          scanCandidates.add(cand);
+        }
+      }
     }
 
     const unit = await prisma.inventoryUnit.findFirst({
-      where: { unitCode: { equals: cleanCode, mode: "insensitive" } },
+      where: {
+        OR: Array.from(scanCandidates).map((code) => ({
+          unitCode: { equals: code, mode: "insensitive" as const },
+        })),
+      },
       select: {
         id: true,
         unitCode: true,
@@ -337,9 +427,11 @@ export async function POST(
         warehouseId: true,
         binId: true,
         status: true,
+        saleInvoiceNo: true,
         assembledAt: true,
         nonAssemblable: true,
         reservedForDeliveryId: true,
+        reservedForDelivery: { select: { id: true, invoiceNo: true, customerName: true, status: true } },
         warehouse: { select: { name: true, kind: true } },
         bin: { select: { code: true } },
         product: { select: { id: true, name: true, sku: true } },
@@ -347,8 +439,18 @@ export async function POST(
     });
 
     if (!unit) {
+      const matchedBilledLine = rawLines.find((l) =>
+        (l.serialNumbers ?? []).some((sn) => serialsMatchForSku(sn, cleanCode, l.sku))
+      );
+      if (matchedBilledLine) {
+        const floorName = delivery.warehouse?.name ?? "this showroom";
+        return errorResponse(
+          `Barcode "${cleanCode}" (${matchedBilledLine.sku || "item"} · ${matchedBilledLine.name || "cycle"}) is on invoice ${delivery.invoiceNo}, but is NOT in local Inventory yet (0 on ${floorName}). Receive it via Inward or add/audit the cycle in Stock / Temp Stock Entry first, then scan again.`,
+          409
+        );
+      }
       return errorResponse(
-        `Cycle barcode "${cleanCode}" not found in Inventory. Check the frame barcode sticker.`,
+        `Cycle barcode "${cleanCode}" not found in Inventory. Check the frame barcode sticker, or add/receive the cycle in Stock first.`,
         404
       );
     }
@@ -360,28 +462,50 @@ export async function POST(
       );
     }
 
+    if (unit.status === "SOLD") {
+      return errorResponse(
+        `Cycle ${unit.unitCode} is already SOLD${unit.saleInvoiceNo ? ` (Invoice ${unit.saleInvoiceNo})` : ""} and cannot be handed over again.`,
+        409
+      );
+    }
+
+    if (unit.status === "RESET" || unit.status === "LOST") {
+      return errorResponse(
+        `Cycle ${unit.unitCode} is currently marked ${unit.status} in stock. Re-induct it via Stock / Stock Audit first so inventory stays accurate.`,
+        409
+      );
+    }
+
     if (!(LIVE_UNIT_STATUSES as readonly string[]).includes(unit.status)) {
       return errorResponse(
-        `Cycle ${unit.unitCode} is already ${unit.status.toLowerCase()} and cannot be handed over.`,
+        `Cycle ${unit.unitCode} is currently ${unit.status.toLowerCase()} and cannot be handed over.`,
         409
       );
     }
 
-    if (delivery.warehouseId && unit.warehouseId !== delivery.warehouseId) {
+    if (activeWarehouseId && unit.warehouseId !== activeWarehouseId) {
       return errorResponse(
-        `Cycle ${unit.unitCode} is currently in ${unit.warehouse.name} (${unit.warehouse.kind === "GODOWN" ? "Godown" : "other store"}), not ${delivery.warehouse?.name ?? "this Showroom"}. Use Stock Transfer first!`,
+        `Cycle ${unit.unitCode} is currently in ${unit.warehouse.name} (${unit.warehouse.kind === "GODOWN" ? "Godown" : "other store"}), not ${activeWarehouseName ?? "this Showroom"}. Use Stock Transfer first!`,
         409
       );
     }
 
+    let clearStaleReservation = false;
     if (unit.reservedForDeliveryId && unit.reservedForDeliveryId !== delivery.id) {
-      return errorResponse(
-        `Cycle ${unit.unitCode} is reserved for another customer order and cannot be picked here.`,
-        409
-      );
+      const otherStatus = unit.reservedForDelivery?.status;
+      if (otherStatus && ["DELIVERED", "WALK_OUT", "CANCELLED"].includes(otherStatus)) {
+        clearStaleReservation = true;
+      } else {
+        const ref = unit.reservedForDelivery?.invoiceNo
+          ? ` (${unit.reservedForDelivery.invoiceNo}${unit.reservedForDelivery.customerName ? ` · ${unit.reservedForDelivery.customerName}` : ""})`
+          : "";
+        return errorResponse(
+          `Cycle ${unit.unitCode} is reserved for another active order${ref} and cannot be picked here.`,
+          409
+        );
+      }
     }
 
-    const rawLines = Array.isArray(delivery.lineItems) ? (delivery.lineItems as RawInvoiceLine[]) : [];
     const matchingLines = rawLines.filter(
       (l) => (l.sku ?? "").trim().toUpperCase() === unit.product.sku.toUpperCase()
     );
@@ -426,58 +550,77 @@ export async function POST(
     let billedSerialMatched: string | null = null;
     let swappedByManagerId: string | null = null;
     let swapReason: string | null = null;
+    let legacySerialReconciled = false;
 
     if (billedSerialsForSku.length > 0) {
-      const exactHit = billedSerialsForSku.find(
-        (sn) => sn.toUpperCase() === unit.unitCode.toUpperCase()
+      const exactHit = billedSerialsForSku.find((sn) =>
+        serialsMatchForSku(sn, unit.unitCode, unit.product.sku)
       );
       if (exactHit) {
         billedSerialMatched = exactHit;
       } else {
         const expectedCode = billedSerialsForSku[0];
+        const expectedCandidates = billedSerialsForSku.flatMap((sn) =>
+          serialLookupCandidates(sn, unit.product.sku)
+        );
         const expectedUnit = await prisma.inventoryUnit.findFirst({
-          where: { unitCode: { equals: expectedCode, mode: "insensitive" } },
+          where: {
+            OR: expectedCandidates.map((code) => ({
+              unitCode: { equals: code, mode: "insensitive" as const },
+            })),
+            ...(activeWarehouseId ? { warehouseId: activeWarehouseId } : {}),
+            status: { in: LIVE_UNIT_STATUSES },
+          },
           select: { unitCode: true, bin: { select: { code: true } } },
         });
-        const canApprove = await userCan(user.id, "deliveries", "approve");
 
-        if (!input.managerOverride) {
-          log.warn("strict serial mismatch blocked", {
-            deliveryId: id,
-            invoiceNo: delivery.invoiceNo,
-            billedSerial: expectedCode,
-            scannedSerial: unit.unitCode,
-          });
-          return NextResponse.json(
-            {
-              success: false,
-              error: `Serial Mismatch! Invoice ${delivery.invoiceNo} billed ${expectedCode}${
-                expectedUnit?.bin?.code ? ` (in Bin ${expectedUnit.bin.code})` : ""
-              }, but you scanned ${unit.unitCode}${unit.bin?.code ? ` (Bin ${unit.bin.code})` : ""}.`,
-              data: {
-                code: "SERIAL_MISMATCH",
-                mismatch: {
-                  billedSerial: expectedCode,
-                  billedBin: expectedUnit?.bin?.code ?? null,
-                  scannedSerial: unit.unitCode,
-                  scannedBin: unit.bin?.code ?? null,
-                  canApprove,
+        if (!expectedUnit) {
+          // Zoho billed a legacy/untracked serial (not present as a live unit in this showroom),
+          // while staff scanned a real live unit of the exact same SKU on the floor.
+          billedSerialMatched = expectedCode;
+          swapReason = `Zoho serial ${expectedCode} not in local showroom stock — matched physical ${unit.unitCode}`;
+          legacySerialReconciled = true;
+        } else {
+          const canApprove = await userCan(user.id, "deliveries", "approve");
+
+          if (!input.managerOverride) {
+            log.warn("strict serial mismatch blocked", {
+              deliveryId: id,
+              invoiceNo: delivery.invoiceNo,
+              billedSerial: expectedCode,
+              scannedSerial: unit.unitCode,
+            });
+            return NextResponse.json(
+              {
+                success: false,
+                error: `Serial Mismatch! Invoice ${delivery.invoiceNo} billed ${expectedCode}${
+                  expectedUnit.bin?.code ? ` (in Bin ${expectedUnit.bin.code})` : ""
+                }, but you scanned ${unit.unitCode}${unit.bin?.code ? ` (Bin ${unit.bin.code})` : ""}.`,
+                data: {
+                  code: "SERIAL_MISMATCH",
+                  mismatch: {
+                    billedSerial: expectedCode,
+                    billedBin: expectedUnit.bin?.code ?? null,
+                    scannedSerial: unit.unitCode,
+                    scannedBin: unit.bin?.code ?? null,
+                    canApprove,
+                  },
                 },
               },
-            },
-            { status: 409 }
-          );
-        }
+              { status: 409 }
+            );
+          }
 
-        if (!canApprove) {
-          return errorResponse("Only a Manager can approve a serial number swap.", 403);
+          if (!canApprove) {
+            return errorResponse("Only a Manager can approve a serial number swap.", 403);
+          }
+          if (!input.swapReason || input.swapReason.trim().length < 3) {
+            return errorResponse("Enter a reason for swapping the billed serial number.", 400);
+          }
+          billedSerialMatched = expectedCode;
+          swappedByManagerId = user.id;
+          swapReason = input.swapReason.trim();
         }
-        if (!input.swapReason || input.swapReason.trim().length < 3) {
-          return errorResponse("Enter a reason for swapping the billed serial number.", 400);
-        }
-        billedSerialMatched = expectedCode;
-        swappedByManagerId = user.id;
-        swapReason = input.swapReason.trim();
       }
     }
 
@@ -501,6 +644,26 @@ export async function POST(
     const effectiveBoxPiece = !isBuiltOrExempt ? true : Boolean(input.isBoxPiece);
 
     await prisma.$transaction(async (tx) => {
+      if (clearStaleReservation) {
+        await tx.inventoryUnit.update({
+          where: { id: unit.id },
+          data: { reservedForDeliveryId: null, reservedAt: null },
+        });
+      }
+      if (legacySerialReconciled && billedSerialMatched) {
+        await logActivity(tx, {
+          module: "deliveries",
+          action: "legacy_serial_matched",
+          entityType: "Delivery",
+          entityId: id,
+          entityRef: delivery.invoiceNo,
+          fromValue: billedSerialMatched,
+          toValue: unit.unitCode,
+          details: swapReason ?? undefined,
+          userId: user.id,
+          userName: user.name,
+        });
+      }
       if (swappedByManagerId && billedSerialMatched) {
         // Release old reserved unit & reserve the swapped unit
         await tx.inventoryUnit.updateMany({
@@ -554,12 +717,18 @@ export async function POST(
         },
       });
 
-      const boxCount = await tx.deliveryUnitScan.count({
-        where: { deliveryId: id, isBoxPiece: true },
-      });
+      const [boxCount, prevDelivery] = await Promise.all([
+        tx.deliveryUnitScan.count({ where: { deliveryId: id, isBoxPiece: true } }),
+        tx.delivery.findUnique({ where: { id }, select: { hasBoxPiece: true } }),
+      ]);
       await tx.delivery.update({
         where: { id },
-        data: { hasBoxPiece: boxCount > 0 },
+        data: {
+          hasBoxPiece: boxCount > 0,
+          ...(boxCount > 0 && !prevDelivery?.hasBoxPiece
+            ? { boxPieceApprovedAt: null, boxPieceApprovedById: null }
+            : {}),
+        },
       });
     });
 

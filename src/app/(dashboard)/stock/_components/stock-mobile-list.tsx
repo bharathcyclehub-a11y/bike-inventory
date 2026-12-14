@@ -246,7 +246,7 @@ export function StockMobileList({
 
                   {/* Quick Row Actions (when permitted) */}
                   {actions.length > 0 && (
-                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                    <div className={`grid gap-2 pt-0.5 ${actions.length === 1 ? "grid-cols-1" : "grid-cols-2"}`}>
                       {actions.map((act) => (
                         <button
                           key={act.key}

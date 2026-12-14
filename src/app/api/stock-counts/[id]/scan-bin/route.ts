@@ -12,6 +12,7 @@ import {
   summarizeBinRules,
 } from "@/lib/bins/audit-rule-check";
 import { logActivity } from "@/lib/activity-log";
+import { reconcileActiveAuditItems } from "@/lib/stock-counts/reconcile";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:scan-bin");
@@ -59,6 +60,8 @@ export async function POST(
         },
         stockCountBins: {
           include: {
+            startedBy: { select: { id: true, name: true } },
+            savedBy: { select: { id: true, name: true } },
             bin: {
               select: {
                 id: true,
@@ -136,6 +139,8 @@ export async function POST(
       );
     }
 
+    // Multi-person concurrency: any authorized warehouse teammate can open or join
+    // any PENDING / IN_PROGRESS bin, or reopen a SAVED bin to finish/fix counts.
     const warehouseRules = await loadDetailedWarehouseBinRules(prisma, sc.warehouseId);
     const liveRuleSummary = summarizeBinRules(warehouseRules, targetBin.id, targetBin.nonAssemblable);
 
@@ -165,10 +170,22 @@ export async function POST(
           data: {
             status: "IN_PROGRESS",
             startedAt: matchedScBin.startedAt ?? new Date(),
+            startedById: matchedScBin.startedById ?? user.id,
+            savedAt: null,
+            savedById: null,
             ruleSummary: liveRuleSummary,
           },
         });
       }
+
+      // Reconcile this bin's expected systemQty against live physical stock (excluding SOLD,
+      // DELIVERED, EXPECTED, and in-transit units) so mid-audit sales/transfers never appear missing.
+      await reconcileActiveAuditItems(
+        tx,
+        id,
+        { warehouseId: sc.warehouseId, storeId: sc.storeId, binId: sc.binId, status: sc.status },
+        { binId: targetBin.id }
+      );
     });
 
     const [items, misplacedHere, updatedBins] = await Promise.all([

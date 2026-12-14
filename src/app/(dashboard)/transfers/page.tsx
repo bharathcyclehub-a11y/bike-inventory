@@ -1,14 +1,16 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { Suspense, useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowRight,
   AlertTriangle,
   Plus,
   ChevronRight,
   CheckCircle2,
+  Search,
+  X,
 } from "lucide-react";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ErrorBanner } from "@/components/ui/error-banner";
@@ -95,12 +97,36 @@ function sumUnits(order: WorkspaceTransfer): number {
 }
 
 export default function TransfersPage() {
+  return (
+    <Suspense fallback={<SkeletonList count={3} type="card" />}>
+      <TransfersScreen />
+    </Suspense>
+  );
+}
+
+function TransfersScreen() {
   const router = useRouter();
-  const [tab, setTab] = useState<TabKey>("send");
+  const searchParams = useSearchParams();
+  const initialTab = searchParams.get("tab");
+  const hasExplicitTab = initialTab === "send" || initialTab === "receive" || initialTab === "history";
+  const [tab, setTab] = useState<TabKey>(hasExplicitTab ? initialTab : "send");
+  const [search, setSearch] = useState(searchParams.get("q") ?? "");
   const [selectedWhId, setSelectedWhId] = useState<string>("");
   const [data, setData] = useState<WorkspacePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const transferDetailHref = useCallback(
+    (orderId: string) => {
+      const p = new URLSearchParams();
+      if (tab !== "send") p.set("tab", tab);
+      if (search.trim()) p.set("q", search.trim());
+      const qs = p.toString();
+      const back = qs ? `/transfers?${qs}` : "/transfers";
+      return back === "/transfers" ? `/transfers/${orderId}` : `/transfers/${orderId}?returnTo=${encodeURIComponent(back)}`;
+    },
+    [tab, search]
+  );
 
   const loadWorkspace = useCallback(async (whId?: string) => {
     const qs = whId ? `?warehouseId=${encodeURIComponent(whId)}` : "";
@@ -130,7 +156,7 @@ export default function TransfersPage() {
         setData(res.data);
         if (!selectedWhId && res.data.activeWarehouse) {
           setSelectedWhId(res.data.activeWarehouse.id);
-          if (res.data.toSend.length === 0) {
+          if (!hasExplicitTab && res.data.toSend.length === 0) {
             const hasInProgress =
               (res.data.outboundInTransit?.length ?? 0) > 0 ||
               res.data.myRequests.length > 0;
@@ -160,6 +186,31 @@ export default function TransfersPage() {
     return Array.from(map.values());
   }, [data?.outboundInTransit, data?.myRequests]);
 
+  const matchesSearch = useCallback(
+    (o: WorkspaceTransfer) => {
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      const hay = [
+        o.orderNo,
+        o.fromWarehouse?.name ?? "",
+        o.toWarehouse?.name ?? "",
+        o.delivery?.invoiceNo ?? "",
+        o.delivery?.customerName ?? "",
+        ...o.items.map((i) => `${i.product.name} ${i.product.sku}`),
+        ...o.units.map((u) => u.unit.unitCode),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    },
+    [search]
+  );
+
+  const toSendList = useMemo(() => (data?.toSend ?? []).filter(matchesSearch), [data?.toSend, matchesSearch]);
+  const takeInList = useMemo(() => (data?.takeIn ?? []).filter(matchesSearch), [data?.takeIn, matchesSearch]);
+  const filteredInProgress = useMemo(() => inProgressOrders.filter(matchesSearch), [inProgressOrders, matchesSearch]);
+  const filteredHistory = useMemo(() => (data?.history ?? []).filter(matchesSearch), [data?.history, matchesSearch]);
+
   const toSendCount = data?.toSend.length ?? 0;
   const receiveCount = data?.takeIn.length ?? 0;
   const inProgressCount = inProgressOrders.length;
@@ -178,18 +229,29 @@ export default function TransfersPage() {
           Stock Transfer
         </h1>
 
-        {!data?.pinnedWarehouseId && data && data.warehouses.length > 1 && (
-          <LocationPicker
-            compact
-            label="Active location"
-            value={selectedWhId}
-            options={data.warehouses}
-            onChange={(nextId) => {
-              setLoading(true);
-              setSelectedWhId(nextId);
-            }}
-          />
-        )}
+        <div className="flex items-center gap-2">
+          {!data?.pinnedWarehouseId && data && data.warehouses.length > 1 && (
+            <LocationPicker
+              compact
+              label="Active location"
+              value={selectedWhId}
+              options={data.warehouses}
+              onChange={(nextId) => {
+                setLoading(true);
+                setSelectedWhId(nextId);
+              }}
+            />
+          )}
+          {data?.permissions.canCreate !== false && (
+            <Link
+              href="/transfers/new"
+              className="inline-flex h-9 items-center gap-1 rounded-lg bg-[#185ad8] px-3 text-xs font-semibold text-white hover:bg-[#1047b3]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New</span>
+            </Link>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -333,6 +395,28 @@ export default function TransfersPage() {
         </button>
       </div>
 
+      <div className="relative">
+        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search transfer, model, box..."
+          aria-label="Search stock transfers"
+          className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#185ad8] focus:outline-none"
+        />
+        {search && (
+          <button
+            type="button"
+            onClick={() => setSearch("")}
+            aria-label="Clear search"
+            className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
       {loading ? (
         <SkeletonList count={3} type="card" />
       ) : (
@@ -344,23 +428,25 @@ export default function TransfersPage() {
                 Waiting to Send
               </p>
 
-              {toSendCount === 0 ? (
+              {toSendList.length === 0 ? (
                 <div className="rounded-xl border border-slate-200 bg-white py-10 px-4 text-center space-y-1">
                   <p className="text-sm font-semibold text-slate-700">
-                    Nothing queued to send
+                    {search.trim() ? "No transfers match your search" : "Nothing queued to send"}
                   </p>
-                  <p className="text-xs text-slate-500">
-                    Tap + Send Stock below to scan cycle stickers and send directly to another location.
-                  </p>
+                  {!search.trim() && (
+                    <p className="text-xs text-slate-500">
+                      Tap + New above or + Send Stock below to scan cycle stickers and send directly to another location.
+                    </p>
+                  )}
                 </div>
               ) : (
-                data?.toSend.map((order) => {
+                toSendList.map((order) => {
                   const isBalance = Boolean(order.notes?.startsWith("Balance of "));
                   const totalUnits = sumUnits(order);
                   return (
                     <div
                       key={order.id}
-                      onClick={() => router.push(`/transfers/${order.id}`)}
+                      onClick={() => router.push(transferDetailHref(order.id))}
                       className={`relative overflow-hidden rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer active:bg-slate-50 ${
                         isBalance ? "" : "border-l-[3px] border-l-slate-900"
                       }`}
@@ -458,17 +544,19 @@ export default function TransfersPage() {
                 Arriving at {data?.activeWarehouse?.name ?? "Your Location"}
               </p>
 
-              {receiveCount === 0 ? (
+              {takeInList.length === 0 ? (
                 <div className="rounded-xl border border-slate-200 bg-white py-10 px-4 text-center space-y-1">
                   <p className="text-sm font-semibold text-slate-700">
-                    Nothing arriving right now
+                    {search.trim() ? "No arriving transfers match your search" : "Nothing arriving right now"}
                   </p>
-                  <p className="text-xs text-slate-500">
-                    When stock is sent to your location, it appears here to scan and receive.
-                  </p>
+                  {!search.trim() && (
+                    <p className="text-xs text-slate-500">
+                      When stock is sent to your location, it appears here to scan and receive.
+                    </p>
+                  )}
                 </div>
               ) : (
-                data?.takeIn.map((order) => {
+                takeInList.map((order) => {
                   const totalUnits = order.units.length || sumUnits(order);
                   const matchedUnits = order.units.filter((u) => u.takeInScannedAt !== null).length;
                   const escalated = Boolean(order.missingEscalatedAt);
@@ -476,7 +564,7 @@ export default function TransfersPage() {
                   return (
                     <div
                       key={order.id}
-                      onClick={() => router.push(`/transfers/${order.id}`)}
+                      onClick={() => router.push(transferDetailHref(order.id))}
                       className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer active:bg-slate-50"
                     >
                       <div className="space-y-1">
@@ -581,19 +669,19 @@ export default function TransfersPage() {
           {/* ─── TAB 3: HISTORY (IN PROGRESS + RECENTLY COMPLETED) ───────────────────────── */}
           {tab === "history" && (
             <section role="tabpanel" aria-labelledby="tab-history" className="space-y-4">
-              {inProgressOrders.length > 0 && (
+              {filteredInProgress.length > 0 && (
                 <div className="space-y-2.5">
                   <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
                     In Progress / On the Way
                   </p>
 
-                  {inProgressOrders.map((order) => {
+                  {filteredInProgress.map((order) => {
                     const onTheWay = order.status === "IN_TRANSIT";
                     const total = sumUnits(order);
                     return (
                       <div
                         key={order.id}
-                        onClick={() => router.push(`/transfers/${order.id}`)}
+                        onClick={() => router.push(transferDetailHref(order.id))}
                         className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2 cursor-pointer active:bg-slate-50"
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -637,13 +725,13 @@ export default function TransfersPage() {
                 </div>
               )}
 
-              {(data?.history.length ?? 0) > 0 && (
+              {filteredHistory.length > 0 && (
                 <div className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
                     Recently Completed
                   </p>
                   <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 overflow-hidden">
-                    {data?.history.slice(0, 10).map((order) => {
+                    {filteredHistory.slice(0, 10).map((order) => {
                       const hasShortfall = order.items.some(
                         (i) => i.receivedQty !== null && i.receivedQty < i.quantity
                       );
@@ -651,7 +739,7 @@ export default function TransfersPage() {
                       return (
                         <div
                           key={order.id}
-                          onClick={() => router.push(`/transfers/${order.id}`)}
+                          onClick={() => router.push(transferDetailHref(order.id))}
                           className="p-3.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-[#F8FAFC]"
                         >
                           <div className="min-w-0 space-y-0.5">
@@ -686,7 +774,7 @@ export default function TransfersPage() {
                 </div>
               )}
 
-              {inProgressOrders.length === 0 && (data?.history.length ?? 0) === 0 && (
+              {filteredInProgress.length === 0 && filteredHistory.length === 0 && (
                 <div className="rounded-xl border border-slate-200 bg-white py-10 px-4 text-center space-y-1">
                   <p className="text-sm font-semibold text-slate-700">
                     No transfer history yet

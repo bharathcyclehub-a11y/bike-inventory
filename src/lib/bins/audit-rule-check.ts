@@ -162,10 +162,17 @@ export function validateScanAgainstBinRule(
     categoryId: product.categoryId,
   });
 
-  // Fallback home bin in THIS warehouse when no rule matched
+  // Fallback home bin in THIS warehouse ONLY when scanning a specific live serialized unit (`unit.binId`).
+  // Never block by `product.binId`: during physical stock audits on General Bins, the same SKU can
+  // legitimately exist across multiple bins or move between bins without triggering Wrong Bin.
   const fallbackBinId =
-    (unit?.binId && warehouseBinsById.has(unit.binId) ? unit.binId : null) ??
-    (product.binId && warehouseBinsById.has(product.binId) ? product.binId : null);
+    unit &&
+    unit.status !== "RESET" &&
+    unit.status !== "LOST" &&
+    unit.binId &&
+    warehouseBinsById.has(unit.binId)
+      ? unit.binId
+      : null;
   const fallbackHomeBin = fallbackBinId ? warehouseBinsById.get(fallbackBinId) ?? null : null;
 
   // Case A: A HomeBinRule in this warehouse explicitly assigns this product to a DIFFERENT bin
@@ -234,20 +241,6 @@ export function validateScanAgainstBinRule(
         targetInThisWh && targetInThisWh.id !== activeBin.id
           ? summarizeBinRules(warehouseRules, targetInThisWh.id, targetInThisWh.nonAssemblable)
           : null,
-    };
-  }
-
-  // Case E: Neither bin has a HomeBinRule, but product/unit has a different active Home Bin in this warehouse
-  if (!matched && fallbackHomeBin && fallbackHomeBin.id !== activeBin.id) {
-    return {
-      allowed: false,
-      mismatchReason: `${product.name} is assigned to Home Bin ${fallbackHomeBin.code}, not ${activeBin.code}.`,
-      homeBin: fallbackHomeBin,
-      homeBinRuleSummary: summarizeBinRules(
-        warehouseRules,
-        fallbackHomeBin.id,
-        fallbackHomeBin.nonAssemblable
-      ),
     };
   }
 

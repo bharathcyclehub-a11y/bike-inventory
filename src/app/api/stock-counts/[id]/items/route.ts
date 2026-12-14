@@ -6,8 +6,10 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
+import { canParticipateInStockCount } from "@/lib/stock-counts/access";
 import { getWarehouseQtyMap, getStoreQtyMap } from "@/lib/stock-location";
 import { getBinQtyMap } from "@/lib/units/bin-qty";
+import { resolveLiveQtyByItem } from "@/lib/stock-counts/reconcile";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
 
@@ -69,14 +71,26 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       userCan(user.id, "stock_audit", "approve"),
       prisma.stockCount.findUnique({
         where: { id },
-        select: { assignedToId: true, storeId: true, warehouseId: true, binId: true },
+        select: {
+          status: true,
+          assignedToId: true,
+          storeId: true,
+          warehouseId: true,
+          binId: true,
+          _count: { select: { stockCountBins: true } },
+        },
       }),
     ]);
 
-    // Clerks/Mechanic can only access their assigned stock counts
     if (!canApprove) {
       if (!scope) return errorResponse("Stock count not found", 404);
-      if (scope.assignedToId !== user.id) return errorResponse("You can only access stock counts assigned to you", 403);
+      const ok = canParticipateInStockCount(user, {
+        assignedToId: scope.assignedToId,
+        storeId: scope.storeId,
+        warehouseId: scope.warehouseId,
+        isMultiBin: scope._count.stockCountBins > 0,
+      });
+      if (!ok) return errorResponse("You can only access stock counts in your warehouse", 403);
     }
     const { searchParams } = new URL(req.url);
     const filter = searchParams.get("filter") || "all";
@@ -123,7 +137,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
           ...(filter === "counted" && { countedQty: { not: null, gt: 0 } }),
           ...(filter === "zero" && { countedQty: 0 }),
           ...(filter === "uncounted" && { countedQty: null }),
-          ...(filter === "variance" && { variance: { not: null }, AND: { variance: { not: 0 } } }),
+          ...(filter === "variance" &&
+            (scope?.status === "APPROVED" || scope?.status === "REJECTED") && {
+              variance: { not: null },
+              AND: { variance: { not: 0 } },
+            }),
           ...searchCondition,
         },
         include: {
@@ -179,7 +197,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
         ? await scopedQtyMap(scope, items.map((i) => i.productId))
         : null;
 
-    const withLive = items.map((i) => ({
+    const withLiveAll = items.map((i) => ({
       ...i,
       liveQty: i.binId
         ? (perBinMaps.get(i.binId)?.get(i.productId) ?? 0)
@@ -187,7 +205,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
           ? (liveQty.get(i.productId) ?? 0)
           : i.product.currentStock,
     }));
-    const staleCount = withLive.filter((i) => i.systemQty !== i.liveQty).length;
+    const isActiveAudit = scope?.status !== "APPROVED" && scope?.status !== "REJECTED";
+    const withLive =
+      filter === "variance" && isActiveAudit
+        ? withLiveAll.filter((i) => i.countedQty !== null && i.countedQty - i.liveQty !== 0)
+        : withLiveAll;
+    const staleCount = withLiveAll.filter((i) => i.systemQty !== i.liveQty).length;
 
     const totalCount = tabCounts?.totalCount ?? 0;
     const countedCount = tabCounts?.countedCount ?? 0;
@@ -224,11 +247,26 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     // owner who assigned an audit to themselves found a screen where nothing worked. Holding
     // `approve` is not a disqualification; the only thing it must not let you do is sign off
     // your own count, and that is enforced on the status transition in [id]/route.ts.
-    const sc = await prisma.stockCount.findUnique({ where: { id }, select: { assignedToId: true, status: true } });
+    const sc = await prisma.stockCount.findUnique({
+      where: { id },
+      select: {
+        assignedToId: true,
+        storeId: true,
+        warehouseId: true,
+        status: true,
+        _count: { select: { stockCountBins: true } },
+      },
+    });
     if (!sc) return errorResponse("Stock count not found", 404);
-    if (sc.assignedToId !== user.id) {
+    const canEditItems = canParticipateInStockCount(user, {
+      assignedToId: sc.assignedToId,
+      storeId: sc.storeId,
+      warehouseId: sc.warehouseId,
+      isMultiBin: sc._count.stockCountBins > 0,
+    });
+    if (!canEditItems) {
       return errorResponse(
-        "Only the person this audit is assigned to can start, count or complete it",
+        "Only team members in this warehouse can start, count or complete this audit",
         403
       );
     }
@@ -310,11 +348,26 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     const sc = await prisma.stockCount.findUnique({
       where: { id },
-      select: { id: true, countNo: true, assignedToId: true, status: true, binId: true },
+      select: {
+        id: true,
+        countNo: true,
+        assignedToId: true,
+        storeId: true,
+        warehouseId: true,
+        status: true,
+        binId: true,
+        _count: { select: { stockCountBins: true } },
+      },
     });
     if (!sc) return errorResponse("Stock count not found", 404);
-    if (sc.assignedToId !== user.id) {
-      return errorResponse("Only the person this audit is assigned to can start, count or complete it", 403);
+    const canAddLine = canParticipateInStockCount(user, {
+      assignedToId: sc.assignedToId,
+      storeId: sc.storeId,
+      warehouseId: sc.warehouseId,
+      isMultiBin: sc._count.stockCountBins > 0,
+    });
+    if (!canAddLine) {
+      return errorResponse("Only team members in this warehouse can start, count or complete it", 403);
     }
     if (sc.status !== "IN_PROGRESS") {
       log.warn("add line refused by status", { stockCountId: id, status: sc.status, userId: user.id });
@@ -407,25 +460,27 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 
     const scope = await prisma.stockCount.findUnique({
       where: { id },
-      select: { storeId: true, warehouseId: true, binId: true },
+      select: { status: true, storeId: true, warehouseId: true, binId: true },
     });
     if (!scope) return errorResponse("Stock count not found", 404);
+    if (scope.status === "APPROVED" || scope.status === "REJECTED") {
+      return errorResponse("Historical approved/rejected audits cannot be modified", 409);
+    }
 
     const items = await prisma.stockCountItem.findMany({
       where: { stockCountId: id },
-      include: { product: { select: { currentStock: true } } },
+      select: { id: true, productId: true, binId: true, systemQty: true, countedQty: true, variance: true },
     });
 
-    // Refresh to the SCOPED quantity. This wrote the global `currentStock` before, so on a
-    // warehouse audit Refresh replaced a correct systemQty with the sum across every store.
-    const liveQty = await scopedQtyMap(scope, items.map((i) => i.productId));
+    // Refresh to per-bin (or scoped warehouse/store) live physical stock, excluding SOLD/DELIVERED/EXPECTED/in-transit.
+    const liveByItem = await resolveLiveQtyByItem(items, scope);
 
     let refreshed = 0;
     await prisma.$transaction(async (tx) => {
       for (const item of items) {
-        const live = liveQty ? (liveQty.get(item.productId) ?? 0) : item.product.currentStock;
-        if (item.systemQty !== live) {
-          const newVariance = item.countedQty !== null ? item.countedQty - live : null;
+        const live = liveByItem.get(item.id) ?? 0;
+        const newVariance = item.countedQty !== null ? item.countedQty - live : null;
+        if (item.systemQty !== live || item.variance !== newVariance) {
           await tx.stockCountItem.update({
             where: { id: item.id },
             data: {

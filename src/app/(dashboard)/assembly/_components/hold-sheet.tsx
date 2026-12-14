@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { AlertTriangle, Hammer, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { AlertTriangle, Camera, Hammer, X } from "lucide-react";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 import type { HoldIssue } from "./types";
@@ -12,34 +12,68 @@ interface HoldSheetProps {
   taskId: string;
   unitCode: string;
   onClose: () => void;
-  /** Called after the hold is saved — reload the queue. */
   onHeld: () => void;
-  /** Called when the hold could not be saved; the sheet is already closed by then. */
   onError: (message: string) => void;
 }
 
+const DEFECT_REASONS = [
+  "Missing Part",
+  "Brake",
+  "Gear",
+  "Wheel",
+  "Frame",
+  "Electrical / Battery",
+  "Wrong Item",
+  "Other",
+] as const;
+
 /**
- * The one-tap hold (plan 1709, R3, R4). Two large boxes and nothing else: one tap saves the
- * hold and closes the sheet. No confirm, no text box, no undo bar — a mis-tap is fixed with
- * Resume (Q4). A bottom sheet on a phone, a centred dialog on a wide screen.
+ * Exception & Hold Sheet (Screen E):
+ * - Workfloor Hold (one-tap)
+ * - Product Defect — Blocks Sale (requires photo or Evidence Pending fallback)
  */
 export function HoldSheet({ taskId, unitCode, onClose, onHeld, onError }: HoldSheetProps) {
+  const [mode, setMode] = useState<"WORKFLOOR" | "DEFECT">("WORKFLOOR");
+  const [reason, setReason] = useState<string>("Brake");
+  const [photoUrl, setPhotoUrl] = useState("");
+  const [evidencePending, setEvidencePending] = useState(false);
+  const [note, setNote] = useState("");
   const [sending, setSending] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
 
-  async function hold(issue: HoldIssue) {
-    if (sending) return; // a double tap sends once
+  function handlePhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => setPhotoUrl(String(reader.result ?? ""));
+    reader.readAsDataURL(file);
+  }
+
+  async function submitHold(issue: HoldIssue, markDamaged = false) {
+    if (sending) return;
+    if (markDamaged && !photoUrl && !evidencePending) {
+      onError("Defect photo or Evidence Pending is required to report a product defect.");
+      return;
+    }
     setSending(true);
-    onClose();
     const { error, status } = await apiTry(`/api/assembly/tasks/${taskId}/hold`, {
       method: "POST",
-      json: { action: "HOLD", issue },
+      json: {
+        action: "HOLD",
+        issue,
+        markDamaged,
+        photoUrl: photoUrl || undefined,
+        evidencePending,
+        notes: markDamaged ? `${reason}${note.trim() ? `: ${note.trim()}` : ""}` : undefined,
+      },
     });
+    setSending(false);
     if (error) {
       log.error("hold failed", { taskId, issue, status });
       onError(error);
       return;
     }
-    log.info("build held", { taskId, issue });
+    onClose();
     onHeld();
   }
 
@@ -52,12 +86,12 @@ export function HoldSheet({ taskId, unitCode, onClose, onHeld, onError }: HoldSh
         role="dialog"
         aria-modal="true"
         aria-labelledby="hold-sheet-title"
-        className="w-full max-w-md rounded-t-2xl bg-white p-4 pb-6 shadow-xl sm:rounded-2xl sm:p-5"
+        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-t-2xl bg-white p-4 pb-6 shadow-xl sm:rounded-2xl sm:p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
           <h3 id="hold-sheet-title" className="text-sm font-bold text-slate-900">
-            Hold <span className="font-mono text-[#185ad8]">{unitCode}</span> — what is the issue?
+            Report Problem · <span className="font-mono text-slate-700">SN {unitCode}</span>
           </h3>
           <button
             type="button"
@@ -69,27 +103,104 @@ export function HoldSheet({ taskId, unitCode, onClose, onHeld, onError }: HoldSh
           </button>
         </div>
 
-        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="mt-3 grid grid-cols-2 gap-2">
           <button
             type="button"
-            disabled={sending}
-            onClick={() => hold("CYCLE")}
-            className="flex min-h-[120px] flex-col items-center justify-center gap-2 rounded-2xl border-2 border-red-200 bg-red-50 p-4 text-center font-black uppercase tracking-wide text-red-800 transition-colors hover:bg-red-100 active:bg-red-200 disabled:opacity-60"
+            onClick={() => setMode("WORKFLOOR")}
+            className={`flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold ${
+              mode === "WORKFLOOR"
+                ? "border-amber-400 bg-amber-50 text-amber-900"
+                : "border-slate-200 bg-white text-slate-600"
+            }`}
           >
-            <AlertTriangle className="h-8 w-8 text-red-600" aria-hidden />
-            <span className="text-base leading-tight">Issue with the cycle</span>
+            <Hammer className="h-4 w-4" />
+            Workfloor Hold
           </button>
           <button
             type="button"
-            disabled={sending}
-            onClick={() => hold("WORKFLOOR")}
-            className="flex min-h-[120px] flex-col items-center justify-center gap-2 rounded-2xl border-2 border-amber-200 bg-amber-50 p-4 text-center font-black uppercase tracking-wide text-amber-900 transition-colors hover:bg-amber-100 active:bg-amber-200 disabled:opacity-60"
+            onClick={() => setMode("DEFECT")}
+            className={`flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold ${
+              mode === "DEFECT"
+                ? "border-rose-300 bg-rose-50 text-rose-700"
+                : "border-slate-200 bg-white text-slate-600"
+            }`}
           >
-            <Hammer className="h-8 w-8 text-amber-600" aria-hidden />
-            <span className="text-base leading-tight">Issue on the workfloor</span>
+            <AlertTriangle className="h-4 w-4" />
+            Product Defect
           </button>
         </div>
-        <p className="mt-3 text-center text-[11px] text-slate-500">The timer freezes until you tap Resume.</p>
+
+        {mode === "WORKFLOOR" ? (
+          <div className="mt-4 space-y-3">
+            <p className="text-xs text-slate-600">
+              Pause this job for a workfloor blocker (e.g. bay space, tools, power). No photo required.
+            </p>
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => submitHold("WORKFLOOR", false)}
+              className="flex min-h-[48px] w-full items-center justify-center rounded-xl bg-slate-900 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              Put on Workfloor Hold
+            </button>
+          </div>
+        ) : (
+          <div className="mt-4 space-y-3">
+            <div className="flex flex-wrap gap-1.5">
+              {DEFECT_REASONS.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setReason(r)}
+                  className={`min-h-[36px] rounded-lg border px-2.5 text-xs font-semibold ${
+                    reason === r
+                      ? "border-slate-900 bg-slate-900 text-white"
+                      : "border-slate-200 bg-white text-slate-700"
+                  }`}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+
+            <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={handlePhoto} className="hidden" />
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              className="flex min-h-[64px] w-full flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-xs font-semibold text-slate-700"
+            >
+              <Camera className="h-5 w-5 text-slate-500" />
+              {photoUrl ? "Defect Photo Attached ✓ (Tap to replace)" : "Capture Defect Photo (Required)"}
+            </button>
+
+            <label className="flex items-center gap-2 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={evidencePending}
+                onChange={(e) => setEvidencePending(e.target.checked)}
+                className="h-4 w-4 rounded"
+              />
+              Camera/upload issue? Mark Evidence Pending & Block Sale
+            </label>
+
+            <input
+              type="text"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Short note (optional)..."
+              className="h-10 w-full rounded-lg border border-slate-200 px-3 text-xs"
+            />
+
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => submitHold("CYCLE", true)}
+              className="flex min-h-[48px] w-full items-center justify-center rounded-xl bg-rose-700 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-60"
+            >
+              Submit Defect & Block Sale →
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

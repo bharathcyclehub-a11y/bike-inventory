@@ -15,6 +15,7 @@ interface ScheduleFormProps {
   data: DeliveryData;
   deliveryId: string;
   templates: Record<string, string>;
+  initialZone?: "BANGALORE" | "OUTSTATION";
   /** Receives the floor lines that could not be held (empty when the stock is held). */
   onScheduled: (stockShort: StockShortLine[]) => void;
   onCancel: () => void;
@@ -45,10 +46,12 @@ function openWhatsApp(phone: string | null, message: string): boolean {
   return true;
 }
 
-export function ScheduleForm({ data, deliveryId, templates, onScheduled, onCancel, onConfirmation }: ScheduleFormProps) {
+export function ScheduleForm({ data, deliveryId, templates, initialZone, onScheduled, onCancel, onConfirmation }: ScheduleFormProps) {
   // A30: a row with a zone schedules only on that side; the toggle exists only when it is not chosen.
   const fixedZone = data.deliveryZone;
-  const [isOutstation, setIsOutstation] = useState(fixedZone ? fixedZone === "OUTSTATION" : isOutstationDelivery(data));
+  const [isOutstation, setIsOutstation] = useState(
+    fixedZone ? fixedZone === "OUTSTATION" : initialZone ? initialZone === "OUTSTATION" : isOutstationDelivery(data)
+  );
   const [editPincode, setEditPincode] = useState(data.customerPincode || "");
   const [editAddress, setEditAddress] = useState(data.customerAddress || "");
   const [editAltPhone, setEditAltPhone] = useState(data.alternatePhone || "");

@@ -6,6 +6,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAccess, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { getUserSiteScope } from "@/lib/site-scope";
+import { resolveLiveQtyByItem } from "@/lib/stock-counts/reconcile";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:dashboard");
@@ -69,7 +70,7 @@ export async function GET(req: NextRequest) {
         ],
       };
 
-      const [myOpenAudits, myCompletedMoves, binsSavedTodayCount, recentSubmitted] =
+      const [myOpenAudits, myCompletedMoves, binsSavedTodayCount, recentSubmitted, scopedWarehouseRow] =
         await Promise.all([
           prisma.stockCount.findMany({
             where: {
@@ -103,7 +104,7 @@ export async function GET(req: NextRequest) {
             where: {
               status: "QUEUED",
               stockCount: {
-                assignedToId: user.id,
+                ...auditorVisibility,
                 status: { in: ["COMPLETED", "APPROVED"] },
               },
             },
@@ -125,7 +126,7 @@ export async function GET(req: NextRequest) {
           }),
           prisma.stockCount.findMany({
             where: {
-              assignedToId: user.id,
+              ...auditorVisibility,
               status: { in: ["COMPLETED", "APPROVED"] },
             },
             select: {
@@ -139,6 +140,18 @@ export async function GET(req: NextRequest) {
             orderBy: { completedAt: "desc" },
             take: 5,
           }),
+          scope.warehouseId
+            ? prisma.warehouse.findUnique({
+                where: { id: scope.warehouseId },
+                select: { id: true, name: true, kind: true, storeId: true },
+              })
+            : scope.storeId
+              ? prisma.warehouse.findFirst({
+                  where: { storeId: scope.storeId, isActive: true },
+                  select: { id: true, name: true, kind: true, storeId: true },
+                  orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+                })
+              : null,
         ]);
 
       // Sort: IN_PROGRESS first, then overdue, then earliest due date
@@ -212,6 +225,14 @@ export async function GET(req: NextRequest) {
           canResetWarehouse: false,
         },
         auditorView: {
+          scopedSite: scopedWarehouseRow
+            ? {
+                storeId: scopedWarehouseRow.storeId,
+                warehouseId: scopedWarehouseRow.id,
+                warehouseName: scopedWarehouseRow.name,
+                warehouseKind: scopedWarehouseRow.kind,
+              }
+            : null,
           personalStats: {
             pendingBinsCount,
             binsSavedTodayCount,
@@ -309,6 +330,8 @@ export async function GET(req: NextRequest) {
           items: {
             select: {
               id: true,
+              productId: true,
+              binId: true,
               systemQty: true,
               countedQty: true,
               variance: true,
@@ -360,6 +383,40 @@ export async function GET(req: NextRequest) {
     }
     const agingBinsCount = Math.max(0, totalActiveBins - verifiedBins30d);
 
+    // Reconcile unapproved audits (`PENDING` / `IN_PROGRESS` / `COMPLETED`) against live physical stock
+    // so mid-audit sales, transfers, and bin moves never inflate unresolved missing-stock alerts.
+    // Historical `APPROVED` / `REJECTED` audits preserve their historical snapshot figures.
+    const liveMapsByAuditId = new Map<string, Map<string, number>>();
+    const activeForReconcile = recentAudits.filter(
+      (a) => a.status === "COMPLETED" || a.status === "IN_PROGRESS" || a.status === "PENDING"
+    );
+    if (activeForReconcile.length > 0) {
+      await Promise.all(
+        activeForReconcile.map(async (audit) => {
+          const liveMap = await resolveLiveQtyByItem(audit.items, {
+            warehouseId: audit.warehouseId,
+            storeId: audit.storeId,
+            binId: audit.binId,
+          });
+          liveMapsByAuditId.set(audit.id, liveMap);
+        })
+      );
+    }
+
+    const effectiveLine = (
+      auditId: string,
+      status: string,
+      item: { id: string; systemQty: number; countedQty: number | null; variance: number | null }
+    ) => {
+      if (status === "APPROVED" || status === "REJECTED") {
+        const v = item.countedQty !== null ? (item.variance ?? item.countedQty - item.systemQty) : 0;
+        return { sys: item.systemQty, variance: v, isHistorical: true };
+      }
+      const liveSys = liveMapsByAuditId.get(auditId)?.get(item.id) ?? item.systemQty;
+      const v = item.countedQty !== null ? item.countedQty - liveSys : 0;
+      return { sys: liveSys, variance: v, isHistorical: false };
+    };
+
     // Compute IRA % & Financial Shrinkage across COMPLETED + APPROVED audits
     const finishedAudits = recentAudits.filter(
       (a) => a.status === "COMPLETED" || a.status === "APPROVED"
@@ -376,8 +433,8 @@ export async function GET(req: NextRequest) {
     for (const audit of finishedAudits) {
       for (const item of audit.items) {
         if (item.countedQty === null) continue;
-        const v = item.variance ?? item.countedQty - item.systemQty;
-        totalSystemUnits += item.systemQty;
+        const { sys, variance: v } = effectiveLine(audit.id, audit.status, item);
+        totalSystemUnits += sys;
         totalAbsVariance += Math.abs(v);
 
         if (audit.status === "COMPLETED" && v !== 0) {
@@ -416,7 +473,7 @@ export async function GET(req: NextRequest) {
       let whVarianceUnits = 0;
       if (latest) {
         for (const i of latest.items) {
-          const v = i.variance ?? 0;
+          const { variance: v } = effectiveLine(latest.id, latest.status, i);
           whVarianceUnits += v;
           whVarianceInr += v * (i.product.costPrice ?? 0);
         }
@@ -452,7 +509,7 @@ export async function GET(req: NextRequest) {
         let surplusUnits = 0;
         let netInr = 0;
         for (const i of a.items) {
-          const v = i.variance ?? 0;
+          const { variance: v } = effectiveLine(a.id, a.status, i);
           if (v < 0) missingUnits += Math.abs(v);
           if (v > 0) surplusUnits += v;
           netInr += v * (i.product.costPrice ?? 0);
@@ -605,7 +662,7 @@ export async function GET(req: NextRequest) {
         let netInr = 0;
         let countedUnits = 0;
         for (const i of a.items) {
-          const v = i.variance ?? 0;
+          const { variance: v } = effectiveLine(a.id, a.status, i);
           netUnits += v;
           netInr += v * (i.product.costPrice ?? 0);
           countedUnits += i.countedQty ?? 0;
@@ -637,6 +694,7 @@ export async function GET(req: NextRequest) {
           queuedMisplacedCount: a.misplacedItems.filter((m) => m.status === "QUEUED").length,
           netUnits,
           netVarianceInr: canViewCost ? Math.round(netInr) : null,
+          isHistorical: a.status === "APPROVED" || a.status === "REJECTED",
         };
       }),
     });

@@ -32,8 +32,11 @@ export interface AuditBinRow {
   status: "PENDING" | "IN_PROGRESS" | "SAVED";
   ruleSummary: string | null;
   startedAt: string | null;
+  startedById?: string | null;
+  startedBy?: { id?: string; name: string } | null;
   savedAt: string | null;
-  savedBy?: { name: string } | null;
+  savedById?: string | null;
+  savedBy?: { id?: string; name: string } | null;
   totalLines: number;
   countedLines: number;
   foundUnits: number;
@@ -133,6 +136,7 @@ export interface AuditSkuSearchResult {
   id: string;
   sku: string;
   name: string;
+  color?: string | null;
   brandName: string | null;
   categoryName: string | null;
 }

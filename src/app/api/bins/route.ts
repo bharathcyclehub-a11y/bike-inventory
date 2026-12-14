@@ -4,7 +4,8 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { binSchema } from "@/lib/validations";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { requireAuth, requireFeature, AuthError } from "@/lib/auth-helpers";
+import { userCan } from "@/lib/rbac";
 import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { getBinUnitCounts, EMPTY_BIN_COUNTS } from "@/lib/bins/unit-counts";
@@ -14,7 +15,25 @@ const log = createLogger("bins:crud");
 
 export async function GET(req: NextRequest) {
   try {
-    const user = await requireFeature("bins", "view");
+    // Operational screens (/stock-audit/new, /inbound/[id], /assembly, /stock) all read active
+    // bins for the user's scoped site even when the user does not administer /bins (`bins.view`).
+    // Mutations (POST/PATCH/DELETE) remain strictly gated on `bins.create` / `bins.edit` / `bins.delete`.
+    const user = await requireAuth();
+    const allowed = (
+      await Promise.all([
+        userCan(user.id, "bins", "view"),
+        userCan(user.id, "stock_audit", "view"),
+        userCan(user.id, "inbound", "view"),
+        userCan(user.id, "stock", "view"),
+        userCan(user.id, "assembly", "view"),
+        userCan(user.id, "custodian", "view"),
+        userCan(user.id, "transfers", "view"),
+        userCan(user.id, "barcode", "view"),
+      ])
+    ).some(Boolean);
+    if (!allowed) {
+      return errorResponse("You do not have permission to view bins", 403);
+    }
     const scope = getUserSiteScope(user);
     const { searchParams } = new URL(req.url);
     const warehouseId = searchParams.get("warehouseId");
@@ -105,6 +124,7 @@ export async function POST(req: NextRequest) {
       zone: data.zone || null,
       capacity: data.capacity ?? null,
       isAssemblyArea: data.isAssemblyArea ?? false,
+      isDisplayBin: data.isDisplayBin ?? false,
       nonAssemblable,
     };
     const include = { warehouse: { select: { id: true, name: true, code: true, kind: true } } };
