@@ -1496,15 +1496,16 @@ export async function POST(req: NextRequest) {
           { createdAt: "asc" as const },
         ];
         const defaultWarehouse =
-          (user.warehouseId
+          (user.warehouseIds.length > 0
             ? await tx.warehouse.findFirst({
-                where: { id: user.warehouseId, isActive: true },
+                where: { id: { in: user.warehouseIds }, isActive: true },
                 select: { id: true },
+                orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
               })
             : null) ??
-          (user.storeId
+          (user.storeIds.length > 0
             ? await tx.warehouse.findFirst({
-                where: { storeId: user.storeId, isActive: true, kind: "GODOWN" },
+                where: { storeId: { in: user.storeIds }, isActive: true, kind: "GODOWN" },
                 select: { id: true },
                 orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
               })

@@ -17,17 +17,16 @@ export interface CurrentUser {
   roleName: string;
   isActive: boolean;
   /**
-   * The warehouse this user is pinned to, or null for somebody who works across all sites.
+   * The sites this user is assigned to on /team — many stores, many warehouses.
+   * Warehouse assignments narrow store assignments; both empty means unpinned (works
+   * across all sites). `warehouseStoreIds` is each assigned warehouse's parent store.
    *
-   * Read by P14 transfers: a pinned clerk dispatches only from their own warehouse and
-   * receives only into it. Null means unpinned, which is every user today — so this is inert
-   * until somebody is actually assigned a site on /team.
-   *
-   * NOT an authorisation field on its own. It narrows WHICH rows a permission applies to; the
-   * permission itself still comes from requireFeature.
+   * NOT authorisation fields on their own. They narrow WHICH rows a permission applies
+   * to (see src/lib/site-scope.ts); the permission itself still comes from requireFeature.
    */
-  warehouseId: string | null;
-  storeId: string | null;
+  storeIds: string[];
+  warehouseIds: string[];
+  warehouseStoreIds: string[];
 }
 
 export async function getServerSession() {
@@ -109,8 +108,9 @@ export const getCurrentUser = cache(async function getCurrentUser(): Promise<Cur
     roleKey: access.roleKey,
     roleName: access.roleName,
     isActive: access.user.isActive,
-    warehouseId: access.user.warehouseId,
-    storeId: access.user.storeId,
+    storeIds: access.user.storeIds,
+    warehouseIds: access.user.warehouseIds,
+    warehouseStoreIds: access.user.warehouseStoreIds,
   };
 });
 

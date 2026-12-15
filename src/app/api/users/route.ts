@@ -7,7 +7,7 @@ import { successResponse, errorResponse, paginatedResponse, parseSearchParams } 
 import { userSchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { validateSiteAssignment } from "@/lib/site-assignment";
-import { canAccessStore, getUserSiteScope } from "@/lib/site-scope";
+import { canAssignStores, getUserSiteScope, isSiteScoped, scopedStoreIds } from "@/lib/site-scope";
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,7 +20,15 @@ export async function GET(req: NextRequest) {
 
     const where = {
       ...(roleId ? { roleId } : {}),
-      ...(scope.storeId ? { storeId: scope.storeId, role: { isSystem: false } } : {}),
+      // A site-scoped actor (e.g. a Store Manager) sees only members assigned to at
+      // least one of their stores, and never system-role members. Warehouse-pinned
+      // members carry their parent store in storeAssignments, so one check covers both.
+      ...(isSiteScoped(scope)
+        ? {
+            storeAssignments: { some: { storeId: { in: scopedStoreIds(scope) } } },
+            role: { isSystem: false },
+          }
+        : {}),
       ...(search && {
         OR: [
           { name: { contains: search, mode: "insensitive" as const } },
@@ -38,11 +46,16 @@ export async function GET(req: NextRequest) {
           email: true,
           roleId: true,
           role: { select: { id: true, key: true, name: true } },
-          // Where this person works. Both nullable — a user may be assigned to a store, a
-          // warehouse, both or neither, and none of it grants access. /team renders these in
-          // one "Store · Warehouse" column.
-          store: { select: { id: true, code: true, name: true } },
-          warehouse: { select: { id: true, code: true, name: true } },
+          // Where this person works: MANY stores and MANY warehouses. Mapped to plain
+          // `stores`/`warehouses` arrays below so the join rows never leak to the client.
+          storeAssignments: {
+            select: { store: { select: { id: true, code: true, name: true } } },
+            orderBy: { store: { sortOrder: "asc" } },
+          },
+          warehouseAssignments: {
+            select: { warehouse: { select: { id: true, code: true, name: true, storeId: true } } },
+            orderBy: { warehouse: { sortOrder: "asc" } },
+          },
           isActive: true,
           createdAt: true,
           updatedAt: true,
@@ -55,7 +68,12 @@ export async function GET(req: NextRequest) {
       prisma.user.count({ where }),
     ]);
 
-    return paginatedResponse(users, total, page, limit);
+    const shaped = users.map(({ storeAssignments, warehouseAssignments, ...u }) => ({
+      ...u,
+      stores: storeAssignments.map((a) => a.store),
+      warehouses: warehouseAssignments.map((a) => a.warehouse),
+    }));
+    return paginatedResponse(shaped, total, page, limit);
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed to fetch users", 500);
@@ -90,20 +108,33 @@ export async function POST(req: NextRequest) {
     });
     if (!role) return errorResponse("Role not found", 400);
     if (!role.isActive) return errorResponse("That role is deactivated", 400);
-    if (scope.storeId && role.isSystem) {
+    if (isSiteScoped(scope) && role.isSystem) {
       return errorResponse("Store managers cannot assign system administrator roles", 403);
     }
 
-    const effectiveStoreId = scope.storeId ?? data.storeId ?? null;
-    if (scope.storeId && data.storeId && !canAccessStore(scope, data.storeId)) {
+    // Normalise: the array fields are canonical; the legacy single fields (kept for older
+    // clients) fold into one-element lists. Duplicates collapse here, once.
+    const requestedStoreIds = [
+      ...new Set(data.storeIds ?? (data.storeId ? [data.storeId] : [])),
+    ];
+    const requestedWarehouseIds = [
+      ...new Set(data.warehouseIds ?? (data.warehouseId ? [data.warehouseId] : [])),
+    ];
+
+    // A site-scoped actor may only create members inside their own sites. Sending no
+    // stores at all would mint a GLOBAL member from a scoped account, so — as before —
+    // the actor's own stores are the default when none are named.
+    if (isSiteScoped(scope) && !canAssignStores(scope, requestedStoreIds)) {
       return errorResponse("You can only create team members inside your assigned store", 403);
     }
+    const effectiveStoreIds =
+      requestedStoreIds.length > 0 ? requestedStoreIds : isSiteScoped(scope) ? scopedStoreIds(scope) : [];
 
-    // The store/warehouse pair must hold. The select on /team/new filters warehouses to the
-    // chosen store, but that is cosmetic — a hand-rolled request can send any pair.
+    // Every warehouse's parent store must be among the assigned stores. The checkboxes
+    // on /team/new enforce this cosmetically; this is the gate.
     const siteError = await validateSiteAssignment({
-      storeId: effectiveStoreId,
-      warehouseId: data.warehouseId,
+      storeIds: effectiveStoreIds,
+      warehouseIds: requestedWarehouseIds,
     });
     if (siteError) return errorResponse(siteError, 400);
 
@@ -117,22 +148,38 @@ export async function POST(req: NextRequest) {
         password: hashedPassword,
         roleId: role.id,
         accessCode: data.accessCode.toUpperCase(),
-        storeId: effectiveStoreId,
-        warehouseId: data.warehouseId ?? null,
+        storeAssignments: { create: effectiveStoreIds.map((storeId) => ({ storeId })) },
+        warehouseAssignments: {
+          create: requestedWarehouseIds.map((warehouseId) => ({ warehouseId })),
+        },
       },
       select: {
         id: true,
         name: true,
         email: true,
         role: { select: { id: true, key: true, name: true } },
-        store: { select: { id: true, code: true, name: true } },
-        warehouse: { select: { id: true, code: true, name: true } },
+        storeAssignments: {
+          select: { store: { select: { id: true, code: true, name: true } } },
+          orderBy: { store: { sortOrder: "asc" } },
+        },
+        warehouseAssignments: {
+          select: { warehouse: { select: { id: true, code: true, name: true, storeId: true } } },
+          orderBy: { warehouse: { sortOrder: "asc" } },
+        },
         isActive: true,
         createdAt: true,
       },
     });
 
-    return successResponse(user, 201);
+    const { storeAssignments, warehouseAssignments, ...rest } = user;
+    return successResponse(
+      {
+        ...rest,
+        stores: storeAssignments.map((a) => a.store),
+        warehouses: warehouseAssignments.map((a) => a.warehouse),
+      },
+      201
+    );
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed to create user", 400);

@@ -85,7 +85,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
         _count: {
           select: {
             warehouses: true,
-            users: true,
+            userAssignments: true,
             countEvents: true,
             agentHeartbeats: true,
             analyticsDevices: true,
@@ -110,8 +110,9 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     if (store._count.stockCounts) blockers.push(`${store._count.stockCounts} stock audit(s)`);
     if (store._count.expenses) blockers.push(`${store._count.expenses} expense(s)`);
     if (storeTransfers) blockers.push(`${storeTransfers} transfer order(s)`);
-    // Users are NOT a blocker: User.storeId is SetNull, so deleting a store unassigns staff
-    // rather than destroying them. Mentioned in the message so the effect is not a surprise.
+    // Users are NOT a blocker: UserStore rows cascade on store delete, so deleting a store
+    // unassigns staff rather than destroying them. Mentioned in the message so the effect
+    // is not a surprise. (The count below is assignment rows — one per user per store.)
 
     if (blockers.length) {
       log.info("store delete refused", { storeId: id, blockers });
@@ -125,7 +126,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     }
 
     await prisma.store.delete({ where: { id } });
-    log.info("store deleted", { storeId: id, unassignedUsers: store._count.users });
+    log.info("store deleted", { storeId: id, unassignedUsers: store._count.userAssignments });
     // The deleted store is still in the cached set.
     // The cached array would otherwise outlive the change for the life of the process —
     // which is how a warehouse the picker offers gets refused by the server that offered it.
@@ -134,8 +135,8 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       deleted: true,
       name: store.name,
       message:
-        store._count.users > 0
-          ? `${store.name} deleted. ${store._count.users} user(s) are now unassigned.`
+        store._count.userAssignments > 0
+          ? `${store.name} deleted. ${store._count.userAssignments} user(s) are now unassigned.`
           : `${store.name} deleted.`,
     });
   } catch (error) {

@@ -37,8 +37,8 @@ interface TeamUser {
   email: string;
   roleId: string;
   role: { id: string; key: string; name: string } | null;
-  store: SiteRef | null;
-  warehouse: SiteRef | null;
+  stores: SiteRef[];
+  warehouses: SiteRef[];
   isActive: boolean;
   createdAt: string;
   _count: { transactions: number };
@@ -162,7 +162,12 @@ export default function TeamPage() {
   const showActions = canEdit("team") || canDelete("team");
 
   function siteLabel(u: TeamUser) {
-    const parts = [u.store?.name, u.warehouse?.name].filter(Boolean);
+    const summarise = (names: string[]) =>
+      names.length === 0 ? null : names[0] + (names.length > 1 ? ` +${names.length - 1} more` : "");
+    const parts = [
+      summarise((u.stores ?? []).map((s) => s.name)),
+      summarise((u.warehouses ?? []).map((w) => w.name)),
+    ].filter(Boolean);
     return parts.length ? parts.join(" · ") : "—";
   }
 

@@ -9,7 +9,12 @@ import { canAccessStore, canAccessWarehouse, getUserSiteScope } from "@/lib/site
  *   auditor in the same warehouse/store so 2+ staff can count different bins simultaneously.
  */
 export function canParticipateInStockCount(
-  user: { id: string; storeId?: string | null; warehouseId?: string | null },
+  user: {
+    id: string;
+    storeIds?: string[];
+    warehouseIds?: string[];
+    warehouseStoreIds?: string[];
+  },
   sc: {
     assignedToId: string;
     storeId: string | null;
@@ -21,8 +26,9 @@ export function canParticipateInStockCount(
   if (!sc.isMultiBin) return false;
 
   const scope = getUserSiteScope({
-    storeId: user.storeId ?? null,
-    warehouseId: user.warehouseId ?? null,
+    storeIds: user.storeIds ?? [],
+    warehouseIds: user.warehouseIds ?? [],
+    warehouseStoreIds: user.warehouseStoreIds ?? [],
   });
   if (sc.warehouseId) {
     return canAccessWarehouse(scope, { id: sc.warehouseId, storeId: sc.storeId });

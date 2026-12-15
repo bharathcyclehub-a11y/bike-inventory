@@ -7,6 +7,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { listWarehouses } from "@/lib/warehouses";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { modeForKinds, docTypeForLane } from "@/lib/transfers/mode";
 import { nextSequence } from "@/lib/sequence";
 import { trfSeedSql, trfSequenceKey, currentTransferYm, TRF_SEQUENCE_PAD } from "@/lib/transfers/sequence";
@@ -58,8 +59,12 @@ export async function POST(req: NextRequest) {
     const data = directSendSchema.parse(await req.json());
     const warehouses = await listWarehouses();
 
-    // Pinned users are strictly locked to their own assigned warehouse.
-    const sourceId = user.warehouseId ?? data.fromWarehouseId ?? null;
+    // Pinned users are strictly locked to their own assigned warehouse(s). With exactly
+    // one assignment it is the implicit source; with several (or none) the sender picks.
+    const sourceId =
+      (user.warehouseIds.length === 1 ? user.warehouseIds[0] : null) ??
+      data.fromWarehouseId ??
+      null;
 
     if (!sourceId) {
       return errorResponse("Choose which location you are sending stock from.", 400);
@@ -72,8 +77,15 @@ export async function POST(req: NextRequest) {
     if (sourceWh.id === destWh.id) {
       return errorResponse("Source and destination locations must be different.", 400);
     }
-    if (user.storeId && (sourceWh.storeId !== user.storeId || destWh.storeId !== user.storeId)) {
-      return errorResponse("You can only send stock transfers within your assigned store.", 403);
+    if (user.warehouseIds.length > 0 && !user.warehouseIds.includes(sourceWh.id)) {
+      return errorResponse("You can only send stock from your assigned warehouses.", 403);
+    }
+    const assignedStores = scopedStoreIds(getUserSiteScope(user));
+    if (
+      assignedStores.length > 0 &&
+      (!assignedStores.includes(sourceWh.storeId) || !assignedStores.includes(destWh.storeId))
+    ) {
+      return errorResponse("You can only send stock transfers within your assigned stores.", 403);
     }
 
     // Normalize unitCodes: strip leading "UNIT:" case-insensitively, trim, deduplicate case-insensitively.

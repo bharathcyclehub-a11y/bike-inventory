@@ -80,7 +80,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     const destId = order.toWarehouseId ?? order.items[0]?.toWarehouseId ?? null;
     if (!destId) return errorResponse("Destination warehouse missing on transfer.", 400);
 
-    if (user.warehouseId && user.warehouseId !== destId) {
+    if (user.warehouseIds.length > 0 && !user.warehouseIds.includes(destId)) {
       return errorResponse("You can only Take In transfers arriving at your own warehouse.", 403);
     }
 

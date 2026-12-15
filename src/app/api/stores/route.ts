@@ -6,7 +6,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { storeSchema } from "@/lib/validations";
 import { clearStoreCache } from "@/lib/stores";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { serverCache } from "@/lib/server-cache";
 import { createLogger } from "@/lib/logger";
 
@@ -36,14 +36,15 @@ export async function GET() {
     const user = await requireAuth();
     const scope = getUserSiteScope(user);
 
+    const assignedStores = scopedStoreIds(scope);
     const stores = await serverCache.getOrSet(
-      `stores:${scope.storeId ?? "all"}:${scope.warehouseId ?? "all"}`,
+      `stores:${assignedStores.join(",") || "all"}:${scope.warehouseIds.join(",") || "all"}`,
       30_000,
       () =>
         prisma.store.findMany({
           where: {
             isActive: true,
-            ...(scope.storeId ? { id: scope.storeId } : {}),
+            ...(assignedStores.length > 0 ? { id: { in: assignedStores } } : {}),
           },
           select: {
             id: true,
@@ -58,7 +59,7 @@ export async function GET() {
             warehouses: {
               where: {
                 isActive: true,
-                ...(scope.warehouseId ? { id: scope.warehouseId } : {}),
+                ...(scope.warehouseIds.length > 0 ? { id: { in: scope.warehouseIds } } : {}),
               },
               select: {
                 id: true, code: true, name: true, kind: true, sortOrder: true,

@@ -39,15 +39,16 @@ export async function GET(req: NextRequest) {
     const warehouseId = searchParams.get("warehouseId");
 
     const where: Record<string, unknown> = { isActive: true };
-    if (scope.warehouseId) {
-      where.warehouseId = scope.warehouseId;
+    const assignedStores = scopedStoreIds(scope);
+    if (scope.warehouseIds.length > 0) {
+      where.warehouseId = { in: scope.warehouseIds };
     } else if (warehouseId) {
       where.warehouseId = warehouseId;
-      if (scope.storeId) {
-        where.warehouse = { storeId: scope.storeId };
+      if (assignedStores.length > 0) {
+        where.warehouse = { storeId: { in: assignedStores } };
       }
-    } else if (scope.storeId) {
-      where.warehouse = { storeId: scope.storeId };
+    } else if (assignedStores.length > 0) {
+      where.warehouse = { storeId: { in: assignedStores } };
     }
 
     const bins = await prisma.bin.findMany({
@@ -59,7 +60,7 @@ export async function GET(req: NextRequest) {
       },
       orderBy: [{ warehouse: { name: "asc" } }, { code: "asc" }],
     });
-    // R5: Total · Assembled · Unassembled per bin, live units only — one groupBy for all bins.
+    // R5: Total Â· Assembled Â· Unassembled per bin, live units only â€” one groupBy for all bins.
     const counts = await getBinUnitCounts(bins.map((b) => b.id));
     return successResponse(
       bins.map((b) => ({ ...b, unitCounts: counts.get(b.id) ?? EMPTY_BIN_COUNTS }))
@@ -107,7 +108,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── NON-ASSEMBLABLE, AT CREATION ONLY (R42, P6, P6a) ──
+    // â”€â”€ NON-ASSEMBLABLE, AT CREATION ONLY (R42, P6, P6a) â”€â”€
     //
     // Items in such a bin need no building and never reach the assembly line; a unit that
     // enters one is stamped, and `api/bins/[id]` PATCH refuses to change the flag afterwards.
@@ -129,9 +130,9 @@ export async function POST(req: NextRequest) {
     };
     const include = { warehouse: { select: { id: true, name: true, code: true, kind: true } } };
 
-    // ── A DELETED BIN'S CODE IS REUSABLE (plan 0310, Q3) ──
+    // â”€â”€ A DELETED BIN'S CODE IS REUSABLE (plan 0310, Q3) â”€â”€
     //
-    // Delete is soft, so the row — and `@@unique([warehouseId, code])` — survive it. Creating
+    // Delete is soft, so the row â€” and `@@unique([warehouseId, code])` â€” survive it. Creating
     // that code again brings the row back with the new details, keeping its movement history.
     // Choosing `nonAssemblable` afresh is safe only because the bin is empty; a bin retired by the
     // old Active checkbox may still hold items, and is refused rather than revived around them.

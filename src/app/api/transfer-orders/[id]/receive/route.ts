@@ -100,7 +100,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return errorResponse("This transfer has no destination warehouse recorded, so it cannot be received.", 400);
     }
 
-    if (user.warehouseId && user.warehouseId !== destId) {
+    if (user.warehouseIds.length > 0 && !user.warehouseIds.includes(destId)) {
       return errorResponse("You can only Take In transfers arriving at your own warehouse.", 403);
     }
 

@@ -172,7 +172,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
             deliveries: true,
             inventoryUnits: true,
             assemblyTasks: true,
-            users: true,
+            userAssignments: true,
             transfersFrom: true,
             transfersTo: true,
             // Three Restrict foreign keys added by MIG-1a. `stockCounts` is an audit scoped
@@ -264,7 +264,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       });
       await tx.warehouse.delete({ where: { id } });
     });
-    log.info("warehouse deleted", { warehouseId: id, unassignedUsers: warehouse._count.users });
+    log.info("warehouse deleted", { warehouseId: id, unassignedUsers: warehouse._count.userAssignments });
     // The deleted warehouse is still in the cached set.
     // The cached array would otherwise outlive the change for the life of the process —
     // which is how a warehouse the picker offers gets refused by the server that offered it.
@@ -273,8 +273,8 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       deleted: true,
       name: warehouse.name,
       message:
-        warehouse._count.users > 0
-          ? `${warehouse.name} deleted. ${warehouse._count.users} user(s) are now unassigned.`
+        warehouse._count.userAssignments > 0
+          ? `${warehouse.name} deleted. ${warehouse._count.userAssignments} user(s) are now unassigned.`
           : `${warehouse.name} deleted.`,
     });
   } catch (error) {

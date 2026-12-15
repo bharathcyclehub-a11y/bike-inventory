@@ -6,7 +6,7 @@ import { successResponse, errorResponse, paginatedResponse, parseSearchParams } 
 import { stockCountSchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { canAccessStore, canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessStore, canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { getBinQtyMap } from "@/lib/units/bin-qty";
 import { productIdsForBinRules } from "@/lib/bins/rule-products";
 import {
@@ -38,11 +38,12 @@ export async function GET(req: NextRequest) {
     // Non-admins only see their own assigned stock counts
     const isAdmin = await userCan(user.id, "stock_audit", "approve");
     const scope = getUserSiteScope(user);
-    const scopeFilter = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { storeId: scope.storeId }
-        : {};
+    const scopeFilter =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : scope.storeIds.length > 0
+          ? { storeId: { in: scopedStoreIds(scope) } }
+          : {};
 
     const where = {
       ...(statuses && statuses.length > 0 && { status: { in: statuses } }),

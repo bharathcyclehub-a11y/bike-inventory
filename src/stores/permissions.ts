@@ -62,8 +62,9 @@ interface PermissionState {
     id: string;
     name: string;
     email: string;
-    storeId?: string | null;
-    warehouseId?: string | null;
+    storeIds?: string[];
+    warehouseIds?: string[];
+    warehouseStoreIds?: string[];
   } | null;
   role: { key: string; name: string } | null;
   permissions: PermissionMap;
