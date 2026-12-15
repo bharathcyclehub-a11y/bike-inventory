@@ -440,6 +440,7 @@ export async function POST(req: NextRequest) {
       matchedIds.length > 0 || proposedSkus.length > 0
         ? prisma.product.findMany({
             where: {
+              status: "ACTIVE",
               OR: [
                 ...(matchedIds.length > 0 ? [{ id: { in: matchedIds } }] : []),
                 ...(proposedSkus.length > 0 ? [{ sku: { in: proposedSkus } }] : []),

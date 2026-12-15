@@ -175,7 +175,7 @@ export async function GET(req: NextRequest) {
       ...(and.length > 0 && { AND: and }),
       ...(categoryIds && { categoryId: categoryIds.length === 1 ? categoryIds[0] : { in: categoryIds } }),
       ...(brandId && { brandId }),
-      ...(status && { status: status as never }),
+      status: "ACTIVE" as const,
       ...(minStock !== undefined && maxStock !== undefined
         ? { currentStock: { gte: minStock, lte: maxStock } }
         : minStock !== undefined ? { currentStock: { gte: minStock } }

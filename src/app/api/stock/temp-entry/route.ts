@@ -8,6 +8,7 @@ import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { LIVE_UNIT_STATUSES } from "@/lib/units";
 import { reviewTempStockEntry, userCanReviewTempStock } from "@/lib/stock/temp-entry";
+import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
 
 const createSchema = z.object({
   binId: z.string().min(1),
@@ -23,19 +24,34 @@ const bulkReviewSchema = z.object({
   action: z.enum(["approve", "reject"]),
 });
 
-async function resolveFloorWarehouseId(userId: string): Promise<string | null> {
-  const userRow = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { warehouseId: true, warehouse: { select: { id: true, kind: true } } },
+async function resolveAccessibleWarehouses(
+  user: { storeId?: string | null; warehouseId?: string | null },
+  requestedWarehouseId?: string | null
+) {
+  const scope = getUserSiteScope({
+    storeId: user.storeId ?? null,
+    warehouseId: user.warehouseId ?? null,
   });
-  if (userRow?.warehouseId) return userRow.warehouseId;
 
-  const primaryFloor = await prisma.warehouse.findFirst({
-    where: { isActive: true, kind: "FLOOR" },
-    orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
-    select: { id: true },
+  const warehouses = await prisma.warehouse.findMany({
+    where: {
+      isActive: true,
+      ...(scope.warehouseId
+        ? { id: scope.warehouseId }
+        : scope.storeId
+          ? { storeId: scope.storeId }
+          : {}),
+    },
+    orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { createdAt: "asc" }],
+    select: { id: true, code: true, name: true, kind: true },
   });
-  return primaryFloor?.id ?? null;
+
+  if (warehouses.length === 0) return { warehouses, activeWarehouseId: null };
+  const matched =
+    requestedWarehouseId && warehouses.some((w) => w.id === requestedWarehouseId)
+      ? requestedWarehouseId
+      : warehouses[0].id;
+  return { warehouses, activeWarehouseId: matched };
 }
 
 /**
@@ -71,6 +87,8 @@ export async function GET(req: NextRequest) {
               { sku: { contains: w, mode: "insensitive" } },
               { name: { contains: w, mode: "insensitive" } },
               { color: { contains: w, mode: "insensitive" } },
+              { brand: { name: { contains: w, mode: "insensitive" } } },
+              { category: { name: { contains: w, mode: "insensitive" } } },
             ],
           })),
         },
@@ -80,16 +98,21 @@ export async function GET(req: NextRequest) {
           name: true,
           color: true,
           brand: { select: { name: true } },
+          category: { select: { name: true } },
         },
-        take: 15,
+        take: 40,
         orderBy: { name: "asc" },
       });
       return successResponse({ products });
     }
 
-    const warehouseId = await resolveFloorWarehouseId(user.id);
+    const requestedWarehouseId = req.nextUrl.searchParams.get("warehouseId")?.trim() || null;
+    const { warehouses, activeWarehouseId: warehouseId } = await resolveAccessibleWarehouses(
+      user,
+      requestedWarehouseId
+    );
     if (!warehouseId) {
-      return errorResponse("No active floor warehouse found", 404);
+      return errorResponse("No active warehouse found for your account", 404);
     }
 
     const [warehouse, bins, entries] = await Promise.all([
@@ -162,7 +185,14 @@ export async function GET(req: NextRequest) {
     }));
 
     const canApprove = canEditTemp || canEditStock || canApproveAudit;
-    return successResponse({ warehouse, bins, entries: enrichedEntries, canApprove, currentUserId: user.id });
+    return successResponse({
+      warehouse,
+      warehouses,
+      bins,
+      entries: enrichedEntries,
+      canApprove,
+      currentUserId: user.id,
+    });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed to load temp stock", 500);
@@ -190,9 +220,22 @@ export async function POST(req: NextRequest) {
     const input = createSchema.parse(await req.json());
     const bin = await prisma.bin.findUnique({
       where: { id: input.binId },
-      select: { id: true, warehouseId: true, code: true },
+      select: {
+        id: true,
+        warehouseId: true,
+        code: true,
+        warehouse: { select: { id: true, storeId: true } },
+      },
     });
     if (!bin) return errorResponse("Selected bin not found", 404);
+    if (
+      !canAccessWarehouse(getUserSiteScope(user), {
+        id: bin.warehouse.id,
+        storeId: bin.warehouse.storeId,
+      })
+    ) {
+      return errorResponse("Selected bin is outside your warehouse access scope", 403);
+    }
 
     let productId = input.productId ?? null;
     let scannedCode: string | null = null;
@@ -202,9 +245,10 @@ export async function POST(req: NextRequest) {
       if (clean.toUpperCase().startsWith("UNIT:")) clean = clean.slice(5).trim();
       scannedCode = clean;
 
-      // Try unitCode -> product, else exact SKU, else -code suffix
+      // Try unitCode -> active product, else exact active SKU, else -code suffix
       const unit = await prisma.inventoryUnit.findFirst({
         where: {
+          product: { status: "ACTIVE" },
           OR: [
             { unitCode: { equals: clean, mode: "insensitive" } },
             { frameNumber: { equals: clean, mode: "insensitive" } },
@@ -227,6 +271,12 @@ export async function POST(req: NextRequest) {
         });
         if (prod) productId = prod.id;
       }
+    } else if (productId) {
+      const activeProd = await prisma.product.findFirst({
+        where: { id: productId, status: "ACTIVE" },
+        select: { id: true },
+      });
+      if (!activeProd) productId = null;
     }
 
     if (!productId) {

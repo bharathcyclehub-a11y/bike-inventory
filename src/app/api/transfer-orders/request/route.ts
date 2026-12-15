@@ -101,7 +101,7 @@ export async function POST(req: NextRequest) {
       qtyByProduct.set(item.productId, (qtyByProduct.get(item.productId) ?? 0) + item.quantity);
     }
     const products = await prisma.product.findMany({
-      where: { id: { in: [...qtyByProduct.keys()] } },
+      where: { id: { in: [...qtyByProduct.keys()] }, status: "ACTIVE" },
       select: { id: true, name: true },
     });
     if (products.length !== qtyByProduct.size) {

@@ -255,6 +255,18 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     actions: ["view", "create", "edit", "delete", "approve"],
   },
   {
+    key: "temp_stock",
+    label: "Temp Stock",
+    description: "Temporary stock entries, approval and barcode printing",
+    icon: "ClipboardCheck",
+    route: "/stock/temp-entry",
+    parentKey: "stock_management",
+    group: "Operations",
+    sortOrder: 117,
+    actions: ["view", "create", "edit", "delete", "approve"],
+    inheritGrantsFrom: { view: ["stock_audit.view"], create: ["stock_audit.create"], edit: ["stock_audit.edit"], delete: ["stock_audit.delete"], approve: ["stock_audit.approve"] },
+  },
+  {
     // A ROOT again and routeless (plan 1709, R32): bins are a tab of Admin › Settings › Store
     // management (/stores), so this module only holds the bins.* grants. It cannot stay a child
     // of `store_management`, which is itself a child of `settings` now — a grandchild renders

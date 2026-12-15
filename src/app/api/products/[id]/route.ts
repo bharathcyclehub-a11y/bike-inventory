@@ -59,7 +59,7 @@ export async function GET(
       },
     });
 
-    if (!product) {
+    if (!product || product.status !== "ACTIVE") {
       return errorResponse("Product not found", 404);
     }
 

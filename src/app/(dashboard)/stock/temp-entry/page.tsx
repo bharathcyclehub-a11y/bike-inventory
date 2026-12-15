@@ -7,21 +7,16 @@ import {
   Trash2,
   Search,
   Loader2,
-  ScanBarcode,
-  Keyboard,
   RefreshCw,
   ChevronDown,
   ChevronRight,
   User as UserIcon,
   MapPin,
-  Minus,
-  Plus,
   CheckCheck,
   Printer,
   Pencil,
 } from "lucide-react";
 import { WorkbenchHeader } from "@/components/ui/workbench";
-import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
 import { Card, CardContent } from "@/components/ui/card";
 import { useDebounce } from "@/hooks/use-debounce";
@@ -56,8 +51,16 @@ interface TempEntryRow {
   unitIds?: string[];
 }
 
+interface WarehouseOption {
+  id: string;
+  code: string;
+  name: string;
+  kind: string;
+}
+
 interface TempEntryData {
   warehouse: { id: string; name: string } | null;
+  warehouses?: WarehouseOption[];
   bins: BinRow[];
   entries: TempEntryRow[];
   canApprove: boolean;
@@ -89,9 +92,10 @@ export default function TempStockEntryPage() {
   const [refreshing, setRefreshing] = useState(false);
 
   // Entry form state
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState("");
   const [selectedBinId, setSelectedBinId] = useState("");
-  const [entryMode, setEntryMode] = useState<"scan" | "manual">("scan");
-  const [qty, setQty] = useState(1);
+  const [rowQtyMap, setRowQtyMap] = useState<Record<string, string>>({});
+  const getRowQty = (id: string) => Math.max(0, Math.min(100, parseInt(rowQtyMap[id] ?? "", 10) || 0));
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebounce(search, 250);
   const [searchResults, setSearchResults] = useState<ProductOption[]>([]);
@@ -123,16 +127,27 @@ export default function TempStockEntryPage() {
     heading: string;
   } | null>(null);
 
-  const loadData = useCallback(async (silent = false) => {
-    if (silent) setRefreshing(true);
-    const res = await apiTry<TempEntryData>("/api/stock/temp-entry");
-    if (res.data) {
-      setData(res.data);
-      setSelectedBinId((prev) => prev || res.data!.bins[0]?.id || "");
-    }
-    setLoading(false);
-    setRefreshing(false);
-  }, []);
+  const loadData = useCallback(
+    async (silent = false, warehouseIdOverride?: string) => {
+      if (silent) setRefreshing(true);
+      const targetWh = warehouseIdOverride ?? selectedWarehouseId;
+      const url = targetWh
+        ? `/api/stock/temp-entry?warehouseId=${encodeURIComponent(targetWh)}`
+        : "/api/stock/temp-entry";
+      const res = await apiTry<TempEntryData>(url);
+      if (res.data) {
+        setData(res.data);
+        if (res.data.warehouse?.id) {
+          setSelectedWarehouseId(res.data.warehouse.id);
+        }
+        const binIds = new Set(res.data.bins.map((b) => b.id));
+        setSelectedBinId((prev) => (prev && binIds.has(prev) ? prev : res.data!.bins[0]?.id || ""));
+      }
+      setLoading(false);
+      setRefreshing(false);
+    },
+    [selectedWarehouseId]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -141,6 +156,9 @@ export default function TempStockEntryPage() {
       if (cancelled) return;
       if (res.data) {
         setData(res.data);
+        if (res.data.warehouse?.id) {
+          setSelectedWarehouseId(res.data.warehouse.id);
+        }
         setSelectedBinId((prev) => prev || res.data!.bins[0]?.id || "");
       }
       setLoading(false);
@@ -169,6 +187,16 @@ export default function TempStockEntryPage() {
     };
   }, [debouncedSearch]);
 
+  function handleSwitchWarehouse(whId: string) {
+    if (!whId || whId === selectedWarehouseId) return;
+    setSelectedWarehouseId(whId);
+    setSelectedBinId("");
+    setFilterBinId("ALL");
+    setFilterUserId("ALL");
+    setCollapsedBins(new Set());
+    void loadData(true, whId);
+  }
+
   function handleSelectBin(binId: string) {
     setSelectedBinId(binId);
     if (followSelectedBin) {
@@ -176,40 +204,13 @@ export default function TempStockEntryPage() {
     }
   }
 
-  async function handleScanAdd(barcode: string): Promise<boolean> {
-    if (!selectedBinId) {
-      setMessage({ type: "err", text: "Select a Bin first." });
-      return false;
-    }
-    setBusy(true);
-    setMessage(null);
-    const res = await apiTry<TempEntryRow>("/api/stock/temp-entry", {
-      method: "POST",
-      json: {
-        binId: selectedBinId,
-        barcode,
-        quantity: 1,
-        entryMethod: "SCANNED",
-      },
-    });
-    setBusy(false);
-    if (res.error || !res.data) {
-      setMessage({ type: "err", text: res.error || "Could not add scanned cycle." });
-      return false;
-    }
-    setMessage({
-      type: "ok",
-      text: `Staged (SCANNED): ${res.data.product.name} in ${res.data.bin.code}`,
-    });
-    void loadData(true);
-    return true;
-  }
-
   async function handleTypedAdd(product: ProductOption) {
     if (!selectedBinId) {
       setMessage({ type: "err", text: "Select a Bin first." });
       return;
     }
+    const entered = getRowQty(product.id);
+    const quantity = entered > 0 ? entered : 1;
     setBusy(true);
     setMessage(null);
     const res = await apiTry<TempEntryRow>("/api/stock/temp-entry", {
@@ -217,7 +218,7 @@ export default function TempStockEntryPage() {
       json: {
         binId: selectedBinId,
         productId: product.id,
-        quantity: qty,
+        quantity,
         entryMethod: "TYPED",
       },
     });
@@ -226,13 +227,68 @@ export default function TempStockEntryPage() {
       setMessage({ type: "err", text: res.error || "Could not stage product." });
       return;
     }
-    setSearch("");
-    setSearchResults([]);
-    setQty(1);
+    setRowQtyMap((prev) => {
+      const next = { ...prev };
+      delete next[product.id];
+      return next;
+    });
     setMessage({
       type: "ok",
       text: `Staged (TYPED ×${res.data.quantity}): ${product.name} in ${res.data.bin.code}`,
     });
+    void loadData(true);
+  }
+
+  async function handleAddAllEntered() {
+    if (!selectedBinId) {
+      setMessage({ type: "err", text: "Select a Bin first." });
+      return;
+    }
+    const items = searchResults
+      .map((p) => ({ product: p, quantity: getRowQty(p.id) }))
+      .filter((x) => x.quantity > 0);
+    if (items.length === 0) {
+      setMessage({ type: "err", text: "Enter a quantity on at least one product." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    let okCount = 0;
+    let totalUnits = 0;
+    let binCode = "";
+    const failed: string[] = [];
+    for (const item of items) {
+      const res = await apiTry<TempEntryRow>("/api/stock/temp-entry", {
+        method: "POST",
+        json: {
+          binId: selectedBinId,
+          productId: item.product.id,
+          quantity: item.quantity,
+          entryMethod: "TYPED",
+        },
+      });
+      if (res.error || !res.data) {
+        failed.push(`${item.product.sku}: ${res.error || "failed"}`);
+      } else {
+        okCount += 1;
+        totalUnits += res.data.quantity;
+        binCode = res.data.bin.code;
+        setRowQtyMap((prev) => {
+          const next = { ...prev };
+          delete next[item.product.id];
+          return next;
+        });
+      }
+    }
+    setBusy(false);
+    if (failed.length > 0) {
+      setMessage({ type: "err", text: `Added ${okCount} items, failed: ${failed.join("; ")}` });
+    } else {
+      setMessage({
+        type: "ok",
+        text: `Staged ${okCount} items (${totalUnits} units) in ${binCode}`,
+      });
+    }
     void loadData(true);
   }
 
@@ -523,6 +579,32 @@ export default function TempStockEntryPage() {
         {/* Entry Card */}
         <Card className="border-slate-300 bg-white lg:sticky lg:top-4">
           <CardContent className="p-4 space-y-3.5">
+            {(data?.warehouses?.length ?? 0) > 1 && (
+              <div>
+                <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 block mb-1.5">
+                  Warehouse / Location
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {(data?.warehouses ?? []).map((w) => {
+                    const isActive = (selectedWarehouseId || data?.warehouse?.id) === w.id;
+                    return (
+                      <button
+                        key={w.id}
+                        type="button"
+                        onClick={() => handleSwitchWarehouse(w.id)}
+                        className={`h-8 px-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          isActive
+                            ? "bg-[#185ad8] text-white"
+                            : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400"
+                        }`}
+                      >
+                        {w.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div>
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700">
@@ -573,140 +655,106 @@ export default function TempStockEntryPage() {
               </div>
             </div>
 
-            {/* Clean Mode Switch: Barcode Scan vs Manual Search */}
+            {/* Search & Add (no scanner tab needed in Temp Stock) */}
             <div className="space-y-2.5 pt-1 border-t border-slate-100">
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200/80">
-                <button
-                  type="button"
-                  onClick={() => setEntryMode("scan")}
-                  className={`min-h-[38px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    entryMode === "scan"
-                      ? "bg-emerald-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  <ScanBarcode className="h-3.5 w-3.5" />
-                  <span>Scan Barcode</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEntryMode("manual")}
-                  className={`min-h-[38px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    entryMode === "manual"
-                      ? "bg-slate-900 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  <Keyboard className="h-3.5 w-3.5" />
-                  <span>Search &amp; Add</span>
-                </button>
+              <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 block">
+                2. Search &amp; Add Products
+              </label>
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSearch(val);
+                    if (val.trim().length < 2) {
+                      setSearchResults([]);
+                      setSearching(false);
+                    } else {
+                      setSearching(true);
+                    }
+                  }}
+                  placeholder="Type model name or SKU..."
+                  className="w-full h-11 pl-9 pr-3 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-slate-900"
+                />
               </div>
 
-              {entryMode === "scan" ? (
-                <div className="space-y-1.5">
-                  <InlineBarcodeInput
-                    label="Scan cycle barcode"
-                    placeholder="Scan SN barcode (e.g. C24MS-1234-1)"
-                    buttonLabel="Stage"
-                    loading={busy}
-                    onScan={handleScanAdd}
-                  />
-                  <p className="text-[11px] text-slate-500">
-                    Tagged <strong className="text-emerald-700">SCANNED</strong>. Switch to{" "}
-                    <button
-                      type="button"
-                      onClick={() => setEntryMode("manual")}
-                      className="underline font-semibold text-slate-700 cursor-pointer"
-                    >
-                      Search &amp; Add
-                    </button>{" "}
-                    if searching by model name.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2">
-                    <div className="relative flex-1">
-                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="search"
-                        value={search}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setSearch(val);
-                          if (val.trim().length < 2) {
-                            setSearchResults([]);
-                            setSearching(false);
-                          } else {
-                            setSearching(true);
-                          }
-                        }}
-                        placeholder="Type model name or SKU..."
-                        className="w-full h-11 pl-9 pr-3 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-slate-900"
-                      />
-                    </div>
-                    <div className="inline-flex items-center rounded-lg border border-slate-300 h-11 bg-white">
+              {searching && (
+                <p className="text-xs text-slate-500 flex items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Searching…
+                </p>
+              )}
+
+              {searchResults.length > 0 && (() => {
+                const selectedRows = searchResults
+                  .map((p) => ({ p, q: getRowQty(p.id) }))
+                  .filter((x) => x.q > 0);
+                const selectedTotalUnits = selectedRows.reduce((s, x) => s + x.q, 0);
+                return (
+                  <div className="space-y-2">
+                    {selectedRows.length > 0 && (
                       <button
                         type="button"
-                        aria-label="Decrease quantity"
-                        onClick={() => setQty((v) => Math.max(1, v - 1))}
-                        className="w-8 h-full inline-flex items-center justify-center text-slate-600 hover:bg-slate-50 rounded-l-lg cursor-pointer"
+                        disabled={busy}
+                        onClick={() => void handleAddAllEntered()}
+                        className="w-full h-10 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
-                        <Minus className="h-3.5 w-3.5" />
+                        <span>
+                          Add All Entered ({selectedTotalUnits} {selectedTotalUnits === 1 ? "unit" : "units"} · {selectedRows.length} {selectedRows.length === 1 ? "item" : "items"})
+                        </span>
                       </button>
-                      <input
-                        type="number"
-                        min={1}
-                        max={100}
-                        value={qty}
-                        onChange={(e) => setQty(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
-                        aria-label="Quantity"
-                        className="w-10 h-full text-center font-mono text-sm font-bold focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        aria-label="Increase quantity"
-                        onClick={() => setQty((v) => Math.min(100, v + 1))}
-                        className="w-8 h-full inline-flex items-center justify-center text-slate-600 hover:bg-slate-50 rounded-r-lg cursor-pointer"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
+                    )}
+                    <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                      {searchResults.map((p) => {
+                        const rawQty = rowQtyMap[p.id] ?? "";
+                        const rowQty = getRowQty(p.id);
+                        return (
+                          <div
+                            key={p.id}
+                            className="px-2.5 py-2.5 flex items-center gap-2.5 hover:bg-slate-50"
+                          >
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              value={rawQty}
+                              placeholder="0"
+                              onFocus={(e) => e.target.select()}
+                              onChange={(e) => {
+                                const cleaned = e.target.value.replace(/\D/g, "").slice(0, 3);
+                                setRowQtyMap((prev) => ({ ...prev, [p.id]: cleaned }));
+                              }}
+                              aria-label={`Quantity for ${p.sku}`}
+                              className={`w-12 h-9 shrink-0 rounded-lg border text-center font-mono text-sm font-bold focus:outline-none ${
+                                rowQty > 0
+                                  ? "border-emerald-500 bg-emerald-50 text-emerald-900"
+                                  : "border-slate-300 bg-white text-slate-900 focus:border-slate-900"
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-semibold text-slate-900 break-words">{p.name}</p>
+                              <p className="text-[11px] font-mono text-slate-500">
+                                {p.sku}
+                                {p.brand ? ` · ${p.brand.name}` : ""}
+                                {p.color ? ` · ${p.color}` : ""}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleTypedAdd(p)}
+                              className="shrink-0 h-8 rounded-md bg-slate-900 hover:bg-slate-800 text-white px-2.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              + Add{rowQty > 0 ? ` ×${rowQty}` : ""}
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-
-                  {searching && (
-                    <p className="text-xs text-slate-500 flex items-center gap-1.5">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Searching…
-                    </p>
-                  )}
-
-                  {searchResults.length > 0 && (
-                    <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 max-h-64 overflow-y-auto">
-                      {searchResults.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleTypedAdd(p)}
-                          className="w-full px-3 py-2.5 text-left hover:bg-slate-50 flex items-center justify-between gap-2 cursor-pointer"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 break-words">{p.name}</p>
-                            <p className="text-[11px] font-mono text-slate-500">
-                              {p.sku}
-                              {p.brand ? ` · ${p.brand.name}` : ""}
-                              {p.color ? ` · ${p.color}` : ""}
-                            </p>
-                          </div>
-                          <span className="shrink-0 rounded-md bg-slate-900 text-white px-2.5 py-1 text-xs font-semibold">
-                            + Add ×{qty}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
+                );
+              })()}
             </div>
           </CardContent>
         </Card>

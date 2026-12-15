@@ -45,7 +45,7 @@ const STOCK_COLUMNS: ExportColumn[] = [
   { header: "Bin", key: "bin.code" },
 ];
 
-type QuickFilter = "ALL" | "IN_STOCK" | "NO_STOCK" | "LOW_STOCK" | "INACTIVE" | "NEEDS_DETAILS" | "NO_ASSEMBLY";
+type QuickFilter = "ALL" | "IN_STOCK" | "NO_STOCK" | "LOW_STOCK" | "NEEDS_DETAILS" | "NO_ASSEMBLY";
 
 const QUICK_CHIPS: { key: QuickFilter; label: string }[] = [
   { key: "ALL", label: "All" },
@@ -54,7 +54,6 @@ const QUICK_CHIPS: { key: QuickFilter; label: string }[] = [
   { key: "LOW_STOCK", label: "Low Stock" },
   { key: "NEEDS_DETAILS", label: "Needs details" },
   { key: "NO_ASSEMBLY", label: "No assembly" },
-  { key: "INACTIVE", label: "Inactive" },
 ];
 
 interface LocMeta {
@@ -198,9 +197,7 @@ function StockByLocationScreen({ location }: { location: string }) {
 
     if (debouncedSearch) params.set("search", debouncedSearch);
 
-    if (quickFilter === "INACTIVE") {
-      params.set("status", "INACTIVE");
-    } else if (quickFilter === "IN_STOCK") {
+    if (quickFilter === "IN_STOCK") {
       params.set("status", "ACTIVE");
       params.set("minStock", "1");
     } else if (quickFilter === "NO_STOCK") {

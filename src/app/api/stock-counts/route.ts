@@ -282,7 +282,7 @@ export async function POST(req: NextRequest) {
           const validProducts = await prisma.product.findMany({
             where: {
               id: { in: candidateIds },
-              OR: [{ status: "ACTIVE" }, { id: { in: stockedProdIds } }],
+              status: "ACTIVE",
             },
             select: { id: true },
           });
@@ -421,7 +421,7 @@ export async function POST(req: NextRequest) {
       // Brand count (`productIds` provided without `binId`) — verify-only warehouse scope
       const products = productIds?.length
         ? await prisma.product.findMany({
-            where: { id: { in: productIds } },
+            where: { id: { in: productIds }, status: "ACTIVE" },
             select: { id: true, currentStock: true },
           })
         : [];
