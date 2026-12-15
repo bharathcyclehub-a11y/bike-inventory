@@ -101,16 +101,20 @@ export interface ResolvedAccess {
     email: string;
     isActive: boolean;
     /**
-     * The site this user is pinned to, or null for somebody who works across all of them.
+     * The sites this user is assigned to — MANY stores and MANY warehouses (UserStore /
+     * UserWarehouse join rows). Empty arrays mean no assignment there; both empty is a
+     * user who works across all sites (e.g. Administrator). Warehouse assignments NARROW
+     * store assignments; `warehouseStoreIds` carries each assigned warehouse's parent
+     * store so store-level checks answer for warehouse-pinned users too.
      *
-     * `User.warehouseId` has existed for a long time and NOTHING has ever read it. P14 is the
-     * first site scoping in the application: a clerk pinned to one warehouse may dispatch only
-     * from it and receive only into it. It rides along here rather than in a second query for
-     * the reason the identity fields do — this statement already touches the row, and the
-     * codebase deliberately consolidated to ONE User read per guarded request.
+     * Fetched in a SEPARATE query below, not joined into the permission SQL: joining two
+     * one-to-many assignment tables into that LEFT JOIN walk would multiply every
+     * permission row and duplicate modules. One extra indexed lookup inside the same
+     * 15s cache is the cheap price for keeping the walk intact.
      */
-    warehouseId: string | null;
-    storeId: string | null;
+    storeIds: string[];
+    warehouseIds: string[];
+    warehouseStoreIds: string[];
     navTabs: string[];
   } | null;
   /** module key -> { action -> true }. Absent action means "not granted". */
@@ -137,8 +141,6 @@ interface AccessJoinRow {
   user_name: string;
   user_email: string;
   user_is_active: boolean;
-  user_warehouse_id: string | null;
-  user_store_id: string | null;
   user_nav_tabs: string[] | null;
   role_id: string;
   role_key: string;
@@ -176,8 +178,6 @@ export const getAccess = cache(async (userId: string): Promise<ResolvedAccess> =
       u."name"                           AS "user_name",
       u."email"                          AS "user_email",
       u."isActive"                       AS "user_is_active",
-      u."warehouseId"                    AS "user_warehouse_id",
-      COALESCE(u."storeId", w."storeId") AS "user_store_id",
       u."navTabs"                        AS "user_nav_tabs",
       r."id"                             AS "role_id",
       r."key"                            AS "role_key",
@@ -199,7 +199,6 @@ export const getAccess = cache(async (userId: string): Promise<ResolvedAccess> =
       pm."sortOrder"                     AS "parent_sort_order"
     FROM "User" u
     INNER JOIN "roles" r ON r."id" = u."roleId"
-    LEFT JOIN "Warehouse" w ON w."id" = u."warehouseId"
     LEFT JOIN "role_permissions" rp ON rp."roleId" = r."id"
     LEFT JOIN "permissions" p ON p."id" = rp."permissionId"
     LEFT JOIN "modules" m ON m."id" = p."moduleId" AND m."isActive" = true
@@ -212,6 +211,21 @@ export const getAccess = cache(async (userId: string): Promise<ResolvedAccess> =
   if (rows.length === 0) {
     return EMPTY_ACCESS(userId);
   }
+
+  // Site assignments ride along (see ResolvedAccess.user): two small indexed lookups,
+  // still inside the cache, so a guarded request stays at a constant query count.
+  const [storeRows, warehouseRows] = await Promise.all([
+    prisma.userStore.findMany({
+      where: { userId },
+      select: { storeId: true },
+      orderBy: { store: { sortOrder: "asc" } },
+    }),
+    prisma.userWarehouse.findMany({
+      where: { userId },
+      select: { warehouseId: true, warehouse: { select: { storeId: true } } },
+      orderBy: { warehouse: { sortOrder: "asc" } },
+    }),
+  ]);
 
   const head = rows[0];
   const permissions: ResolvedAccess["permissions"] = {};
@@ -268,8 +282,9 @@ export const getAccess = cache(async (userId: string): Promise<ResolvedAccess> =
       name: head.user_name,
       email: head.user_email,
       isActive: head.user_is_active,
-      warehouseId: head.user_warehouse_id,
-      storeId: head.user_store_id,
+      storeIds: storeRows.map((r) => r.storeId),
+      warehouseIds: warehouseRows.map((r) => r.warehouseId),
+      warehouseStoreIds: [...new Set(warehouseRows.map((r) => r.warehouse.storeId))],
       navTabs: head.user_nav_tabs ?? [],
     },
     permissions,

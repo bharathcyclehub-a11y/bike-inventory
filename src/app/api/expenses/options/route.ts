@@ -26,8 +26,7 @@ export async function GET() {
     const user = await requireFeature("expenses", "create");
     const since = new Date(Date.now() - RECENT_DAYS * 24 * 60 * 60 * 1000);
 
-    const [me, stores, users, recent] = await Promise.all([
-      prisma.user.findUnique({ where: { id: user.id }, select: { id: true, name: true, storeId: true } }),
+    const [stores, users, recent] = await Promise.all([
       listStores(),
       prisma.user.findMany({
         where: { isActive: true },
@@ -44,7 +43,14 @@ export async function GET() {
     ]);
 
     const result = {
-      me: { id: user.id, name: me?.name ?? user.name, storeId: me?.storeId ?? null },
+      // `storeId` keeps its old meaning for the form's auto-select: the person's single
+      // assigned store, or null when they have zero or several. `storeIds` is the full set.
+      me: {
+        id: user.id,
+        name: user.name,
+        storeId: user.storeIds.length === 1 ? user.storeIds[0] : null,
+        storeIds: user.storeIds,
+      },
       stores: stores.map((s) => ({ id: s.id, code: s.code, name: s.name })),
       users,
       recentPayers: recent.map((r) => ({ name: r.paidBy, count: r._count._all })),

@@ -96,8 +96,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return errorResponse("This transfer has no source warehouse recorded, so it cannot be dispatched.", 400);
     }
 
-    // Warehouse-scoped custody: staff send only from their own location.
-    if (user.warehouseId && user.warehouseId !== sourceId) {
+    // Warehouse-scoped custody: staff send only from their own location(s).
+    if (user.warehouseIds.length > 0 && !user.warehouseIds.includes(sourceId)) {
       return errorResponse("You can only send stock from your own location.", 403);
     }
 

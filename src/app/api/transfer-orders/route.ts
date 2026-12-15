@@ -12,7 +12,7 @@ import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { z } from "zod";
 import { listWarehouses, type WarehouseRef } from "@/lib/warehouses";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { transferItemSchema, validateTransferItems, isRefusal } from "@/lib/transfers/items";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { notifyTransferApprovalRequested } from "@/lib/approvals/actions/transfer";
@@ -116,10 +116,20 @@ export async function GET(req: NextRequest) {
       ...(statusFilter && { status: statusFilter }),
       // The receiving clerk's "incoming to me" view, served by the [toWarehouseId] index.
       ...(toWarehouseId && { toWarehouseId }),
-      ...(scope.warehouseId
-        ? { OR: [{ fromWarehouseId: scope.warehouseId }, { toWarehouseId: scope.warehouseId }] }
-        : scope.storeId
-          ? { OR: [{ fromStoreId: scope.storeId }, { toStoreId: scope.storeId }] }
+      ...(scope.warehouseIds.length > 0
+        ? {
+            OR: [
+              { fromWarehouseId: { in: scope.warehouseIds } },
+              { toWarehouseId: { in: scope.warehouseIds } },
+            ],
+          }
+        : scope.storeIds.length > 0
+          ? {
+              OR: [
+                { fromStoreId: { in: scopedStoreIds(scope) } },
+                { toStoreId: { in: scopedStoreIds(scope) } },
+              ],
+            }
           : {}),
       // IST day bounds, not UTC ones.
       //
@@ -233,27 +243,35 @@ export async function POST(req: NextRequest) {
       log.warn("transfer refused: destination warehouse", { mode, toWarehouseId: data.toWarehouseId });
       return errorResponse("The destination is not an active warehouse", 400);
     }
-    if (user.warehouseId && fromWh.id !== user.warehouseId && toWh.id !== user.warehouseId) {
+    if (
+      user.warehouseIds.length > 0 &&
+      !user.warehouseIds.includes(fromWh.id) &&
+      !user.warehouseIds.includes(toWh.id)
+    ) {
       log.warn("transfer refused: locked warehouse mismatch", {
         userId: user.id,
-        warehouseId: user.warehouseId,
+        warehouseIds: user.warehouseIds,
         fromWarehouseId: fromWh.id,
         toWarehouseId: toWh.id,
       });
       return errorResponse(
-        "Your account is restricted to your assigned warehouse and cannot transfer between other locations",
+        "Your account is restricted to your assigned warehouses and cannot transfer between other locations",
         403
       );
     }
     const scope = getUserSiteScope(user);
-    if (scope.storeId && (fromWh.storeId !== scope.storeId || toWh.storeId !== scope.storeId)) {
-      log.warn("transfer refused: cross-store transfer not permitted for store-scoped user", {
+    const assignedStores = scopedStoreIds(scope);
+    if (
+      assignedStores.length > 0 &&
+      (!assignedStores.includes(fromWh.storeId) || !assignedStores.includes(toWh.storeId))
+    ) {
+      log.warn("transfer refused: outside assigned stores for store-scoped user", {
         userId: user.id,
-        storeId: scope.storeId,
+        storeIds: assignedStores,
         fromStoreId: fromWh.storeId,
         toStoreId: toWh.storeId,
       });
-      return errorResponse("You can only transfer stock within your assigned store", 403);
+      return errorResponse("You can only transfer stock within your assigned stores", 403);
     }
     const kinds = kindsForMode(mode);
     if (fromWh.kind !== kinds.from || toWh.kind !== kinds.to) {

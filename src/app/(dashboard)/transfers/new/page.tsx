@@ -39,6 +39,7 @@ interface SenderStaffOption {
   id: string;
   name: string;
   warehouseId: string | null;
+  warehouseIds: string[];
   roleLabel: string;
 }
 
@@ -101,12 +102,14 @@ function getFilteredSenderStaff(
   staff: SenderStaffOption[],
   fromWhId: string
 ): SenderStaffOption[] {
+  const atSource = (s: SenderStaffOption) =>
+    s.warehouseIds?.includes(fromWhId) || s.warehouseId === fromWhId;
   const matching = staff.filter(
-    (s) => s.warehouseId === fromWhId || s.warehouseId === null
+    (s) => atSource(s) || (s.warehouseIds?.length ?? 0) === 0
   );
   return [...matching].sort((a, b) => {
-    const aPinned = a.warehouseId === fromWhId ? 0 : 1;
-    const bPinned = b.warehouseId === fromWhId ? 0 : 1;
+    const aPinned = atSource(a) ? 0 : 1;
+    const bPinned = atSource(b) ? 0 : 1;
     if (aPinned !== bPinned) return aPinned - bPinned;
     return a.name.localeCompare(b.name);
   });
@@ -116,7 +119,9 @@ function getDefaultAssignee(
   staff: SenderStaffOption[],
   fromWhId: string
 ): string {
-  const pinnedAtSource = staff.filter((s) => s.warehouseId === fromWhId);
+  const pinnedAtSource = staff.filter(
+    (s) => s.warehouseIds?.includes(fromWhId) || s.warehouseId === fromWhId
+  );
   return pinnedAtSource.length === 1 ? pinnedAtSource[0].id : "";
 }
 

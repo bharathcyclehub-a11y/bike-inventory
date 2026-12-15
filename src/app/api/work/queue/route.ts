@@ -128,11 +128,11 @@ export async function GET(req: NextRequest) {
           OR: [{ toWarehouse: { storeId } }, { fromWarehouse: { storeId } }],
         });
       }
-      if (user.warehouseId) {
+      if (user.warehouseIds.length > 0) {
         transferFilters.push({
           OR: [
-            { fromWarehouseId: user.warehouseId },
-            { toWarehouseId: user.warehouseId },
+            { fromWarehouseId: { in: user.warehouseIds } },
+            { toWarehouseId: { in: user.warehouseIds } },
             { assignedToId: user.id },
           ],
         });

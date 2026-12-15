@@ -96,7 +96,7 @@ export async function POST(req: NextRequest) {
           recordId: data.recordId,
           recordRef: data.recordRef?.trim() || null,
           storeId: data.storeId || null,
-          warehouseId: data.warehouseId || user.warehouseId || null,
+          warehouseId: data.warehouseId || user.warehouseIds[0] || null,
           requesterId: user.id,
           reason: data.reason,
           screenshotUrl: data.screenshotUrl || null,
