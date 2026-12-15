@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { listStores } from "@/lib/stores";
 import { listWarehouses } from "@/lib/warehouses";
@@ -37,14 +37,19 @@ export async function GET() {
     const started = Date.now();
 
     const [allStores, allWarehouses] = await Promise.all([listStores(), listWarehouses()]);
+    const storesList = scopedStoreIds(scope);
     const warehouses = allWarehouses.filter((w) => {
-      if (scope.warehouseId && w.id !== scope.warehouseId) return false;
-      if (scope.storeId && w.storeId !== scope.storeId) return false;
+      if (scope.warehouseIds.length > 0 && !scope.warehouseIds.includes(w.id)) return false;
+      if (storesList.length > 0 && (!w.storeId || !storesList.includes(w.storeId))) return false;
       return true;
     });
     const allowedStoreIds = new Set(warehouses.map((w) => w.storeId));
     const stores = allStores.filter((s) =>
-      scope.storeId ? s.id === scope.storeId : scope.warehouseId ? allowedStoreIds.has(s.id) : true
+      storesList.length > 0
+        ? storesList.includes(s.id)
+        : scope.warehouseIds.length > 0
+          ? allowedStoreIds.has(s.id)
+          : true
     );
     const [bins, allHoldings] = await Promise.all([
       prisma.bin.findMany({

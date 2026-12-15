@@ -225,6 +225,7 @@ export async function POST(req: NextRequest) {
       vendorId: data.vendorId || null,
       brandId: data.brandId || null,
       categoryId: data.categoryId || null,
+      warehouseId: data.warehouseId || null,
       billNo: data.billNo,
       billDate: data.billDate,
       dueDate: data.dueDate || null,
@@ -236,7 +237,13 @@ export async function POST(req: NextRequest) {
       fileBase64: data.fileBase64 || null,
       fileName: data.fileName || null,
       lineItems: data.lineItems,
-      actor: { id: user.id, name: user.name },
+      actor: {
+        id: user.id,
+        name: user.name,
+        storeIds: user.storeIds,
+        warehouseIds: user.warehouseIds,
+        warehouseStoreIds: user.warehouseStoreIds,
+      },
     });
 
     return successResponse(

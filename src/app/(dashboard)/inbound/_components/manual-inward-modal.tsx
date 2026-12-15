@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { apiTry } from "@/lib/api-client";
+import { useStores } from "@/hooks/use-sites";
 import type { VendorOption } from "../../purchase-orders/new/_components/vendor-section";
 
 interface ProductSearchHit {
@@ -43,9 +44,21 @@ export function ManualInwardModal({
   vendors: VendorOption[];
   onCreated: (shipmentId: string) => void;
 }) {
+  const { stores, loading: storesLoading } = useStores();
+  const warehouseOptions = stores.flatMap((s) =>
+    s.warehouses.map((w) => ({
+      id: w.id,
+      label: `${w.name} (${s.name})`,
+      kind: w.kind,
+    }))
+  );
+  const defaultWarehouseId =
+    (warehouseOptions.find((w) => w.kind === "GODOWN") ?? warehouseOptions[0])?.id ?? "";
+
   const [open, setOpen] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [vendorId, setVendorId] = useState("");
+  const [warehouseId, setWarehouseId] = useState("");
   const [billNo, setBillNo] = useState("");
   const [billDate, setBillDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [notes, setNotes] = useState("");
@@ -122,6 +135,12 @@ export function ManualInwardModal({
       return;
     }
 
+    const effectiveWarehouseId = warehouseId || defaultWarehouseId;
+    if (warehouseOptions.length > 0 && !effectiveWarehouseId) {
+      setError("Select a receiving warehouse.");
+      return;
+    }
+
     setSaving(true);
     const { data, error: apiErr } = await apiTry<{
       id: string;
@@ -131,6 +150,7 @@ export function ManualInwardModal({
       method: "POST",
       json: {
         vendorId,
+        ...(effectiveWarehouseId ? { warehouseId: effectiveWarehouseId } : {}),
         billNo: billNo.trim(),
         billDate,
         notes: notes.trim() || undefined,
@@ -241,6 +261,30 @@ export function ManualInwardModal({
                         {v.name} {v.zohoVendorId ? "· Zoho Linked" : ""}
                       </option>
                     ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Receiving Warehouse *
+                  </label>
+                  <select
+                    aria-label="Receiving Warehouse"
+                    value={warehouseId || defaultWarehouseId}
+                    onChange={(e) => setWarehouseId(e.target.value)}
+                    disabled={storesLoading}
+                    className="w-full min-h-[44px] sm:min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900"
+                  >
+                    {storesLoading ? (
+                      <option value="">Loading warehouses…</option>
+                    ) : warehouseOptions.length === 0 ? (
+                      <option value="">No warehouse assigned</option>
+                    ) : (
+                      warehouseOptions.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.label}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
                 <div className="sm:col-span-2">

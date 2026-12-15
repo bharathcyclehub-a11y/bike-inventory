@@ -63,6 +63,47 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
   const [statusFilter, setStatusFilter] = useState<"ACTIVE" | "PENDING" | "IN_PROGRESS" | "COMPLETED">("ACTIVE");
   const [mechanicFilter, setMechanicFilter] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+  const [reassigningTaskId, setReassigningTaskId] = useState<string | null>(null);
+  const [reassignTarget, setReassignTarget] = useState<string>("TEAM");
+  const [taskBusyId, setTaskBusyId] = useState<string | null>(null);
+  const [taskActionError, setTaskActionError] = useState("");
+
+  async function handleReassignTask(taskId: string) {
+    setTaskBusyId(taskId);
+    setTaskActionError("");
+    const isTeam = reassignTarget === "TEAM";
+    const { error: failed } = await apiTry(`/api/assembly/tasks/${taskId}`, {
+      method: "PATCH",
+      json: {
+        action: "REASSIGN",
+        assignmentMode: isTeam ? "TEAM" : "INDIVIDUAL",
+        ...(isTeam ? {} : { assignedToId: reassignTarget }),
+      },
+    });
+    setTaskBusyId(null);
+    if (failed) {
+      setTaskActionError(failed);
+      return;
+    }
+    setReassigningTaskId(null);
+    onChanged();
+  }
+
+  async function handleCancelTask(task: AssemblyTask) {
+    if (!confirm(`Cancel unstarted task for ${task.unit.unitCode}?`)) return;
+    setTaskBusyId(task.id);
+    setTaskActionError("");
+    const { error: failed } = await apiTry(`/api/assembly/tasks/${task.id}`, {
+      method: "PATCH",
+      json: { action: "CANCEL" },
+    });
+    setTaskBusyId(null);
+    if (failed) {
+      setTaskActionError(failed);
+      return;
+    }
+    onChanged();
+  }
 
   const held = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -214,6 +255,12 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
         </div>
       </div>
 
+      {taskActionError && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+          {taskActionError}
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
           {loading ? "Loading…" : "No bicycles in this queue."}
@@ -222,6 +269,15 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
         <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white">
           {filtered.map((task) => {
             const act = activityLabel(task.activityType);
+            const isPending = task.status === "PENDING";
+            const isEditingReassign = reassigningTaskId === task.id;
+            const eligibleMechanics = mechanics.filter((m) => {
+              const whIds = m.warehouseIds ?? [];
+              const stIds = m.storeIds ?? [];
+              if (whIds.length === 0 && stIds.length === 0) return true;
+              if (whIds.length > 0) return whIds.includes(task.warehouse.id);
+              return Boolean(task.warehouse.storeId && stIds.includes(task.warehouse.storeId));
+            });
             const rowAccent =
               task.status === "IN_PROGRESS"
                 ? "border-l-4 border-l-blue-600"
@@ -231,37 +287,106 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
             return (
               <div
                 key={task.id}
-                className={`flex flex-col gap-1.5 p-3 text-xs transition-colors hover:bg-slate-50/80 sm:flex-row sm:items-center sm:justify-between ${rowAccent} ${
+                className={`flex flex-col gap-2 p-3 text-xs transition-colors hover:bg-slate-50/80 ${rowAccent} ${
                   task.unit.reservedFor ? "bg-amber-50/20" : ""
                 }`}
               >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-xs font-bold text-slate-900 tabular-nums">{task.unit.unitCode}</span>
-                    <StarChip reservedFor={task.unit.reservedFor} />
-                    <LevelChip level={task.level} />
-                    {act && (
-                      <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
-                        {act}
-                      </span>
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-slate-900 tabular-nums">{task.unit.unitCode}</span>
+                      <StarChip reservedFor={task.unit.reservedFor} />
+                      <LevelChip level={task.level} />
+                      {act && (
+                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                          {act}
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate text-sm font-semibold text-slate-900" title={task.unit.product.name}>
+                      {task.unit.product.name}
+                    </div>
+                    <div className="truncate text-[11px] text-slate-500">
+                      {task.unit.product.brand.name} ·{" "}
+                      <span className="font-semibold text-slate-700">{task.assignedTo?.name ?? "Team Pool"}</span>
+                      {" · "}
+                      {task.warehouse.name}
+                      {" · "}
+                      {new Date(task.assignedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap shrink-0 items-center gap-1.5 self-start sm:self-center">
+                    <Badge variant={statusVariant(task.status)} className="px-2 py-0.5 text-[11px] whitespace-nowrap">
+                      {statusLabel(task.status)}
+                    </Badge>
+                    {isPending && !isEditingReassign && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={taskBusyId === task.id}
+                          onClick={() => {
+                            setTaskActionError("");
+                            setReassignTarget(
+                              task.assignedTo?.id && eligibleMechanics.some((m) => m.id === task.assignedTo?.id)
+                                ? task.assignedTo.id
+                                : eligibleMechanics[0]?.id ?? "TEAM"
+                            );
+                            setReassigningTaskId(task.id);
+                          }}
+                          className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                        >
+                          Reassign
+                        </button>
+                        <button
+                          type="button"
+                          disabled={taskBusyId === task.id}
+                          onClick={() => void handleCancelTask(task)}
+                          className="min-h-[34px] rounded-lg border border-red-200 bg-white px-2.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </>
                     )}
-                  </div>
-                  <div className="truncate text-sm font-semibold text-slate-900" title={task.unit.product.name}>
-                    {task.unit.product.name}
-                  </div>
-                  <div className="truncate text-[11px] text-slate-500">
-                    {task.unit.product.brand.name} ·{" "}
-                    <span className="font-semibold text-slate-700">{task.assignedTo?.name ?? "Team Pool"}</span>
-                    {" · "}
-                    {new Date(task.assignedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2 self-start sm:self-center">
-                  <Badge variant={statusVariant(task.status)} className="px-2 py-0.5 text-[11px] whitespace-nowrap">
-                    {statusLabel(task.status)}
-                  </Badge>
-                </div>
+                {isPending && isEditingReassign && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                    <select
+                      aria-label={`Reassign ${task.unit.unitCode} to`}
+                      value={reassignTarget}
+                      onChange={(e) => setReassignTarget(e.target.value)}
+                      className="min-h-[38px] flex-1 min-w-[160px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800"
+                    >
+                      <option value="TEAM">Team Pool ({task.warehouse.name})</option>
+                      {eligibleMechanics.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                          {m.warehouseNames && m.warehouseNames.length > 0 ? ` (${m.warehouseNames.join(", ")})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      size="sm"
+                      type="button"
+                      disabled={taskBusyId === task.id}
+                      onClick={() => void handleReassignTask(task.id)}
+                      className="min-h-[38px] bg-[#185ad8] text-white hover:bg-[#1047b3]"
+                    >
+                      {taskBusyId === task.id ? "Saving…" : "Save"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      type="button"
+                      onClick={() => setReassigningTaskId(null)}
+                      className="min-h-[38px]"
+                    >
+                      Close
+                    </Button>
+                  </div>
+                )}
               </div>
             );
           })}

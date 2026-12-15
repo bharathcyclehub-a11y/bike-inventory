@@ -49,10 +49,17 @@ export async function GET() {
         orderBy: { _sum: { quantity: "desc" } },
         take: 1,
       }),
-      // Count products with NO outward transactions in 90 days
+      // Count stocked products with verified receipt/sale history and NO outward transactions in 90 days
+      // Matches /api/reports/movement DEAD definition (excludes zero stock and UNKNOWN_HISTORY).
       prisma.$queryRaw<[{ count: number }]>`
         SELECT COUNT(*)::int as count FROM "Product" p
         WHERE p.status = 'ACTIVE'
+        AND p."currentStock" > 0
+        AND EXISTS (
+          SELECT 1 FROM "InventoryTransaction" h
+          WHERE h."productId" = p.id
+            AND (h.type = 'OUTWARD' OR (h.type = 'INWARD' AND COALESCE(h.notes, '') NOT LIKE '%[SALES_RETURN]%'))
+        )
         AND NOT EXISTS (
           SELECT 1 FROM "InventoryTransaction" t
           WHERE t."productId" = p.id AND t.type = 'OUTWARD' AND t."createdAt" >= ${ninetyDaysAgo}

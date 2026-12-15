@@ -6,7 +6,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { assemblyTaskCreateSchema } from "@/lib/validations";
 import { assemblyLevelLabel } from "@/lib/assembly-level";
 import { logActivity } from "@/lib/activity-log";
@@ -53,7 +53,7 @@ const reservedForSelect = {
 const unitListInclude = {
   product: { select: productSelect },
   bin: { select: { id: true, code: true, name: true, directions: true } },
-  warehouse: { select: { id: true, name: true, code: true } },
+  warehouse: { select: { id: true, name: true, code: true, storeId: true } },
   reservedForDelivery: reservedForSelect,
 } satisfies Prisma.InventoryUnitInclude;
 
@@ -128,11 +128,13 @@ export async function GET(req: NextRequest) {
     const isSupervisor = await userCan(user.id, "assembly", "approve");
     const isCustodian = await userCan(user.id, "custodian", "view");
     const scope = getUserSiteScope(user);
-    const scopeFilter: Prisma.InventoryUnitWhereInput = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { warehouse: { storeId: scope.storeId } }
-        : {};
+    const stores = scopedStoreIds(scope);
+    const scopeFilter: Prisma.InventoryUnitWhereInput =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { warehouse: { storeId: { in: stores } } }
+          : {};
     const callerRole = await prisma.user.findUnique({
       where: { id: user.id },
       select: { role: { select: { hierarchyLevel: true } } },
@@ -158,8 +160,8 @@ export async function GET(req: NextRequest) {
     }
 
     const where: Prisma.AssemblyTaskWhereInput = {};
-    if (scope.warehouseId) where.warehouseId = scope.warehouseId;
-    else if (scope.storeId) where.warehouse = { storeId: scope.storeId };
+    if (scope.warehouseIds.length > 0) where.warehouseId = { in: scope.warehouseIds };
+    else if (stores.length > 0) where.warehouse = { storeId: { in: stores } };
     if (!isSupervisor || mine) {
       where.OR = [
         { assignedToId: user.id },
@@ -188,7 +190,7 @@ export async function GET(req: NextRequest) {
               },
             },
           },
-          warehouse: { select: { id: true, name: true, code: true, kind: true } },
+          warehouse: { select: { id: true, name: true, code: true, kind: true, storeId: true } },
           assignedTo: { select: { id: true, name: true, email: true } },
           assignedBy: { select: { id: true, name: true } },
         },
@@ -199,11 +201,26 @@ export async function GET(req: NextRequest) {
         : Promise.resolve(null),
       // ?only=tasks: just the Awaiting count, for the tab badge.
       returnSupervisorData && onlyTasks ? prisma.inventoryUnit.count({ where: { ...awaitingBase(), ...scopeFilter } }) : Promise.resolve(0),
-      // Active users for the mechanic picker
+      // Active workshop staff with `assembly.edit` permission, carrying their site scope
       returnSupervisorData
         ? prisma.user.findMany({
-            where: { isActive: true },
-            select: { id: true, name: true, email: true },
+            where: {
+              isActive: true,
+              role: {
+                isActive: true,
+                permissions: { some: { permission: { module: { key: "assembly" }, action: "edit" } } },
+              },
+            },
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: { select: { key: true, name: true } },
+              storeAssignments: { select: { storeId: true } },
+              warehouseAssignments: {
+                select: { warehouseId: true, warehouse: { select: { id: true, name: true, storeId: true } } },
+              },
+            },
             orderBy: { name: "asc" },
           })
         : Promise.resolve([]),
@@ -251,12 +268,29 @@ export async function GET(req: NextRequest) {
       searched: q.length > 0,
     });
 
+    const visibleMechanics = mechanics.map((m) => {
+      const mStoreIds = m.storeAssignments.map((s) => s.storeId);
+      const mWarehouseIds = m.warehouseAssignments.map((w) => w.warehouseId);
+      const mWhStoreIds = m.warehouseAssignments.map((w) => w.warehouse.storeId);
+      return {
+        id: m.id,
+        name: m.name,
+        email: m.email,
+        roleKey: m.role?.key ?? null,
+        roleName: m.role?.name ?? null,
+        warehouseIds: mWarehouseIds,
+        warehouseNames: m.warehouseAssignments.map((w) => w.warehouse.name),
+        storeIds: [...new Set([...mStoreIds, ...mWhStoreIds])],
+      };
+    });
+
     return successResponse({
       tasks,
       pendingUnits: pendingRows?.pendingUnits ?? [],
-      mechanics,
+      mechanics: visibleMechanics,
       serviceAssemblyLogs,
       isSupervisor,
+      isAdmin,
       pendingTotal,
       starredTotal: pendingRows?.starredTotal ?? 0,
       pendingPage,
@@ -502,16 +536,36 @@ export async function POST(req: NextRequest) {
     const assignedToId = assignmentMode === "TEAM" ? null : (rawAssignedToId ?? null);
     const unitIds = [...new Set(sentIds ?? [unitId!])];
 
-    let assignee: { id: string; name: string; isActive: boolean } | null = null;
+    let assignee: { id: string; name: string; isActive: boolean; storeIds: string[]; warehouseIds: string[]; warehouseStoreIds: string[]; warehouseNames: string[] } | null = null;
     if (assignedToId) {
-      assignee = await prisma.user.findUnique({
+      const found = await prisma.user.findUnique({
         where: { id: assignedToId },
-        select: { id: true, name: true, isActive: true },
+        select: {
+          id: true,
+          name: true,
+          isActive: true,
+          storeAssignments: { select: { storeId: true } },
+          warehouseAssignments: {
+            select: { warehouseId: true, warehouse: { select: { name: true, storeId: true } } },
+          },
+        },
       });
-      if (!assignee || !assignee.isActive) {
+      if (!found || !found.isActive) {
         log.warn("assignment refused", { reason: "assignee not active", units: unitIds.length, assignedToId });
         return errorResponse("That mechanic is not an active user — pick another", 400);
       }
+      if (!(await userCan(found.id, "assembly", "edit"))) {
+        return errorResponse(`${found.name} does not have permission to perform workshop assembly`, 400);
+      }
+      assignee = {
+        id: found.id,
+        name: found.name,
+        isActive: found.isActive,
+        storeIds: found.storeAssignments.map((s) => s.storeId),
+        warehouseIds: found.warehouseAssignments.map((w) => w.warehouseId),
+        warehouseStoreIds: found.warehouseAssignments.map((w) => w.warehouse.storeId),
+        warehouseNames: found.warehouseAssignments.map((w) => w.warehouse.name),
+      };
     }
 
     // For the mechanic's push after the commit — kept out of the response shape.
@@ -533,6 +587,17 @@ export async function POST(req: NextRequest) {
         const outOfScope = units.find((u) => !canAccessWarehouse(scope, { id: u.warehouseId, storeId: u.warehouse.storeId }));
         if (outOfScope) {
           throw new Refusal(`Unit ${outOfScope.unitCode} is in ${outOfScope.warehouse.name}, outside your assigned location`, 403);
+        }
+        if (assignee) {
+          const wrongSite = units.find(
+            (u) => !canAccessWarehouse(assignee, { id: u.warehouseId, storeId: u.warehouse.storeId })
+          );
+          if (wrongSite) {
+            const loc = assignee.warehouseNames.length > 0 ? assignee.warehouseNames.join(", ") : "another location";
+            throw new Refusal(
+              `${assignee.name} is assigned to ${loc} and cannot assemble ${wrongSite.unitCode} in ${wrongSite.warehouse.name}. Pick a mechanic at ${wrongSite.warehouse.name} or Team Pool.`
+            );
+          }
         }
 
         if (activityType === "ASSEMBLY") {

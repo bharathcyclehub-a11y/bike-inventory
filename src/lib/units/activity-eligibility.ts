@@ -1,7 +1,8 @@
-import type { AssemblyActivityType, UnitStatus } from "@prisma/client";
+import type { AssemblyActivityType, UnitCondition, UnitStatus } from "@prisma/client";
 
 export interface EligibilityUnitSnapshot {
   status: UnitStatus;
+  unitCondition?: UnitCondition;
   nonAssemblable: boolean;
   assembledAt: Date | string | null;
   lastFinalQcAt?: Date | string | null;
@@ -33,11 +34,17 @@ export function getEligibleActivities(
   const eligible: AssemblyActivityType[] = [];
   const locked: Array<{ activity: AssemblyActivityType; reason: string }> = [];
 
-  if (DEAD_OR_BLOCKED_STATUSES.has(unit.status)) {
+  if (
+    DEAD_OR_BLOCKED_STATUSES.has(unit.status) ||
+    unit.unitCondition === "DAMAGED" ||
+    unit.unitCondition === "REPAIR"
+  ) {
     const reason =
-      unit.status === "DAMAGED"
+      unit.status === "DAMAGED" || unit.unitCondition === "DAMAGED"
         ? "Unit is marked Damaged (non-sellable)"
-        : `Unit status ${unit.status} is not eligible for workshop activity`;
+        : unit.unitCondition === "REPAIR"
+          ? "Unit is in Repair queue (non-sellable)"
+          : `Unit status ${unit.status} is not eligible for workshop activity`;
     return {
       eligible: [],
       locked: [

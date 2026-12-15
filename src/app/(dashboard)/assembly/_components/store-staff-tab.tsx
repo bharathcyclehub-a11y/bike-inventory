@@ -45,7 +45,8 @@ interface ReadyForRoutingRow {
   status: string;
   warehouseId: string;
   reservedForDeliveryId: string | null;
-  bin: { id: string; code: string; name: string } | null;
+  lastFinalQcAt?: string | null;
+  bin: { id: string; code: string; name: string; isDisplayBin?: boolean } | null;
   product: { id: string; name: string; sku: string };
 }
 
@@ -275,14 +276,29 @@ export function StoreStaffTab({
               </CardContent>
             </Card>
           ) : (
-            readyForRouting.map((row) => (
+            readyForRouting.map((row) => {
+              const inDisplay = Boolean(row.bin?.isDisplayBin);
+              const needsPedalPrep = !inDisplay && !row.reservedForDeliveryId;
+              return (
               <Card key={row.id} className="border border-slate-200 bg-white">
                 <CardContent className="space-y-3 p-3.5">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <span className="inline-block rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-slate-700">
-                        {row.reservedForDeliveryId ? "Customer Order" : "Assembled"}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-block rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-slate-700">
+                          {row.reservedForDeliveryId ? "Customer Order" : "Assembled"}
+                        </span>
+                        {inDisplay && row.bin && (
+                          <span className="inline-block rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold uppercase text-indigo-700">
+                            On Display · {row.bin.code}
+                          </span>
+                        )}
+                        {row.lastFinalQcAt && (
+                          <span className="inline-block rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold uppercase text-emerald-700">
+                            QC Passed
+                          </span>
+                        )}
+                      </div>
                       <h3 className="mt-1 text-sm font-bold text-slate-900">{row.product.name}</h3>
                       <p className="text-xs text-slate-500">
                         {row.bin ? `${row.bin.name} (${row.bin.code})` : "Assembly Bin"}
@@ -290,26 +306,29 @@ export function StoreStaffTab({
                     </div>
                     <span className="font-mono text-xs font-bold text-slate-700">SN {row.unitCode}</span>
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className={`grid grid-cols-1 gap-2 ${needsPedalPrep ? "sm:grid-cols-2" : ""}`}>
+                    {needsPedalPrep && (
+                      <Button
+                        disabled={busyId !== null}
+                        onClick={() => assignActivity(row.id, row.unitCode, "DISPLAY_PREP")}
+                        className="min-h-[44px] bg-slate-900 text-white hover:bg-slate-800"
+                      >
+                        Assign Pedal Fixing
+                      </Button>
+                    )}
                     <Button
-                      disabled={busyId !== null}
-                      onClick={() => assignActivity(row.id, row.unitCode, "DISPLAY_PREP")}
-                      className="min-h-[44px] bg-slate-900 text-white hover:bg-slate-800"
-                    >
-                      Assign Pedal Fixing
-                    </Button>
-                    <Button
-                      variant="outline"
+                      variant={needsPedalPrep ? "outline" : "default"}
                       disabled={busyId !== null}
                       onClick={() => assignActivity(row.id, row.unitCode, "FINAL_QC")}
-                      className="min-h-[44px]"
+                      className={`min-h-[44px] ${!needsPedalPrep ? "bg-slate-900 text-white hover:bg-slate-800" : ""}`}
                     >
-                      Assign Final QC
+                      {row.lastFinalQcAt ? "Re-Assign Final QC" : "Assign Final QC"}
                     </Button>
                   </div>
                 </CardContent>
               </Card>
-            ))
+              );
+            })
           )}
         </div>
       )}

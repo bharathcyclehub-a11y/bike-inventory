@@ -36,6 +36,12 @@ interface ResetResult {
   auditsCleared?: number;
 }
 
+function formatCoveragePct(done: number, total: number): number {
+  if (total <= 0) return 0;
+  if (done >= total) return 100;
+  return Math.min(99.9, Math.floor((done / total) * 1000) / 10);
+}
+
 function formatINR(val: number): string {
   const sign = val < 0 ? "-" : val > 0 ? "+" : "";
   return `${sign}₹${Math.abs(val).toLocaleString("en-IN")}`;
@@ -315,6 +321,8 @@ interface DashboardPayload {
     warehouseName: string;
     storeName: string;
     totalBins: number;
+    verifiedBins30d?: number;
+    coveragePercent?: number;
   }>;
   awaitingReview?: Array<{
     id: string;
@@ -424,11 +432,13 @@ export default function StockAuditPage() {
   // Unified active audit for the hero card (works identically for Staff, Manager & Admin)
   const heroAudit = useMemo(() => {
     if (!payload) return null;
-    if (payload.auditorView?.scopedSite && payload.auditorView.heroAudit) {
-      return {
-        ...payload.auditorView.heroAudit,
-        countedUnits: undefined as number | undefined,
-      };
+    if (payload.auditorView?.heroAudit) {
+      if (!activeSite || payload.tier === "auditor") {
+        return {
+          ...payload.auditorView.heroAudit,
+          countedUnits: undefined as number | undefined,
+        };
+      }
     }
     const candidates = payload.liveFloorAudits ?? [];
     const liveMatch = activeSite
@@ -469,9 +479,7 @@ export default function StockAuditPage() {
       }
       return null;
     }
-    return payload.auditorView?.heroAudit
-      ? { ...payload.auditorView.heroAudit, countedUnits: undefined as number | undefined }
-      : null;
+    return null;
   }, [payload, activeSite]);
 
   const handleStartOrJoinAudit = async () => {
@@ -502,7 +510,7 @@ export default function StockAuditPage() {
   };
 
   const handleDeleteAudit = async (auditId: string, label: string) => {
-    if (!confirm(`Delete unapproved audit ${label}?`)) return;
+    if (!confirm(`Cancel & remove unapproved audit ${label}? Stock balances will not change.`)) return;
     setDeletingAuditId(auditId);
     const { error } = await apiTry(`/api/stock-counts/${auditId}`, { method: "DELETE" });
     setDeletingAuditId(null);
@@ -536,10 +544,7 @@ export default function StockAuditPage() {
   const allAudits = payload.allAudits ?? [];
   const postAuditMoves = payload.auditorView?.postAuditMoves ?? [];
   const recentSubmitted = payload.auditorView?.recentSubmitted ?? [];
-  const heroPct =
-    heroAudit && heroAudit.totalBins > 0
-      ? Math.round((heroAudit.savedBins / heroAudit.totalBins) * 100)
-      : 0;
+  const heroPct = heroAudit ? formatCoveragePct(heroAudit.savedBins, heroAudit.totalBins) : 0;
 
   const filteredAudits = allAudits.filter((a) => {
     if (selectedWhId && a.warehouseId && a.warehouseId !== selectedWhId) return false;
@@ -651,7 +656,7 @@ export default function StockAuditPage() {
                 </div>
                 <div className="flex items-center justify-between text-xs font-medium text-slate-600 tabular-nums">
                   <span>
-                    {heroAudit.savedBins} of {heroAudit.totalBins} Bins Saved
+                    {heroAudit.savedBins} of {heroAudit.totalBins} Bins Saved ({heroPct}%)
                     {typeof heroAudit.countedUnits === "number"
                       ? ` · ${heroAudit.countedUnits} Units`
                       : ""}
@@ -660,15 +665,39 @@ export default function StockAuditPage() {
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => router.push(`/stock-audit/${heroAudit.id}`)}
-                className="w-full min-h-[48px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.99] transition-all cursor-pointer"
-              >
-                <QrCode className="h-4 w-4" aria-hidden="true" />
-                <span>Continue Counting</span>
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => router.push(`/stock-audit/${heroAudit.id}`)}
+                  className="flex-1 min-h-[48px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.99] transition-all cursor-pointer"
+                >
+                  <QrCode className="h-4 w-4" aria-hidden="true" />
+                  <span>Continue Counting</span>
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+                {(payload.permissions.canDelete || payload.permissions.canApprove) &&
+                  heroAudit.status !== "APPROVED" && (
+                    <button
+                      type="button"
+                      disabled={deletingAuditId === heroAudit.id}
+                      onClick={() =>
+                        void handleDeleteAudit(
+                          heroAudit.id,
+                          heroAudit.countNo ?? heroAudit.title
+                        )
+                      }
+                      aria-label={`Cancel ${heroAudit.countNo ?? heroAudit.title}`}
+                      className="min-h-[48px] px-3.5 rounded-xl border border-red-200 bg-white hover:bg-red-50 text-xs font-semibold text-red-600 inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {deletingAuditId === heroAudit.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>Cancel Audit</span>
+                    </button>
+                  )}
+              </div>
             </>
           ) : (
             <>
@@ -724,6 +753,37 @@ export default function StockAuditPage() {
             </div>
             <ArrowRight className="h-4 w-4 text-amber-800 shrink-0" />
           </Link>
+        </section>
+      )}
+
+      {/* Audit Accuracy & 30-Day Bin Coverage (Tier 1 & Tier 2) */}
+      {payload.kpis && payload.siteCoverage && payload.siteCoverage.length > 0 && (
+        <section aria-label="Audit Coverage" className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-bold uppercase tracking-[0.04em] text-slate-600">
+              Bin Coverage (30d) &amp; Accuracy
+            </h2>
+            <Badge variant={payload.kpis.iraPercent >= 98 ? "success" : "warning"} className="tabular-nums">
+              IRA {payload.kpis.iraPercent}%
+            </Badge>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {payload.siteCoverage.map((site) => {
+              const verified = site.verifiedBins30d ?? 0;
+              const pct = site.coveragePercent ?? formatCoveragePct(verified, site.totalBins);
+              return (
+                <div key={site.warehouseId} className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-slate-900 truncate">{site.warehouseName}</p>
+                    <p className="text-[11px] text-slate-500">{site.storeName}</p>
+                  </div>
+                  <span className="font-bold tabular-nums text-slate-800 shrink-0">
+                    {verified}/{site.totalBins} ({pct}%)
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         </section>
       )}
 
@@ -840,19 +900,21 @@ export default function StockAuditPage() {
                       <Badge variant={statusBadgeVariant(a.status)}>
                         {formatStatusLabel(a.status)}
                       </Badge>
-                      {payload.permissions.canDelete && a.status !== "APPROVED" && (
+                      {(payload.permissions.canDelete || payload.permissions.canApprove) &&
+                        a.status !== "APPROVED" && (
                         <button
                           type="button"
                           disabled={deletingAuditId === a.id}
-                          aria-label={`Delete ${a.countNo ?? a.title}`}
+                          aria-label={`Cancel ${a.countNo ?? a.title}`}
                           onClick={() => void handleDeleteAudit(a.id, a.countNo ?? a.title)}
-                          className="min-h-[36px] min-w-[36px] rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-600 inline-flex items-center justify-center cursor-pointer"
+                          className="min-h-[36px] px-2.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-[11px] font-semibold text-red-600 inline-flex items-center justify-center gap-1 cursor-pointer"
                         >
                           {deletingAuditId === a.id ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           ) : (
                             <Trash2 className="h-3.5 w-3.5" />
                           )}
+                          <span>Cancel</span>
                         </button>
                       )}
                     </div>

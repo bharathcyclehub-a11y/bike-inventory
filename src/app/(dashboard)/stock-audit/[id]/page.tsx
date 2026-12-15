@@ -78,7 +78,7 @@ export default function StockAuditDetailPage({
         summary={summary}
         currentUserId={currentUserId}
         canApprove={canApprove}
-        canDeleteAudit={canDeleteAudit}
+        canDeleteAudit={canDeleteAudit || canApprove}
         onReload={loadSummary}
       />
     );

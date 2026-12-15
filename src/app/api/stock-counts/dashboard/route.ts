@@ -5,8 +5,9 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAccess, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { resolveLiveQtyByItem } from "@/lib/stock-counts/reconcile";
+import { syncMissingDisplayBinsForOpenWarehouseAudits } from "@/lib/stock-counts/sync-bins";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:dashboard");
@@ -72,36 +73,39 @@ export async function GET(req: NextRequest) {
         ],
       };
 
-      const [myOpenAudits, myCompletedMoves, binsSavedTodayCount, recentSubmitted, scopedWarehouseRow] =
-        await Promise.all([
-          prisma.stockCount.findMany({
-            where: {
-              ...auditorVisibility,
-              status: { in: ["PENDING", "IN_PROGRESS", "REJECTED"] },
-            },
-            include: {
-              warehouse: { select: { id: true, name: true, kind: true } },
-              store: { select: { id: true, name: true } },
-              bin: { select: { id: true, code: true, name: true, floor: true, zone: true } },
-              stockCountBins: {
-                include: {
-                  bin: {
-                    select: {
-                      id: true,
-                      code: true,
-                      name: true,
-                      floor: true,
-                      zone: true,
-                      directions: true,
-                    },
+      const fetchAuditorOpenAudits = () =>
+        prisma.stockCount.findMany({
+          where: {
+            ...auditorVisibility,
+            status: { in: ["PENDING", "IN_PROGRESS", "REJECTED"] },
+          },
+          include: {
+            warehouse: { select: { id: true, name: true, kind: true } },
+            store: { select: { id: true, name: true } },
+            bin: { select: { id: true, code: true, name: true, floor: true, zone: true } },
+            stockCountBins: {
+              include: {
+                bin: {
+                  select: {
+                    id: true,
+                    code: true,
+                    name: true,
+                    floor: true,
+                    zone: true,
+                    directions: true,
                   },
                 },
-                orderBy: { bin: { code: "asc" } },
               },
-              _count: { select: { items: true } },
+              orderBy: { bin: { code: "asc" } },
             },
-            orderBy: [{ dueDate: "asc" }, { createdAt: "desc" }],
-          }),
+            _count: { select: { items: true } },
+          },
+          orderBy: [{ dueDate: "asc" }, { createdAt: "desc" }],
+        });
+
+      const [initialOpenAudits, myCompletedMoves, binsSavedTodayCount, recentSubmitted, scopedWarehouseRow] =
+        await Promise.all([
+          fetchAuditorOpenAudits(),
           prisma.stockCountMisplacedItem.findMany({
             where: {
               status: "QUEUED",
@@ -142,19 +146,31 @@ export async function GET(req: NextRequest) {
             orderBy: { completedAt: "desc" },
             take: 5,
           }),
-          scope.warehouseId
+          scope.warehouseIds.length > 0
             ? prisma.warehouse.findUnique({
-                where: { id: scope.warehouseId },
+                where: { id: scope.warehouseIds[0] },
                 select: { id: true, name: true, kind: true, storeId: true },
               })
-            : scope.storeId
+            : scopedStoreIds(scope).length > 0
               ? prisma.warehouse.findFirst({
-                  where: { storeId: scope.storeId, isActive: true },
+                  where: { storeId: scopedStoreIds(scope)[0], isActive: true },
                   select: { id: true, name: true, kind: true, storeId: true },
                   orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
                 })
               : null,
         ]);
+
+      const syncedAuditorAudits = await syncMissingDisplayBinsForOpenWarehouseAudits(
+        initialOpenAudits.map((a) => ({
+          id: a.id,
+          warehouseId: a.warehouseId,
+          status: a.status,
+          isMultiBin: a.stockCountBins.length > 0,
+        }))
+      );
+      const myOpenAudits = syncedAuditorAudits
+        ? await fetchAuditorOpenAudits()
+        : initialOpenAudits;
 
       // Sort: IN_PROGRESS first, then overdue, then earliest due date
       const sortedMine = [...myOpenAudits].sort((a, b) => {
@@ -278,43 +294,7 @@ export async function GET(req: NextRequest) {
             ? { warehouseId: warehouseFilter }
             : {};
 
-    const [warehouses, recentAudits, openHelpRequests, pendingMovesCount] = await Promise.all([
-      prisma.warehouse.findMany({
-        where: {
-          isActive: true,
-          ...(tier === "manager" && pinnedWarehouseIds.length > 0
-            ? { id: { in: pinnedWarehouseIds } }
-            : {}),
-          ...(tier === "manager" && pinnedWarehouseIds.length === 0 && pinnedStoreIds.length > 0
-            ? { storeId: { in: pinnedStoreIds } }
-            : {}),
-        },
-        include: {
-          store: { select: { id: true, name: true } },
-          bins: {
-            where: { isActive: true },
-            select: {
-              id: true,
-              code: true,
-              name: true,
-              floor: true,
-              zone: true,
-              stockCountBins: {
-                where: { savedAt: { gte: thirtyDaysAgo }, status: "SAVED" },
-                select: { id: true },
-                take: 1,
-              },
-              stockCounts: {
-                where: { completedAt: { gte: thirtyDaysAgo }, status: { in: ["COMPLETED", "APPROVED"] } },
-                select: { id: true },
-                take: 1,
-              },
-            },
-            orderBy: { code: "asc" },
-          },
-        },
-        orderBy: [{ store: { sortOrder: "asc" } }, { sortOrder: "asc" }],
-      }),
+    const fetchRecentAudits = () =>
       prisma.stockCount.findMany({
         where: siteScopeWhere,
         include: {
@@ -353,7 +333,46 @@ export async function GET(req: NextRequest) {
         },
         orderBy: { createdAt: "desc" },
         take: 60,
+      });
+
+    const [warehouses, initialRecentAudits, openHelpRequests, pendingMovesCount] = await Promise.all([
+      prisma.warehouse.findMany({
+        where: {
+          isActive: true,
+          ...(tier === "manager" && pinnedWarehouseIds.length > 0
+            ? { id: { in: pinnedWarehouseIds } }
+            : {}),
+          ...(tier === "manager" && pinnedWarehouseIds.length === 0 && pinnedStoreIds.length > 0
+            ? { storeId: { in: pinnedStoreIds } }
+            : {}),
+        },
+        include: {
+          store: { select: { id: true, name: true } },
+          bins: {
+            where: { isActive: true },
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              floor: true,
+              zone: true,
+              stockCountBins: {
+                where: { savedAt: { gte: thirtyDaysAgo }, status: "SAVED" },
+                select: { id: true },
+                take: 1,
+              },
+              stockCounts: {
+                where: { completedAt: { gte: thirtyDaysAgo }, status: { in: ["COMPLETED", "APPROVED"] } },
+                select: { id: true },
+                take: 1,
+              },
+            },
+            orderBy: { code: "asc" },
+          },
+        },
+        orderBy: [{ store: { sortOrder: "asc" } }, { sortOrder: "asc" }],
       }),
+      fetchRecentAudits(),
       prisma.supervisorHelpRequest.findMany({
         where: {
           moduleKey: { in: ["stock_audit", "stock_counts"] },
@@ -375,6 +394,18 @@ export async function GET(req: NextRequest) {
         },
       }),
     ]);
+
+    const syncedManagerAudits = await syncMissingDisplayBinsForOpenWarehouseAudits(
+      initialRecentAudits.map((a) => ({
+        id: a.id,
+        warehouseId: a.warehouseId,
+        status: a.status,
+        isMultiBin: a.stockCountBins.length > 0,
+      }))
+    );
+    const recentAudits = syncedManagerAudits
+      ? await fetchRecentAudits()
+      : initialRecentAudits;
 
     // Compute aging bins (>30d without a completed/saved count)
     let totalActiveBins = 0;
@@ -463,9 +494,11 @@ export async function GET(req: NextRequest) {
     }
 
     const iraPercent =
-      totalSystemUnits > 0
-        ? Math.max(0, Math.min(100, Number(((1 - totalAbsVariance / totalSystemUnits) * 100).toFixed(1))))
-        : 100;
+      totalSystemUnits <= 0
+        ? 100
+        : totalAbsVariance === 0
+          ? 100
+          : Math.max(0, Math.min(99.9, Math.floor((1 - totalAbsVariance / totalSystemUnits) * 1000) / 10));
 
     // Site coverage cards
     const siteCoverage = warehouses.map((wh) => {
@@ -485,13 +518,22 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      const totalBins = wh.bins.length;
+      const coveragePercent =
+        totalBins <= 0
+          ? 0
+          : whVerified >= totalBins
+            ? 100
+            : Math.min(99.9, Math.floor((whVerified / totalBins) * 1000) / 10);
+
       return {
         warehouseId: wh.id,
         warehouseName: wh.name,
         storeName: wh.store.name,
         kind: wh.kind,
-        totalBins: wh.bins.length,
+        totalBins,
         verifiedBins30d: whVerified,
+        coveragePercent,
         latestStatus: latest?.status ?? null,
         latestAuditId: latest?.id ?? null,
         latestBinsSaved: latest?.stockCountBins.filter((b) => b.status === "SAVED").length ?? 0,

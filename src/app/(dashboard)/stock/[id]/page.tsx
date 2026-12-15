@@ -13,6 +13,7 @@ import { ReorderSheet, type ReorderTarget } from "@/components/reorder-sheet";
 import { AddStockSheet, type AddStockTarget, type AddStockDone } from "../_components/add-stock-sheet";
 import type { ProductDemandForecast } from "@/app/api/reorder/forecast/route";
 import { assemblyLevelLabel, type AssemblyLevelValue } from "@/lib/assembly-level";
+import { resolveProductPacking } from "@/lib/packing";
 import { LabelPrintButton } from "@/components/label-print";
 import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
 import { Badge } from "@/components/ui/badge";
@@ -101,6 +102,8 @@ interface ProductDetail {
   tags: string[];
   /** The product's one assembly condition level; null = the next Assign asks (plan 1509, D3). */
   assemblyLevel: AssemblyLevelValue | null;
+  packingType?: "SKD" | "CKD";
+  cyclesPerBox?: number;
   categoryId: string | null;
   category: { id: string; name: string } | null;
   brandId: string | null;
@@ -269,6 +272,8 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
       binId: product!.binId || "",
       hsnCode: product!.hsnCode || "",
       gstRate: product!.gstRate ?? 18,
+      packingType: product!.packingType ?? "SKD",
+      cyclesPerBox: product!.cyclesPerBox ?? 1,
     });
     setEditing(true);
   }
@@ -462,6 +467,37 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
                     </select>
                   </div>
                 </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[11px] text-slate-500">Packing / Assembly Type</label>
+                    <select
+                      value={(editData.packingType as string) || "SKD"}
+                      onChange={(e) => {
+                        const nextType = e.target.value as "SKD" | "CKD";
+                        setEditData({
+                          ...editData,
+                          packingType: nextType,
+                          cyclesPerBox: nextType === "CKD" ? 2 : 1,
+                        });
+                      }}
+                      className="w-full py-2 rounded-lg border border-slate-300 px-2 text-sm bg-white"
+                    >
+                      <option value="SKD">SKD (Semi Knocked Down)</option>
+                      <option value="CKD">CKD (Completely Knocked Down)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500">Cycles Per Box</label>
+                    <select
+                      value={Number(editData.cyclesPerBox ?? 1)}
+                      onChange={(e) => setEditData({ ...editData, cyclesPerBox: Number(e.target.value) })}
+                      className="w-full py-2 rounded-lg border border-slate-300 px-2 text-sm bg-white"
+                    >
+                      <option value={1}>1 bicycle per box (2 labels)</option>
+                      <option value={2}>2 bicycles per box (4 labels)</option>
+                    </select>
+                  </div>
+                </div>
                 <div className="pt-2 border-t border-blue-200/80">
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-[11px] font-semibold text-blue-900">Accountant-Approved HSN & GST Slab</label>
@@ -581,6 +617,47 @@ function ProductDetailScreen({ params }: { params: Promise<{ id: string }> }) {
           setProduct((prev) => (prev ? { ...prev, assemblyLevel: updated.assemblyLevel } : prev));
         }}
       />
+
+      {/* Packing / Carton configuration — independent from Assembly level */}
+      {(() => {
+        const packing = resolveProductPacking({
+          packingType: product.packingType,
+          cyclesPerBox: product.cyclesPerBox,
+          name: product.name,
+          sku: product.sku,
+          brandName: product.brand?.name,
+        });
+        return (
+          <Card className="mb-3">
+            <CardContent className="p-3 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[11px] text-slate-500">Packing &amp; Box Rule</p>
+                <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                  <Badge variant={packing.packingType === "CKD" ? "info" : "default"}>
+                    {packing.packingType}
+                  </Badge>
+                  <Badge variant={packing.cyclesPerBox === 2 ? "warning" : "default"}>
+                    {packing.cyclesPerBox} cycle{packing.cyclesPerBox === 1 ? "" : "s"}/box · {packing.labelsPerBox} labels/box
+                  </Badge>
+                  {packing.isSpecialPacking && (
+                    <Badge variant="warning">Special Carton Override</Badge>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">{packing.ruleDescription}</p>
+              </div>
+              {canEdit && !editing && (
+                <button
+                  type="button"
+                  onClick={startEdit}
+                  className="min-h-[40px] px-3 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 shrink-0"
+                >
+                  <Pencil className="h-3.5 w-3.5" /> Edit
+                </button>
+              )}
+            </CardContent>
+          </Card>
+        );
+      })()}
 
       {/* Stock + Location combined card (most important info first) */}
       <Card className="mb-3">

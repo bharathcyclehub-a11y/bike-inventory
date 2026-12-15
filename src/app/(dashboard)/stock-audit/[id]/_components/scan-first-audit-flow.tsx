@@ -455,7 +455,7 @@ export function ScanFirstAuditFlow({
   }
 
   async function handleDeleteAudit() {
-    if (!confirm("Delete this unapproved stock audit?")) return;
+    if (!confirm("Cancel & delete this unapproved stock audit? No stock balances will change.")) return;
     setDeleting(true);
     const { error } = await apiTry(`/api/stock-counts/${summary.id}`, {
       method: "DELETE",
@@ -1166,10 +1166,11 @@ export function ScanFirstAuditFlow({
                 type="button"
                 disabled={deleting}
                 onClick={() => void handleDeleteAudit()}
-                aria-label="Delete stock audit"
+                aria-label="Cancel stock audit"
                 className="min-h-[40px] px-2.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-xs font-semibold text-red-600 inline-flex items-center gap-1 cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Cancel Audit</span>
               </button>
             )}
           </div>

@@ -6,7 +6,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { binSchema } from "@/lib/validations";
 import { requireAuth, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { getBinUnitCounts, EMPTY_BIN_COUNTS } from "@/lib/bins/unit-counts";
 import { binDeleteBlockers, binDeleteRefusal } from "@/lib/bins/delete-check";

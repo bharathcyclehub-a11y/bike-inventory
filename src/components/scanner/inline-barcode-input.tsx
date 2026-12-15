@@ -18,6 +18,7 @@ interface InlineBarcodeInputProps {
   autoFocus?: boolean;
   buttonLabel?: string;
   hideSubmitButton?: boolean;
+  continuous?: boolean;
   feedback?: "success" | "error" | null;
   onScan: (barcode: string) => boolean | void | Promise<boolean | void>;
 }
@@ -35,6 +36,7 @@ export function InlineBarcodeInput({
   autoFocus = false,
   buttonLabel = "Add",
   hideSubmitButton = false,
+  continuous = false,
   feedback = null,
   onScan,
 }: InlineBarcodeInputProps) {
@@ -43,6 +45,7 @@ export function InlineBarcodeInput({
   const [cameraError, setCameraError] = useState("");
   const [flash, setFlash] = useState<"success" | "error" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const lastScanRef = useRef<{ code: string; at: number } | null>(null);
 
   const submitCode = useCallback(
     async (raw: string) => {
@@ -146,7 +149,20 @@ export function InlineBarcodeInput({
           <FastVideoScanner
             minHeight={180}
             onDetected={(decodedText) => {
-              setCameraActive(false);
+              const now = Date.now();
+              const norm = decodedText.trim().toUpperCase();
+              if (
+                continuous &&
+                lastScanRef.current &&
+                lastScanRef.current.code === norm &&
+                now - lastScanRef.current.at < 1400
+              ) {
+                return;
+              }
+              lastScanRef.current = { code: norm, at: now };
+              if (!continuous) {
+                setCameraActive(false);
+              }
               void submitCode(decodedText);
             }}
             onClose={() => setCameraActive(false)}
@@ -157,7 +173,9 @@ export function InlineBarcodeInput({
             className="w-full max-w-sm mx-auto rounded"
           />
           <p className="text-[11px] text-slate-300 text-center mt-1.5">
-            Align camera with cycle barcode
+            {continuous
+              ? "Continuous scan active — hold next barcode in frame"
+              : "Align camera with cycle barcode"}
           </p>
         </div>
       )}

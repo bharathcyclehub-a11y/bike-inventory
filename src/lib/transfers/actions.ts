@@ -111,7 +111,10 @@ export function computeActions(ctx: ActionContext): TransferAction[] {
     actions.push("edit", "resubmit");
   }
 
-  if (canTransition(ctx.status, "CANCELLED") && (user.canDelete || ctx.createdById === ctx.user.id)) {
+  if (
+    canTransition(ctx.status, "CANCELLED") &&
+    (user.canDelete || user.canApprove || ctx.createdById === ctx.user.id)
+  ) {
     actions.push("cancel");
   }
 

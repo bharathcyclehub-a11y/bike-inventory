@@ -51,6 +51,20 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
   const levelRequired = productsWithoutLevel.length > 0;
   const levelOffered = levelRequired || unloaded > 0;
 
+  const targetWarehouses = [
+    ...new Map(
+      units.map((u) => [u.warehouse.id, { id: u.warehouse.id, storeId: u.warehouse.storeId ?? null, name: u.warehouse.name }])
+    ).values(),
+  ];
+  const eligibleMechanics = mechanics.filter((m) => {
+    const whIds = m.warehouseIds ?? [];
+    const stIds = m.storeIds ?? [];
+    if (whIds.length === 0 && stIds.length === 0) return true;
+    return targetWarehouses.every((w) =>
+      whIds.length > 0 ? whIds.includes(w.id) : Boolean(w.storeId && stIds.includes(w.storeId))
+    );
+  });
+
   const blockReason =
     assignmentMode === "INDIVIDUAL" && !mechanicId
       ? "Choose a mechanic or switch to Team Pool"
@@ -184,12 +198,22 @@ export function AssignModal({ unitIds, units, mechanics, onClose, onAssigned }: 
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white p-2.5 text-xs text-slate-800"
                 >
                   <option value="">Choose mechanic...</option>
-                  {mechanics.map((m) => (
+                  {eligibleMechanics.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name} ({m.email})
+                      {m.name}
+                      {m.warehouseNames && m.warehouseNames.length > 0
+                        ? ` · ${m.warehouseNames.join(", ")}`
+                        : m.roleName
+                          ? ` · ${m.roleName}`
+                          : ""}
                     </option>
                   ))}
                 </select>
+                {eligibleMechanics.length === 0 && (
+                  <p className="mt-1.5 text-[11px] font-medium text-amber-700">
+                    No individual mechanic is pinned to this warehouse — switch to Team Pool above.
+                  </p>
+                )}
               </div>
             ) : (
               <p className="mt-2 rounded-xl bg-slate-50 p-2.5 text-[11px] text-slate-600">

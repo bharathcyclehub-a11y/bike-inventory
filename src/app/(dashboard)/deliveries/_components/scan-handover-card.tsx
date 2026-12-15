@@ -110,7 +110,9 @@ export function ScanHandoverCard({
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const res = await apiTry<ScanManifest>(`/api/deliveries/${deliveryId}/scan-unit`);
+      const res = await apiTry<ScanManifest>(`/api/deliveries/${deliveryId}/scan-unit`, {
+        cacheTtlMs: 0,
+      });
       if (cancelled) return;
       if (res.error) {
         log.warn("scan manifest load failed", { deliveryId, error: res.error });

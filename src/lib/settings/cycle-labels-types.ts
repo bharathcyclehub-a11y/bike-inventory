@@ -8,6 +8,7 @@ export interface CycleLabelSettings {
   serviceLine: string;
   promoLine: string;
   qrTargetUrl: string;
+  customerQrEnabled?: boolean;
   brandLine1: string;
   brandLine2: string;
   showSku: boolean;
@@ -15,10 +16,11 @@ export interface CycleLabelSettings {
 
 export const DEFAULT_CYCLE_LABEL_SETTINGS: CycleLabelSettings = {
   format: "roll_40x30_2ac",
-  copiesPerCycle: 6,
+  copiesPerCycle: 2,
   serviceLine: "Service: 9844223174",
   promoLine: "",
   qrTargetUrl: "https://bharathcyclehub.store",
+  customerQrEnabled: false,
   brandLine1: "Free Gift",
   brandLine2: "",
   showSku: false,

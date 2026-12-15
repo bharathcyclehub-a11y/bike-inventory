@@ -41,7 +41,7 @@ async function resolveZohoVendorId(
     gstin: vendor.gstin,
   });
   const newId = created?.contact?.contact_id || null;
-  if (newId) {
+  if (newId && !client.isMock) {
     await prisma.vendor.update({ where: { id: vendor.id }, data: { zohoVendorId: newId } }).catch(() => {});
   }
   return newId;
@@ -174,7 +174,7 @@ export async function pushInboundShipmentToZoho(
           const matched = exact || candidates[0];
           if (matched?.item_id) {
             zohoItemId = matched.item_id;
-            if (li.product?.id) {
+            if (li.product?.id && !client!.isMock) {
               await prisma.product
                 .update({ where: { id: li.product.id }, data: { zohoItemId: matched.item_id } })
                 .catch(() => {});

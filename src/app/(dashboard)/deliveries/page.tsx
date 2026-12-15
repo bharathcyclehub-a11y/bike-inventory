@@ -126,6 +126,24 @@ export default function DeliveriesPage() {
   );
 
   const [hub, setHub] = useState<DashboardResponse | null>(null);
+  const [atRisk, setAtRisk] = useState<{
+    summary: { totalOpen: number; atRiskCount: number; overdueCount: number; missingPromiseCount: number };
+    rows: Array<{
+      id: string;
+      invoiceNo: string;
+      customerName: string;
+      promisedDate: string | null;
+      missingPromise: boolean;
+      waitingHours: number;
+      overdueHours: number;
+      isAtRisk: boolean;
+      blocker: string;
+      responsibleRole: string;
+      nextAction: string;
+    }>;
+  } | null>(null);
+  const [showAtRisk, setShowAtRisk] = useState(false);
+  const [atRiskFilter, setAtRiskFilter] = useState<"ALL" | "OVERDUE" | "NO_DATE">("ALL");
   const [loading, setLoading] = useState(true);
   const [dataError, setDataError] = useState<string | null>(null);
 
@@ -163,6 +181,9 @@ export default function DeliveriesPage() {
       }
       setLoading(false);
     })();
+    void apiTry<NonNullable<typeof atRisk>>("/api/deliveries/at-risk").then((r) => {
+      if (r.data) setAtRisk(r.data);
+    });
     return () => {
       cancelled = true;
     };
@@ -240,6 +261,12 @@ export default function DeliveriesPage() {
           {perms?.canFetch && (
             <ZohoImportFlow canFetch={perms.canFetch} onImported={() => void loadHub()} />
           )}
+          <Link
+            href="/reports/lost-sales"
+            className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+          >
+            <span>Lost Sale</span>
+          </Link>
           <Link
             href="/deliveries/dispatch"
             className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
@@ -433,6 +460,78 @@ export default function DeliveriesPage() {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {atRisk && atRisk.summary.atRiskCount > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs text-amber-950">
+              <span className="font-semibold">{atRisk.summary.atRiskCount} orders at risk</span>
+              {" · "}
+              {atRisk.summary.overdueCount} overdue · {atRisk.summary.missingPromiseCount} missing promised date
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAtRisk((v) => !v)}
+              className="text-xs font-semibold text-[#185ad8] hover:underline shrink-0"
+            >
+              {showAtRisk ? "Hide" : "View blockers"}
+            </button>
+          </div>
+          {showAtRisk && (
+            <div className="space-y-2 pt-1">
+              <div className="flex flex-wrap gap-1.5">
+                {([
+                  ["ALL", `All At Risk (${atRisk.summary.atRiskCount})`],
+                  ["OVERDUE", `Overdue (${atRisk.summary.overdueCount})`],
+                  ["NO_DATE", `Missing Promise (${atRisk.summary.missingPromiseCount})`],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setAtRiskFilter(key)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
+                      atRiskFilter === key ? "bg-amber-900 text-white" : "bg-white text-amber-900 border border-amber-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {atRisk.rows
+                .filter((r) => {
+                  if (!r.isAtRisk) return false;
+                  if (atRiskFilter === "OVERDUE") return r.overdueHours > 0;
+                  if (atRiskFilter === "NO_DATE") return r.missingPromise;
+                  return true;
+                })
+                .slice(0, 20)
+                .map((r) => (
+                  <Link
+                    key={r.id}
+                    href={`/deliveries/${r.id}`}
+                    className="block rounded-lg border border-amber-200 bg-white p-2.5 text-xs hover:border-[#185ad8]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        {r.invoiceNo} · {r.customerName}
+                      </span>
+                      <span className="text-[11px] text-amber-800 font-medium tabular-nums">
+                        {r.overdueHours > 0
+                          ? `${r.overdueHours}h overdue`
+                          : r.missingPromise
+                            ? `No promised date · Waiting ${r.waitingHours}h`
+                            : `Due ${new Date(r.promisedDate!).toLocaleDateString("en-IN")} · Waiting ${r.waitingHours}h`}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Blocker: <strong>{r.blocker}</strong> · Owner: {r.responsibleRole} · Next: {r.nextAction}
+                    </p>
+                  </Link>
+                ))}
+            </div>
+          )}
         </div>
       )}
 

@@ -40,6 +40,7 @@ export async function assertDeliveryOutwardReady(
               id: true,
               unitCode: true,
               status: true,
+              unitCondition: true,
               reservedForDeliveryId: true,
               lastFinalQcAt: true,
               lastFinalQcDeliveryId: true,
@@ -103,10 +104,10 @@ export async function assertDeliveryOutwardReady(
   for (const scan of delivery.unitScans) {
     const u = scan.unit;
     if (!u) continue;
-    if (u.status === "DAMAGED") {
+    if (u.status === "DAMAGED" || u.unitCondition !== "SELL") {
       return {
         ready: false,
-        reason: `Unit ${u.unitCode} is marked DAMAGED and cannot be dispatched.`,
+        reason: `Unit ${u.unitCode} is marked ${u.status === "DAMAGED" ? "DAMAGED" : u.unitCondition} and cannot be dispatched.`,
       };
     }
     if (!["ASSEMBLED", "PUT_AWAY", "RESERVED", "RECEIVED"].includes(u.status)) {

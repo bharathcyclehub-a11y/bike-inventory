@@ -8,7 +8,7 @@ import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { LIVE_UNIT_STATUSES } from "@/lib/units";
 import { reviewTempStockEntry, userCanReviewTempStock } from "@/lib/stock/temp-entry";
-import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessWarehouse, getUserSiteScope, scopedStoreIds, type SiteScopeSource } from "@/lib/site-scope";
 
 const createSchema = z.object({
   binId: z.string().min(1),
@@ -25,21 +25,19 @@ const bulkReviewSchema = z.object({
 });
 
 async function resolveAccessibleWarehouses(
-  user: { storeId?: string | null; warehouseId?: string | null },
+  user: SiteScopeSource,
   requestedWarehouseId?: string | null
 ) {
-  const scope = getUserSiteScope({
-    storeId: user.storeId ?? null,
-    warehouseId: user.warehouseId ?? null,
-  });
+  const scope = getUserSiteScope(user);
 
+  const stores = scopedStoreIds(scope);
   const warehouses = await prisma.warehouse.findMany({
     where: {
       isActive: true,
-      ...(scope.warehouseId
-        ? { id: scope.warehouseId }
-        : scope.storeId
-          ? { storeId: scope.storeId }
+      ...(scope.warehouseIds.length > 0
+        ? { id: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { storeId: { in: stores } }
           : {}),
     },
     orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { createdAt: "asc" }],

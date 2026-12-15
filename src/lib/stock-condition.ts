@@ -91,6 +91,8 @@ export async function conditionByProduct(
     ${storeJoin}
     WHERE u.product_id = ANY(${productIds})
       AND u.status::text = ANY(${LIVE})
+      AND u.status::text <> 'DAMAGED'
+      AND u.unit_condition = 'SELL'
       ${warehouseFilter}
       ${binFilter}
       ${unbinnedFilter}

@@ -313,7 +313,10 @@ export default function DeliveryWalkoutPage({
           {/* Scan + Box-Piece Switch + Line Item Cards + Exceptions */}
           <ScanHandoverCard
             deliveryId={id}
-            onVerifiedChange={setAllSerialsVerified}
+            onVerifiedChange={(verified) => {
+              setAllSerialsVerified(verified);
+              if (!verified) setChkAccessories(false);
+            }}
             onBoxPieceChange={setBoxPieceActive}
             onRefreshParent={() => void refetch()}
           />

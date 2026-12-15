@@ -7,6 +7,8 @@ import { stockCountUpdateSchema } from "@/lib/validations";
 import { requireAccess, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan, getAccess, canApproveByHierarchy, assertApprovalHierarchy } from "@/lib/rbac";
 import { canParticipateInStockCount } from "@/lib/stock-counts/access";
+import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { syncMissingDisplayBinsForAudit } from "@/lib/stock-counts/sync-bins";
 import { logActivity } from "@/lib/activity-log";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { syncBinStock } from "@/lib/units";
@@ -98,60 +100,72 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       if (!allowed) return errorResponse("You can only access stock counts in your warehouse", 403);
     }
 
-    const stockCount = await prisma.stockCount.findUnique({
-      where: { id },
-      include: {
-        assignedTo: { select: { name: true, role: { select: { hierarchyLevel: true } } } },
-        approvedBy: { select: { name: true } },
-        store: { select: { id: true, name: true } },
-        warehouse: { select: { id: true, name: true } },
-        // `nonAssemblable` decides the count screen (R32): Assembled / Unassembled in an
-        // assemblable bin, a single count in a non-assemblable one.
-        bin: { select: { id: true, code: true, name: true, location: true, directions: true, floor: true, zone: true, nonAssemblable: true } },
-        stockCountBins: {
-          include: {
-            bin: {
-              select: {
-                id: true,
-                code: true,
-                name: true,
-                floor: true,
-                zone: true,
-                directions: true,
-                nonAssemblable: true,
+    const loadAuditDetail = () =>
+      prisma.stockCount.findUnique({
+        where: { id },
+        include: {
+          assignedTo: { select: { name: true, role: { select: { hierarchyLevel: true } } } },
+          approvedBy: { select: { name: true } },
+          store: { select: { id: true, name: true } },
+          warehouse: { select: { id: true, name: true } },
+          // `nonAssemblable` decides the count screen (R32): Assembled / Unassembled in an
+          // assemblable bin, a single count in a non-assemblable one.
+          bin: { select: { id: true, code: true, name: true, location: true, directions: true, floor: true, zone: true, nonAssemblable: true } },
+          stockCountBins: {
+            include: {
+              bin: {
+                select: {
+                  id: true,
+                  code: true,
+                  name: true,
+                  floor: true,
+                  zone: true,
+                  directions: true,
+                  nonAssemblable: true,
+                },
+              },
+              startedBy: { select: { id: true, name: true } },
+              savedBy: { select: { id: true, name: true } },
+            },
+            orderBy: { bin: { code: "asc" } },
+          },
+          misplacedItems: {
+            where: { status: { not: "CANCELLED" } },
+            include: {
+              product: { select: { id: true, name: true, sku: true, brand: { select: { name: true } } } },
+              unit: { select: { id: true, unitCode: true } },
+              foundInBin: { select: { id: true, code: true, name: true, floor: true, zone: true } },
+              homeBin: { select: { id: true, code: true, name: true, floor: true, zone: true } },
+              movedBy: { select: { name: true } },
+            },
+            orderBy: { createdAt: "desc" },
+          },
+          items: {
+            include: {
+              bin: { select: { id: true, code: true, name: true, nonAssemblable: true } },
+              product: {
+                select: { name: true, sku: true, currentStock: true, category: { select: { name: true } }, brand: { select: { name: true } }, bin: { select: { code: true, location: true } } },
               },
             },
-            startedBy: { select: { id: true, name: true } },
-            savedBy: { select: { id: true, name: true } },
+            orderBy: { product: { name: "asc" } },
           },
-          orderBy: { bin: { code: "asc" } },
         },
-        misplacedItems: {
-          where: { status: { not: "CANCELLED" } },
-          include: {
-            product: { select: { id: true, name: true, sku: true, brand: { select: { name: true } } } },
-            unit: { select: { id: true, unitCode: true } },
-            foundInBin: { select: { id: true, code: true, name: true, floor: true, zone: true } },
-            homeBin: { select: { id: true, code: true, name: true, floor: true, zone: true } },
-            movedBy: { select: { name: true } },
-          },
-          orderBy: { createdAt: "desc" },
-        },
-        items: {
-          include: {
-            bin: { select: { id: true, code: true, name: true, nonAssemblable: true } },
-            product: {
-              select: { name: true, sku: true, currentStock: true, category: { select: { name: true } }, brand: { select: { name: true } }, bin: { select: { code: true, location: true } } },
-            },
-          },
-          orderBy: { product: { name: "asc" } },
-        },
-      },
-    });
+      });
 
+    let stockCount = await loadAuditDetail();
     if (!stockCount) return errorResponse("Stock count not found", 404);
 
     const isHistorical = stockCount.status === "APPROVED" || stockCount.status === "REJECTED";
+    if (!isHistorical && stockCount.warehouseId && stockCount.stockCountBins.length > 0) {
+      const addedDisplayBins = await syncMissingDisplayBinsForAudit(
+        stockCount.id,
+        stockCount.warehouseId
+      );
+      if (addedDisplayBins > 0) {
+        stockCount = await loadAuditDetail();
+        if (!stockCount) return errorResponse("Stock count not found", 404);
+      }
+    }
     const liveQtyByItem = !isHistorical
       ? await resolveLiveQtyByItem(stockCount.items, {
           warehouseId: stockCount.warehouseId,
@@ -895,15 +909,28 @@ class StaleDeleteError extends Error {}
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   try {
-    const user = await requireFeature("stock_audit", "delete");
+    const user = await requireFeature("stock_audit", "view");
     const { access } = await requireAccess();
     const isTier1Admin = (access.roleHierarchyLevel ?? 3) <= 1;
 
     const stockCount = await prisma.stockCount.findUnique({
       where: { id },
-      select: { id: true, countNo: true, title: true, status: true },
+      select: {
+        id: true,
+        countNo: true,
+        title: true,
+        status: true,
+        assignedToId: true,
+        storeId: true,
+        warehouseId: true,
+      },
     });
     if (!stockCount) return errorResponse("Stock count not found", 404);
+
+    const [canDeleteFeature, canApproveFeature] = await Promise.all([
+      userCan(user.id, "stock_audit", "delete"),
+      userCan(user.id, "stock_audit", "approve"),
+    ]);
 
     if (stockCount.status === "APPROVED" && !isTier1Admin) {
       return errorResponse(
@@ -912,9 +939,31 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       );
     }
 
-    // Only ADMIN can delete completed stock counts
-    if (stockCount.status === "COMPLETED" && !(await userCan(user.id, "stock_audit", "approve"))) {
-      return errorResponse("Only ADMIN can delete a completed stock count", 403);
+    const scope = getUserSiteScope(user);
+    const inSiteScope = stockCount.warehouseId
+      ? canAccessWarehouse(scope, { id: stockCount.warehouseId, storeId: stockCount.storeId })
+      : true;
+    const canCancelUnapproved =
+      stockCount.status !== "APPROVED" &&
+      ((canApproveFeature && inSiteScope) ||
+        (stockCount.assignedToId === user.id && stockCount.status === "PENDING"));
+
+    if (!canDeleteFeature && !canCancelUnapproved) {
+      return errorResponse("You do not have permission to cancel or delete this stock audit", 403);
+    }
+
+    if (stockCount.status === "COMPLETED" && !canApproveFeature && !canDeleteFeature) {
+      return errorResponse("Only managers can cancel a completed stock count", 403);
+    }
+
+    const movedItemsCount = await prisma.stockCountMisplacedItem.count({
+      where: { stockCountId: id, status: "MOVED" },
+    });
+    if (movedItemsCount > 0 && !isTier1Admin) {
+      return errorResponse(
+        "This audit already has executed bin moves and cannot be cancelled without losing move integrity.",
+        409
+      );
     }
 
     // ─── A DELETE NEVER TOUCHES STOCK (plan 0310-audit-delete-reverses-another-audit, R2) ─────

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { placeUnitsInBin } from "@/lib/units/bins";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
@@ -25,13 +25,19 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const requestedWarehouseId = searchParams.get("warehouseId");
 
-    const warehouseFilter = scope.warehouseId
-      ? { id: scope.warehouseId }
-      : requestedWarehouseId
-        ? { id: requestedWarehouseId, ...(scope.storeId ? { storeId: scope.storeId } : {}) }
-        : scope.storeId
-          ? { storeId: scope.storeId }
-          : {};
+    const stores = scopedStoreIds(scope);
+    const warehouseFilter =
+      scope.warehouseIds.length > 0
+        ? requestedWarehouseId
+          ? scope.warehouseIds.includes(requestedWarehouseId)
+            ? { id: requestedWarehouseId }
+            : { id: "__none__" }
+          : { id: { in: scope.warehouseIds } }
+        : requestedWarehouseId
+          ? { id: requestedWarehouseId, ...(stores.length > 0 ? { storeId: { in: stores } } : {}) }
+          : stores.length > 0
+            ? { storeId: { in: stores } }
+            : {};
 
     const warehouses = await prisma.warehouse.findMany({
       where: { isActive: true, ...warehouseFilter },
@@ -73,7 +79,6 @@ export async function GET(req: NextRequest) {
           warehouseId: { in: whIds },
           status: { in: ["ASSEMBLED", "PUT_AWAY", "RESERVED"] },
           assembledAt: { not: null },
-          OR: [{ binId: null }, { bin: { isDisplayBin: false } }],
           assemblyTasks: { none: { status: { in: ["PENDING", "IN_PROGRESS", "ON_HOLD"] } } },
         },
         select: {
@@ -82,11 +87,12 @@ export async function GET(req: NextRequest) {
           status: true,
           warehouseId: true,
           reservedForDeliveryId: true,
-          bin: { select: { id: true, code: true, name: true } },
+          lastFinalQcAt: true,
+          bin: { select: { id: true, code: true, name: true, isDisplayBin: true } },
           product: { select: { id: true, name: true, sku: true } },
         },
-        orderBy: { updatedAt: "desc" },
-        take: 100,
+        orderBy: [{ lastFinalQcAt: "asc" }, { updatedAt: "desc" }],
+        take: 150,
       }),
       prisma.assemblyTask.findMany({
         where: {

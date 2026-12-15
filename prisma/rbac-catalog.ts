@@ -198,6 +198,19 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     actions: ["create", "edit"],
   },
   {
+    key: "product_catalog",
+    label: "Product Master",
+    description: "Centralised Product Master: specifications, manuals, warranties, certificates and official brand verification",
+    icon: "BookOpen",
+    route: "/products",
+    parentKey: "stock_management",
+    group: "Operations",
+    sortOrder: 103,
+    // Explicit edit/approve/fetch grants — never auto-inherited from stock.edit.
+    actions: ["view", "create", "edit", "approve", "fetch"],
+    inheritGrantsFrom: { view: ["stock.view"] },
+  },
+  {
     // The four controlled activities, numbered in flow order (R28). Each has a doer
     // (`create`/`edit`) and an approver (`approve`) by role permission only (R22).
     key: "inbound",
@@ -309,13 +322,11 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     inheritGrantsFrom: { fetch: ["zoho.fetch"] }, // R3: copied once, on creation
   },
   {
-    // Routeless (plan 1709, R29): Barcode & labels is the Labels tab on /assembly, which this
-    // module's grants still gate. /scanner stays reachable by URL.
     key: "barcode",
-    label: "Barcode & Labels",
-    description: "Scanner, label printing and label designer",
+    label: "Barcode",
+    description: "Barcode Print queue, Barcode Details lookup, scanner and label printing",
     icon: "QrCode",
-    route: null,
+    route: "/barcode",
     group: "Operations",
     sortOrder: 160,
     actions: ["view", "create"],

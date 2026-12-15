@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 const DIRECT_MAP: Record<string, string> = {
   accounts: "/accounts",
   activity: "/activity",
-  barcode: "/units/labels",
+  barcode: "/barcode",
   deliveries: "/deliveries",
   inbound: "/inbound",
   reports: "/reports",

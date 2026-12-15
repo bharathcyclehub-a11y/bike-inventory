@@ -35,6 +35,12 @@ import { usePermissions } from "@/lib/use-permissions";
 import { useWarehouses } from "@/hooks/use-sites";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import {
+  resolveProductPacking,
+  computePackingSummary,
+  type PackingAssemblyType,
+  type CyclesPerBox,
+} from "@/lib/packing";
 import { formatDateTime } from "@/lib/utils";
 import { InboundReceiveSheet } from "./_components/inbound-receive-sheet";
 
@@ -42,11 +48,14 @@ const log = createLogger("inward:detail");
 
 interface LineItem {
   id: string;
+  productId?: string | null;
   productName: string;
   product: {
     id: string;
     name: string;
     sku: string;
+    packingType?: PackingAssemblyType | null;
+    cyclesPerBox?: number | null;
     brand?: { id: string; name: string } | null;
     category?: { id: string; name: string } | null;
   } | null;
@@ -57,6 +66,11 @@ interface LineItem {
   hsn: string | null;
   isSerialized: boolean;
   serialNumbers: string[];
+  packingType?: PackingAssemblyType | null;
+  cyclesPerBox?: number | null;
+  packingConfirmedByName?: string | null;
+  packingConfirmedAt?: string | null;
+  packingOverrideNote?: string | null;
   isDelivered: boolean;
   deliveredQty: number | null;
   binId: string | null;
@@ -157,6 +171,7 @@ export default function InwardDetailPage({
   const canDeliver = canEdit("inbound");
   const canDeleteInward = canDelete("inbound");
   const canPrintLabels = canCreate("barcode") || canView("inbound");
+  const canUpdateProductMaster = canEdit("stock") || canEdit("product_catalog");
 
   const [shipment, setShipment] = useState<Shipment | null>(null);
   const [loading, setLoading] = useState(true);
@@ -199,6 +214,13 @@ export default function InwardDetailPage({
   const [issueNotes, setIssueNotes] = useState("");
   const [issueSaving, setIssueSaving] = useState(false);
   const [issueError, setIssueError] = useState("");
+  const [packingModalLine, setPackingModalLine] = useState<LineItem | null>(null);
+  const [packingFormType, setPackingFormType] = useState<PackingAssemblyType>("SKD");
+  const [packingFormCpb, setPackingFormCpb] = useState<CyclesPerBox>(1);
+  const [packingFormNote, setPackingFormNote] = useState("");
+  const [packingUpdateMaster, setPackingUpdateMaster] = useState(false);
+  const [packingSaving, setPackingSaving] = useState(false);
+  const [packingError, setPackingError] = useState("");
 
   const [bins, setBins] = useState<Bin[]>([]);
   const [binSelections, setBinSelections] = useState<Record<string, string>>({});
@@ -339,6 +361,29 @@ export default function InwardDetailPage({
     setActionError("");
     await refreshShipment();
   };
+
+  async function handleConfirmPacking() {
+    if (!packingModalLine) return;
+    setPackingSaving(true);
+    setPackingError("");
+    const { error } = await apiTry(`/api/inbound/${id}`, {
+      method: "PUT",
+      json: {
+        confirmPackingLineId: packingModalLine.id,
+        packingType: packingFormType,
+        cyclesPerBox: packingFormCpb,
+        note: packingFormNote.trim() || undefined,
+        updateProductMaster: packingUpdateMaster,
+      },
+    });
+    setPackingSaving(false);
+    if (error) {
+      setPackingError(error);
+      return;
+    }
+    setPackingModalLine(null);
+    await refreshShipment();
+  }
 
   const handleRetryZohoPush = async () => {
     setPushBusy(true);
@@ -614,6 +659,48 @@ export default function InwardDetailPage({
                 {shipment.lineItems.length} line{shipment.lineItems.length === 1 ? "" : "s"}
                 {expectedUnitsCount > 0 ? ` · ${expectedUnitsCount} cycles` : ""}
               </p>
+              {(() => {
+                const serializedLines = shipment.lineItems.filter(
+                  (li) => li.isSerialized || (shipment.inventoryUnits ?? []).some((u) => u.inboundLineItemId === li.id)
+                );
+                if (serializedLines.length === 0) return null;
+                let totalBoxes = 0;
+                let totalBicycles = 0;
+                let totalLabels = 0;
+                const typeSet = new Set<string>();
+                for (const li of serializedLines) {
+                  const p = resolveProductPacking(
+                    {
+                      packingType: li.product?.packingType,
+                      cyclesPerBox: li.product?.cyclesPerBox,
+                      name: li.product?.name ?? li.productName,
+                      sku: li.product?.sku ?? li.sku,
+                      brandName: li.product?.brand?.name,
+                    },
+                    { packingType: li.packingType, cyclesPerBox: li.cyclesPerBox }
+                  );
+                  const s = computePackingSummary({
+                    bicycleCount: li.quantity,
+                    packingType: p.packingType,
+                    cyclesPerBox: p.cyclesPerBox,
+                    isSpecialPacking: p.isSpecialPacking,
+                  });
+                  totalBoxes += s.boxCount;
+                  totalBicycles += s.bicycleCount;
+                  totalLabels += s.labelCount;
+                  typeSet.add(s.shortLabel);
+                }
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                    <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-bold text-[#185ad8]">
+                      {[...typeSet].join(" + ")}
+                    </span>
+                    <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-800 tabular-nums">
+                      {totalBoxes} Box{totalBoxes === 1 ? "" : "es"} · {totalBicycles} Bicycle{totalBicycles === 1 ? "" : "s"} · {totalLabels} Labels
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
             <div className="text-right shrink-0 tabular-nums">
               <p className="text-sm sm:text-base font-bold text-slate-900">{formatINR(shipment.totalAmount)}</p>
@@ -948,6 +1035,64 @@ export default function InwardDetailPage({
                             {skuDisplay}
                           </span>
                           <span className="font-semibold text-slate-800">Qty {li.quantity}</span>
+                          {isSerializedCycle && (() => {
+                            const resolved = resolveProductPacking(
+                              {
+                                packingType: li.product?.packingType,
+                                cyclesPerBox: li.product?.cyclesPerBox,
+                                name: li.product?.name ?? li.productName,
+                                sku: li.product?.sku ?? li.sku,
+                                brandName: li.product?.brand?.name,
+                              },
+                              { packingType: li.packingType, cyclesPerBox: li.cyclesPerBox }
+                            );
+                            const summary = computePackingSummary({
+                              bicycleCount: li.quantity,
+                              packingType: resolved.packingType,
+                              cyclesPerBox: resolved.cyclesPerBox,
+                              isSpecialPacking: resolved.isSpecialPacking,
+                            });
+                            const isOverridden = Boolean(li.packingType || li.cyclesPerBox);
+                            return (
+                              <>
+                                <span
+                                  className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-bold ${
+                                    resolved.packingType === "CKD"
+                                      ? "border-indigo-200 bg-indigo-50 text-indigo-800"
+                                      : resolved.isSpecialPacking
+                                        ? "border-amber-200 bg-amber-50 text-amber-800"
+                                        : "border-slate-200 bg-slate-50 text-slate-800"
+                                  }`}
+                                >
+                                  {summary.shortLabel}
+                                </span>
+                                <span className="inline-flex items-center h-6 rounded-full border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 tabular-nums">
+                                  {summary.boxCount} Box{summary.boxCount === 1 ? "" : "es"} · {summary.bicycleCount} Cycle{summary.bicycleCount === 1 ? "" : "s"} · {summary.labelCount} Labels
+                                </span>
+                                {isOverridden && (
+                                  <span className="inline-flex items-center h-6 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-800">
+                                    Confirmed{li.packingConfirmedByName ? ` by ${li.packingConfirmedByName}` : ""}
+                                  </span>
+                                )}
+                                {canApproveInward && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPackingModalLine(li);
+                                      setPackingFormType(resolved.packingType);
+                                      setPackingFormCpb(resolved.cyclesPerBox);
+                                      setPackingFormNote(li.packingOverrideNote ?? "");
+                                      setPackingUpdateMaster(false);
+                                      setPackingError("");
+                                    }}
+                                    className="text-[11px] font-semibold text-[#185ad8] hover:underline cursor-pointer"
+                                  >
+                                    {isOverridden ? "Edit packing" : "Confirm packing"}
+                                  </button>
+                                )}
+                              </>
+                            );
+                          })()}
                           {isSerializedCycle ? (
                             <span
                               className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-semibold tabular-nums ${
@@ -1264,6 +1409,89 @@ export default function InwardDetailPage({
       </div>
 
       {/* Modals */}
+      {packingModalLine && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-3">
+            <h2 className="text-base font-bold text-slate-900">Confirm Actual Inward Packing</h2>
+            <p className="text-xs text-slate-600">
+              {packingModalLine.product?.name ?? packingModalLine.productName} · Qty {packingModalLine.quantity} piece{packingModalLine.quantity === 1 ? "" : "s"} (invoice quantity &amp; serials stay unchanged).
+            </p>
+            {packingError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {packingError}
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] font-semibold text-slate-600">Assembly Type</label>
+                <select
+                  value={packingFormType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as PackingAssemblyType;
+                    setPackingFormType(nextType);
+                    setPackingFormCpb(nextType === "CKD" ? 2 : 1);
+                  }}
+                  className="mt-1 w-full h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold"
+                >
+                  <option value="SKD">SKD (Default 1/box)</option>
+                  <option value="CKD">CKD (Default 2/box)</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold text-slate-600">Cycles Per Box</label>
+                <select
+                  value={packingFormCpb}
+                  onChange={(e) => setPackingFormCpb(Number(e.target.value) === 2 ? 2 : 1)}
+                  className="mt-1 w-full h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold"
+                >
+                  <option value={1}>1 bicycle / box (2 labels)</option>
+                  <option value={2}>2 bicycles / box (4 labels)</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-slate-600">Confirmation Note (optional)</label>
+              <input
+                type="text"
+                value={packingFormNote}
+                onChange={(e) => setPackingFormNote(e.target.value)}
+                placeholder="e.g. Received in 2-per-carton SKD box"
+                className="mt-1 w-full h-9 rounded-lg border border-slate-300 px-2.5 text-xs"
+              />
+            </div>
+            {canUpdateProductMaster && packingModalLine.productId && (
+              <label className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={packingUpdateMaster}
+                  onChange={(e) => setPackingUpdateMaster(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300"
+                />
+                <span>Also update Product Master default for future shipments</span>
+              </label>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPackingModalLine(null)}
+                disabled={packingSaving}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmPacking()}
+                disabled={packingSaving}
+                className="min-h-[38px] px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {packingSaving ? "Saving…" : "Confirm Packing"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {labelsModalTarget && (
         <UnitLabelSheet
           inboundShipmentId={labelsModalTarget.inboundShipmentId}

@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import type { Prisma } from "@prisma/client";
 import { recomputeCurrentStock, recomputeReservedStock } from "@/lib/stock-location";
 import { classifyInvoiceLine } from "@/lib/deliveries/item-class";
+import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock:hold");
@@ -69,6 +70,42 @@ export interface ShortLine {
  * a godown of the store that sold the invoice. Find stock (R45, P15) is the wider search — every
  * store, floors and godowns — and lives in its own route.
  */
+export async function nonSellableUnitCount(
+  tx: Tx,
+  productId: string,
+  warehouseId: string
+): Promise<number> {
+  return tx.inventoryUnit.count({
+    where: {
+      productId,
+      warehouseId,
+      status: { in: LIVE_UNIT_STATUSES },
+      OR: [{ unitCondition: { in: ["REPAIR", "DAMAGED"] } }, { status: "DAMAGED" }],
+    },
+  });
+}
+
+async function nonSellableMapByWarehouse(
+  tx: Tx,
+  productId: string,
+  warehouseIds: string[]
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (warehouseIds.length === 0) return out;
+  const rows = await tx.inventoryUnit.groupBy({
+    by: ["warehouseId"],
+    where: {
+      productId,
+      warehouseId: { in: warehouseIds },
+      status: { in: LIVE_UNIT_STATUSES },
+      OR: [{ unitCondition: { in: ["REPAIR", "DAMAGED"] } }, { status: "DAMAGED" }],
+    },
+    _count: { _all: true },
+  });
+  for (const r of rows) out.set(r.warehouseId, r._count._all);
+  return out;
+}
+
 export async function stockElsewhere(
   tx: Tx,
   productId: string,
@@ -87,12 +124,17 @@ export async function stockElsewhere(
       warehouse: { select: { id: true, name: true, kind: true } },
     },
   });
+  const blocked = await nonSellableMapByWarehouse(
+    tx,
+    productId,
+    rows.map((r) => r.warehouse.id)
+  );
   return rows
     .map((r) => ({
       warehouseId: r.warehouse.id,
       warehouseName: r.warehouse.name,
       kind: r.warehouse.kind as "FLOOR" | "GODOWN",
-      quantity: Math.max(0, r.quantity - r.reservedQuantity),
+      quantity: Math.max(0, r.quantity - r.reservedQuantity - (blocked.get(r.warehouse.id) ?? 0)),
     }))
     .filter((r) => r.quantity > 0)
     .sort((a, b) => b.quantity - a.quantity);
@@ -277,7 +319,8 @@ export async function holdDeliveryStock(
   const short: ShortLine[] = [];
   for (const line of resolved) {
     const { quantity, reserved } = await lockLevelOf(tx, line.productId, delivery.warehouseId);
-    const available = quantity - reserved;
+    const blocked = await nonSellableUnitCount(tx, line.productId, delivery.warehouseId);
+    const available = quantity - reserved - blocked;
     if (available < line.quantity) {
       short.push({
         name: line.name,
@@ -363,7 +406,8 @@ export async function floorShortForDispatch(tx: Tx, delivery: DeliveryForStock):
     const product = await findDeliveryProduct(tx, line.sku);
     if (!product) continue;
     const { quantity, reserved } = await levelOf(tx, product.id, delivery.warehouseId);
-    const usable = quantity - reserved;
+    const blocked = await nonSellableUnitCount(tx, product.id, delivery.warehouseId);
+    const usable = quantity - reserved - blocked;
     if (usable < line.quantity) {
       short.push({
         name: line.name,
@@ -437,7 +481,9 @@ export async function deductDeliveryFromFloor(
   const plan: Array<DeliveryLine & { productId: string; quantity: number; reserved: number; onFloor: number }> = [];
   for (const line of resolved) {
     const { quantity, reserved } = await lockLevelOf(tx, line.productId, delivery.warehouseId);
-    const usable = wasHeld ? quantity : quantity - reserved;
+    const blocked = await nonSellableUnitCount(tx, line.productId, delivery.warehouseId);
+    const sellableQty = Math.max(0, quantity - blocked);
+    const usable = wasHeld ? sellableQty : sellableQty - reserved;
     if (usable < line.quantity) {
       log.warn("handover refused: floor short", {
         deliveryId: delivery.id,

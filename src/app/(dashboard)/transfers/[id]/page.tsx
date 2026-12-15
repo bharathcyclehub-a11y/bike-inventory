@@ -123,6 +123,7 @@ export default function TransferDetailPage({
 
   // Scan & Send scanned unit codes
   const [outwardCodes, setOutwardCodes] = useState<string[]>([]);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
 
   // Receive Stock state
   const [selectedDestBinId, setSelectedDestBinId] = useState("");
@@ -363,7 +364,8 @@ export default function TransferDetailPage({
       setActionError(res.error);
       return;
     }
-    setBanner("Transfer cancelled.");
+    setConfirmingCancel(false);
+    setBanner("Transfer cancelled (stock untouched).");
     await refresh();
   }
 
@@ -467,6 +469,42 @@ export default function TransferDetailPage({
                 </span>
               )}
             </div>
+            {canCancel && (
+              <div className="pt-1">
+                {confirmingCancel ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#FECDD3] bg-[#FFF1F2] p-2">
+                    <span className="text-[11px] font-semibold text-[#9F1239] mr-auto">
+                      Cancel {order.orderNo}? Stock will not be changed.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void cancelOrder()}
+                      className="min-h-[34px] rounded-md bg-[#BE123C] px-3 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      {busy ? "Cancelling…" : "Confirm Cancel"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmingCancel(false)}
+                      className="min-h-[34px] rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 cursor-pointer"
+                    >
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmingCancel(true)}
+                    className="min-h-[36px] rounded-lg border border-[#FECDD3] bg-white hover:bg-[#FFF1F2] px-3 text-xs font-semibold text-[#BE123C] cursor-pointer"
+                  >
+                    Cancel Transfer
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Scanner Row */}
@@ -968,14 +1006,38 @@ export default function TransferDetailPage({
 
           {canCancel && (
             <div className="pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void cancelOrder()}
-                className="w-full h-11 rounded-lg border border-[#FECDD3] bg-white hover:bg-[#FFF1F2] text-xs font-semibold text-[#BE123C] cursor-pointer"
-              >
-                Cancel Transfer
-              </button>
+              {confirmingCancel ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#FECDD3] bg-[#FFF1F2] p-2.5">
+                  <span className="text-xs font-semibold text-[#9F1239] mr-auto">
+                    Cancel {order.orderNo}? Stock will remain unchanged.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void cancelOrder()}
+                    className="min-h-[38px] rounded-lg bg-[#BE123C] px-3.5 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    {busy ? "Cancelling…" : "Confirm Cancel"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmingCancel(false)}
+                    className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 cursor-pointer"
+                  >
+                    Keep
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmingCancel(true)}
+                  className="w-full h-11 rounded-lg border border-[#FECDD3] bg-white hover:bg-[#FFF1F2] text-xs font-semibold text-[#BE123C] cursor-pointer"
+                >
+                  Cancel Transfer
+                </button>
+              )}
             </div>
           )}
         </section>

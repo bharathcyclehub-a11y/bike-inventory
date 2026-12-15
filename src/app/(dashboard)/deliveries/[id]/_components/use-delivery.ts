@@ -21,7 +21,7 @@ export function useDelivery(id: string) {
   // react-hooks/set-state-in-effect asks for when an effect kicks off the first load.
   const refetch = useCallback(
     () =>
-      apiTry<DeliveryData>(`/api/deliveries/${id}`).then((res) => {
+      apiTry<DeliveryData>(`/api/deliveries/${id}`, { cacheTtlMs: 0 }).then((res) => {
         if (res.error) {
           log.warn("delivery load failed", { deliveryId: id, status: res.status });
           setError(res.error);

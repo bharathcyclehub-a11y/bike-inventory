@@ -8,11 +8,12 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { getCycleLabelSettings } from "@/lib/settings/cycle-labels";
 import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { formatCycleStickerTitle } from "@/lib/units/cycle-label-title";
+import { resolveProductPacking } from "@/lib/packing";
 
 const log = createLogger("units:labels");
 
@@ -129,16 +130,18 @@ export async function GET(req: NextRequest) {
       { module: "inbound", action: "view" },
     ]);
     const scope = getUserSiteScope(user);
+    const stores = scopedStoreIds(scope);
 
     const unitIds = unitIdsParam
       ? [...new Set(unitIdsParam.split(",").map((s) => s.trim()).filter(Boolean))]
       : [];
 
-    const scopeWhere: Prisma.InventoryUnitWhereInput = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { warehouse: { storeId: scope.storeId } }
-        : {};
+    const scopeWhere: Prisma.InventoryUnitWhereInput =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { warehouse: { storeId: { in: stores } } }
+          : {};
 
     let where: Prisma.InventoryUnitWhereInput;
     if (unitIds.length > 0) {
@@ -182,13 +185,24 @@ export async function GET(req: NextRequest) {
           unitCode: true,
           nonAssemblable: true,
           status: true,
+          publicQrToken: true,
           bin: { select: { id: true, code: true, name: true } },
+          inboundLineItem: {
+            select: {
+              packingType: true,
+              cyclesPerBox: true,
+            },
+          },
           product: {
             select: {
               id: true,
               name: true,
               sku: true,
               color: true,
+              packingType: true,
+              cyclesPerBox: true,
+              publicQrToken: true,
+              publicQrEnabled: true,
               brand: { select: { name: true } },
               category: { select: { name: true } },
             },
@@ -199,11 +213,17 @@ export async function GET(req: NextRequest) {
       getCycleLabelSettings(),
     ]);
 
-    const qrTargetText = labelSettings.qrTargetUrl?.trim() || "https://bharathcyclehub.store";
+    const fallbackQrText = labelSettings.qrTargetUrl?.trim() || "https://bharathcyclehub.store";
+    const origin = req.nextUrl.origin;
 
     // One failed barcode must not lose the whole sheet: that label prints its code in text only.
     const labels = await Promise.all(
       units.map(async (unit) => {
+        const activeToken =
+          labelSettings.customerQrEnabled && unit.product.publicQrEnabled
+            ? unit.publicQrToken || unit.product.publicQrToken
+            : null;
+        const unitQrText = activeToken ? `${origin}/p/${activeToken}` : fallbackQrText;
         let barcode: string | null = null;
         let barcodeThermalPng: string | null = null;
         let barcodeSvg: string | null = null;
@@ -262,7 +282,7 @@ export async function GET(req: NextRequest) {
             }),
             bwipjs.toBuffer({
               bcid: "qrcode",
-              text: qrTargetText,
+              text: unitQrText,
               scale: 5,
               includetext: false,
               barcolor: "000000",
@@ -302,7 +322,7 @@ export async function GET(req: NextRequest) {
           qrBarcode = `data:image/png;base64,${qrPng.toString("base64")}`;
           qrSvg = bwipSvg({
             bcid: "qrcode",
-            text: qrTargetText,
+            text: unitQrText,
             scale: 4,
             includetext: false,
             barcolor: "000000",
@@ -335,6 +355,16 @@ export async function GET(req: NextRequest) {
           sku: unit.product.sku,
           categoryName: unit.product.category?.name ?? null,
         });
+        const packing = resolveProductPacking(
+          {
+            packingType: unit.product.packingType,
+            cyclesPerBox: unit.product.cyclesPerBox,
+            name: unit.product.name,
+            sku: unit.product.sku,
+            brandName: unit.product.brand?.name ?? null,
+          },
+          unit.inboundLineItem
+        );
 
         return {
           id: unit.id,
@@ -347,6 +377,10 @@ export async function GET(req: NextRequest) {
           binCode: unit.bin?.code ?? null,
           nonAssemblable: unit.nonAssemblable,
           status: unit.status,
+          packingType: packing.packingType,
+          cyclesPerBox: packing.cyclesPerBox,
+          isSpecialPacking: packing.isSpecialPacking,
+          packingLabel: packing.shortLabel,
           barcode,
           barcodeThermalPng,
           barcodeSvg,

@@ -268,8 +268,8 @@ export function DetailActions({
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => handleStatusUpdate("PACKED")}
-              disabled={actionLoading}
-              className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-50 cursor-pointer"
+              disabled={actionLoading || blockedByApproval || !barcodeScanned}
+              className="flex items-center justify-center gap-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[48px] rounded-xl text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
             >
               <Package className="h-4 w-4 text-slate-500" />
               <span>Mark Packed</span>
@@ -290,8 +290,8 @@ export function DetailActions({
       {data.status === "SCHEDULED" && isOuts && showDispatch && (
         <button
           onClick={() => handleStatusUpdate("PACKED")}
-          disabled={actionLoading}
-          className="w-full flex items-center justify-center gap-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[44px] rounded-xl text-sm font-semibold disabled:opacity-50"
+          disabled={actionLoading || blockedByApproval || !barcodeScanned}
+          className="w-full flex items-center justify-center gap-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 py-2.5 min-h-[44px] rounded-xl text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <Package className="h-4 w-4 text-slate-500" /> Mark Packed
         </button>

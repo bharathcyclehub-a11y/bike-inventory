@@ -427,9 +427,12 @@ export async function POST(
         warehouseId: true,
         binId: true,
         status: true,
+        unitCondition: true,
         saleInvoiceNo: true,
         assembledAt: true,
         nonAssemblable: true,
+        lastFinalQcAt: true,
+        lastFinalQcDeliveryId: true,
         reservedForDeliveryId: true,
         reservedForDelivery: { select: { id: true, invoiceNo: true, customerName: true, status: true } },
         warehouse: { select: { name: true, kind: true } },
@@ -519,16 +522,22 @@ export async function POST(
     const totalNeededForSku = matchingLines.reduce((s, l) => s + Math.max(1, Number(l.quantity ?? 1)), 0);
     const existingScansForProduct = await prisma.deliveryUnitScan.findMany({
       where: { deliveryId: id, productId: unit.productId },
-      select: { id: true, scannedSerial: true, quantity: true },
+      select: { id: true, scannedSerial: true, quantity: true, isBoxPiece: true },
     });
 
-    // Idempotent if same unit re-scanned (unless toggling Box-Piece!)
     const alreadyThisUnit = existingScansForProduct.find(
       (s) => s.scannedSerial.toUpperCase() === unit.unitCode.toUpperCase()
     );
     const otherScannedQty = existingScansForProduct
       .filter((s) => s.scannedSerial.toUpperCase() !== unit.unitCode.toUpperCase())
       .reduce((sum, s) => sum + s.quantity, 0);
+
+    if (alreadyThisUnit && alreadyThisUnit.isBoxPiece === Boolean(input.isBoxPiece)) {
+      return errorResponse(
+        `Cycle ${unit.unitCode} is already scanned for invoice ${delivery.invoiceNo}.`,
+        409
+      );
+    }
 
     if (!alreadyThisUnit && otherScannedQty >= totalNeededForSku) {
       return errorResponse(
@@ -624,7 +633,14 @@ export async function POST(
       }
     }
 
-    // Box-Piece (Unassembled) vs Assembled Verification (R6 — Sir's Voice Note)
+    if (unit.unitCondition !== "SELL") {
+      return errorResponse(
+        `Cycle ${unit.unitCode} is marked ${unit.unitCondition} (non-sellable) and cannot be scanned for customer dispatch.`,
+        409
+      );
+    }
+
+    // Box-Piece (Unassembled) vs Assembled + Final QC Verification
     const isBuiltOrExempt = Boolean(unit.assembledAt) || unit.nonAssemblable;
     if (!isBuiltOrExempt && !input.isBoxPiece) {
       return NextResponse.json(
@@ -642,6 +658,29 @@ export async function POST(
     }
 
     const effectiveBoxPiece = !isBuiltOrExempt ? true : Boolean(input.isBoxPiece);
+
+    if (!effectiveBoxPiece && !unit.nonAssemblable) {
+      if (!unit.lastFinalQcAt) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Final QC (6-point check) has not passed for ${unit.unitCode}. Complete Final QC in Assembly before packing or dispatch.`,
+            data: {
+              code: "FINAL_QC_REQUIRED",
+              unitCode: unit.unitCode,
+              productName: unit.product.name,
+            },
+          },
+          { status: 409 }
+        );
+      }
+      if (unit.lastFinalQcDeliveryId && unit.lastFinalQcDeliveryId !== id) {
+        return errorResponse(
+          `Final QC on ${unit.unitCode} was passed for a different order — complete Final QC for ${delivery.invoiceNo} first.`,
+          409
+        );
+      }
+    }
 
     await prisma.$transaction(async (tx) => {
       if (clearStaleReservation) {

@@ -639,15 +639,30 @@ model Product {
   reorderQty    Int @default(0)
 
   // Bicycle specific
-  color     String?
-  imageUrls String[] // Array of image URLs
-  tags      String[] // Condition tags, custom tags
+  color        String?
+  modelNumber  String?  @map("model_number")
+  partNumber   String?  @map("part_number")
+  sizeLabel    String?  @map("size_label")
+  variantGroup String?  @map("variant_group")
+  imageUrls    String[] // Array of image URLs
+  tags         String[] // Condition tags, custom tags
+
+  // Customer QR public link (opaque token, admin-controlled activation)
+  publicQrToken   String? @unique @map("public_qr_token")
+  publicQrEnabled Boolean @default(false) @map("public_qr_enabled")
 
   // The ONE assembly condition level for this product (plan 1509-assembly-queue…, D3). Null =
   // not decided yet: the first Assign on /assembly asks and saves the answer here, and every
   // later bicycle of this product is assigned at this level without asking. Edited from
   // /stock and the product details, guarded by assembly.approve (D4).
   assemblyLevel AssemblyLevel?
+
+  // Separate Packing / Carton configuration (independent from assemblyLevel):
+  // - SKD = 1 bicycle per box, 1 serial, 2 labels (default)
+  // - CKD = 2 bicycles per box, 2 unique serials, 4 labels
+  // - Special SKD overrides (e.g. Cult Sport Xenon SKD) = SKD + 2 bicycles per carton
+  packingType  PackingAssemblyType @default(SKD) @map("packing_type")
+  cyclesPerBox Int                 @default(1) @map("cycles_per_box")
 
   binId String?
   bin   Bin?    @relation(fields: [binId], references: [id])
@@ -681,6 +696,8 @@ model Product {
   misplacedAuditItems StockCountMisplacedItem[]
   deliveryUnitScans DeliveryUnitScan[]
   tempStockEntries  TempStockEntry[]
+  catalogProfile    ProductCatalogProfile?
+  enrichmentReviews ProductEnrichmentReview[]
 
   @@index([status])
   @@index([categoryId])
@@ -691,6 +708,7 @@ model Product {
   @@index([status, currentStock])
   @@index([sku])
   @@index([name])
+  @@index([variantGroup])
 }
 
 // Per-location stock for a product — one row per (product, location). The source of
@@ -889,8 +907,11 @@ model InventoryUnit {
   warehouse         Warehouse        @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
   binId             String?          @map("bin_id")
   bin               Bin?             @relation(fields: [binId], references: [id], onDelete: SetNull)
-  frameNumber       String?          @map("frame_number")
-  status            UnitStatus       @default(RECEIVED)
+  frameNumber        String?          @map("frame_number")
+  status             UnitStatus       @default(RECEIVED)
+  unitCondition      UnitCondition    @default(SELL) @map("unit_condition")
+  conditionNote      String?          @map("condition_note")
+  conditionUpdatedAt DateTime?        @map("condition_updated_at")
   inboundShipmentId String?          @map("inbound_shipment_id")
   inboundShipment   InboundShipment? @relation(fields: [inboundShipmentId], references: [id])
   inboundLineItemId String?          @map("inbound_line_item_id")
@@ -931,6 +952,9 @@ model InventoryUnit {
   sourceTransactionId String?               @map("source_transaction_id")
   sourceTransaction   InventoryTransaction? @relation(fields: [sourceTransactionId], references: [id], onDelete: SetNull)
 
+  // Customer QR public link (opaque token)
+  publicQrToken String? @unique @map("public_qr_token")
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -940,6 +964,7 @@ model InventoryUnit {
   movements     BinMovementLog[]
   misplacedAuditItems StockCountMisplacedItem[]
   deliveryScans DeliveryUnitScan[]
+  serviceJobs   ServiceJob[]
 
   @@index([warehouseId, status])
   @@index([productId, status])
@@ -962,7 +987,14 @@ model InventoryUnit {
   @@index([nonAssemblable, status, warehouseId])
   @@index([frameNumber])
   @@index([binId, status])
+  @@index([unitCondition, status, warehouseId])
   @@map("inventory_units")
+}
+
+enum UnitCondition {
+  SELL
+  REPAIR
+  DAMAGED
 }
 
 enum UnitStatus {
@@ -993,6 +1025,11 @@ enum AssemblyLevel {
   A50 // 50%
   A85 // 85%
   FULL // 100%
+}
+
+enum PackingAssemblyType {
+  SKD // Semi Knocked Down (default 1 bicycle per box)
+  CKD // Completely Knocked Down (default 2 bicycles per box)
 }
 
 enum AssemblyActivityType {
@@ -2798,6 +2835,12 @@ model InboundLineItem {
   hsn                    String?
   isSerialized           Boolean         @default(false)
   serialNumbers          String[]        @default([])
+  packingType            PackingAssemblyType? @map("packing_type")
+  cyclesPerBox           Int?                 @map("cycles_per_box")
+  packingConfirmedById   String?              @map("packing_confirmed_by_id")
+  packingConfirmedByName String?              @map("packing_confirmed_by_name")
+  packingConfirmedAt     DateTime?            @map("packing_confirmed_at")
+  packingOverrideNote    String?              @map("packing_override_note")
   isDelivered            Boolean         @default(false)
   deliveredQty           Int?
   preBookedCustomerName  String?
@@ -3288,6 +3331,8 @@ model ServiceJob {
 
   customerId  String
   customer    Customer @relation(fields: [customerId], references: [id])
+  unitId      String?        @map("unit_id")
+  unit        InventoryUnit? @relation(fields: [unitId], references: [id], onDelete: SetNull)
   mechanicId  String?
   mechanic    User?    @relation("ServiceJobMechanic", fields: [mechanicId], references: [id])
   createdById String
@@ -3298,6 +3343,7 @@ model ServiceJob {
   @@index([mechanicId])
   @@index([receivedAt])
   @@index([customerId])
+  @@index([unitId])
   @@map("service_jobs")
 }
 
@@ -4552,4 +4598,127 @@ model SupervisorHelpRequest {
   @@index([moduleKey, recordId])
   @@index([status, createdAt])
   @@map("supervisor_help_requests")
+}
+
+// ─── #10 Lost Sales Capture ──────────────────────────────────────────────────
+
+enum LostSaleOutcome {
+  WALKED_OUT
+  PREBOOKED
+  TRANSFERRED
+  ALTERNATE_SOLD
+}
+
+model LostSale {
+  id             String          @id @default(cuid())
+  storeId        String?         @map("store_id")
+  warehouseId    String?         @map("warehouse_id")
+  productId      String?         @map("product_id")
+  modelName      String          @map("model_name")
+  size           String?
+  color          String?
+  quantity       Int             @default(1)
+  outcome        LostSaleOutcome @default(WALKED_OUT)
+  notes          String?
+  recordedById   String          @map("recorded_by_id")
+  recordedByName String?         @map("recorded_by_name")
+  createdAt      DateTime        @default(now()) @map("created_at")
+
+  @@index([storeId, createdAt])
+  @@index([warehouseId, createdAt])
+  @@index([outcome, createdAt])
+  @@map("lost_sales")
+}
+
+// ─── Centralised Product Master & Barcode Print Jobs ─────────────────────────
+
+model ProductCatalogProfile {
+  id                  String    @id @default(cuid())
+  productId           String    @unique @map("product_id")
+  product             Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  categorySpecType    String?   @map("category_spec_type") // BICYCLE | ECYCLE | SCOOTER | RC_CAR | ACCESSORY | SPARE | OTHER
+  specifications      Json      @default("{}")
+  compatibility       String[]  @default([])
+  manuals             Json      @default("[]") // [{ title, url, verifiedAt }]
+  certificates        Json      @default("[]") // [{ name, issuer, url, verifiedAt }]
+  warrantyTerms       String?   @db.Text @map("warranty_terms")
+  warrantyMonths      Int?      @map("warranty_months")
+  componentWarranties Json      @default("[]") @map("component_warranties") // [{ component, months, terms }]
+  sourceUrls          Json      @default("[]") @map("source_urls") // [{ label, url, domain, fetchedAt }]
+  verifiedAt          DateTime? @map("verified_at")
+  verifiedById        String?   @map("verified_by_id")
+  manualOverrides     Json      @default("{}") @map("manual_overrides")
+  enrichmentStatus    String    @default("IDLE") @map("enrichment_status") // IDLE | QUEUED | RUNNING | VERIFIED | NEEDS_REVIEW | FAILED
+  lastEnrichedAt      DateTime? @map("last_enriched_at")
+  lastEnrichError     String?   @map("last_enrich_error")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  @@index([enrichmentStatus])
+  @@map("product_catalog_profiles")
+}
+
+model ProductEnrichmentReview {
+  id              String    @id @default(cuid())
+  productId       String    @map("product_id")
+  product         Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  status          String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  matchConfidence String    @default("MEDIUM") @map("match_confidence") // HIGH | MEDIUM | LOW
+  proposedData    Json      @default("{}") @map("proposed_data")
+  sourceUrls      Json      @default("[]") @map("source_urls")
+  conflictNotes   String?   @db.Text @map("conflict_notes")
+  reviewedAt      DateTime? @map("reviewed_at")
+  reviewedById    String?   @map("reviewed_by_id")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@index([productId, status])
+  @@index([status, createdAt])
+  @@map("product_enrichment_reviews")
+}
+
+model BarcodePrintJob {
+  id          String    @id @default(cuid())
+  warehouseId String?   @map("warehouse_id")
+  userId      String    @map("user_id")
+  userName    String    @map("user_name")
+  format      String    @default("roll_40x30_2ac")
+  status      String    @default("REQUESTED") // REQUESTED | CONFIRMED | CANCELLED | FAILED
+  totalLabels Int       @map("total_labels")
+  itemsJson   Json      @default("[]") @map("items_json")
+  notes       String?
+  requestedAt DateTime  @default(now()) @map("requested_at")
+  confirmedAt DateTime? @map("confirmed_at")
+
+  @@index([userId, requestedAt])
+  @@index([warehouseId, requestedAt])
+  @@index([status, requestedAt])
+  @@map("barcode_print_jobs")
+}
+
+model CatalogScraperJob {
+  id             String    @id @default(cuid())
+  status         String    @default("PENDING") // PENDING | RUNNING | PAUSING | PAUSED | COMPLETED | FAILED
+  mode           String    @default("ALL") // ALL | MISSING | RETRY_FAILED | BRAND
+  brandFilter    String?   @map("brand_filter")
+  totalProducts  Int       @default(0) @map("total_products")
+  processedCount Int       @default(0) @map("processed_count")
+  verifiedCount  Int       @default(0) @map("verified_count")
+  reviewCount    Int       @default(0) @map("review_count")
+  failedCount    Int       @default(0) @map("failed_count")
+  skippedCount   Int       @default(0) @map("skipped_count")
+  cachedHits     Int       @default(0) @map("cached_hits")
+  lastProductId  String?   @map("last_product_id")
+  currentBrand   String?   @map("current_brand")
+  brandStats     Json      @default("{}") @map("brand_stats")
+  pid            Int?
+  lastError      String?   @db.Text @map("last_error")
+  startedById    String?   @map("started_by_id")
+  startedAt      DateTime? @map("started_at")
+  pausedAt       DateTime? @map("paused_at")
+  completedAt    DateTime? @map("completed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, createdAt])
+  @@map("catalog_scraper_jobs")
 }

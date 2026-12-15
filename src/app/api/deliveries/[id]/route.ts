@@ -312,7 +312,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         // if live serialized InventoryUnits exist on the floor for this order's SKUs, require
         // scanning the physical cycle barcode(s) via ScanHandoverCard (`serialVerifiedAt`).
         if (
-          ["WALK_OUT", "OUT_FOR_DELIVERY", "SHIPPED"].includes(data.status) &&
+          ["PACKED", "WALK_OUT", "OUT_FOR_DELIVERY", "SHIPPED"].includes(data.status) &&
           !existing.serialVerifiedAt &&
           existing.warehouseId
         ) {
@@ -337,10 +337,10 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
           }
         }
 
-        if (["WALK_OUT", "OUT_FOR_DELIVERY", "SHIPPED"].includes(data.status)) {
+        if (["PACKED", "WALK_OUT", "OUT_FOR_DELIVERY", "SHIPPED"].includes(data.status)) {
           const qcGate = await assertDeliveryOutwardReady(tx, id);
           if (!qcGate.ready) {
-            throw new DeliveryActionError(qcGate.reason ?? "Final QC or Manager Box-Piece approval required before dispatch", 409);
+            throw new DeliveryActionError(qcGate.reason ?? "Final QC or Manager Box-Piece approval required before packing/dispatch", 409);
           }
         }
       }

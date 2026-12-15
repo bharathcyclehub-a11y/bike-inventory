@@ -9,6 +9,13 @@ import {
   Calendar,
   Percent,
   ArrowRight,
+  Clock,
+  AlertCircle,
+  Wrench,
+  ArrowRightLeft,
+  Truck,
+  BarChart3,
+  Sparkles,
 } from "lucide-react";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 
@@ -24,6 +31,12 @@ const reports = [
     description: "Fast, slow, and dead stock velocity identification across date windows",
     href: "/reports/movement",
     icon: TrendingUp,
+  },
+  {
+    title: "Inventory Ageing",
+    description: "Receipt age bands (0-30, 31-60, 61-90, 91-180, 180+) & Age Unknown",
+    href: "/reports/ageing",
+    icon: Clock,
   },
   {
     title: "Purchase Report",
@@ -49,6 +62,47 @@ const reports = [
     href: "/reports/daily",
     icon: Calendar,
     tag: "Today",
+  },
+  {
+    title: "Lost Sales Capture",
+    description: "Log unavailable model, size, colour, quantity, and customer outcome",
+    href: "/reports/lost-sales",
+    icon: AlertCircle,
+  },
+  {
+    title: "Assembly Productivity & QC",
+    description: "P1: Mechanic output, first-attempt QC pass rate, and priority queue",
+    href: "/reports/p1/assembly",
+    icon: Wrench,
+    tag: "P1",
+  },
+  {
+    title: "Replenishment & Cover",
+    description: "P1: Floor vs godown replenishment, days of cover, and reorder/stop-buy",
+    href: "/reports/p1/replenishment",
+    icon: ArrowRightLeft,
+    tag: "P1",
+  },
+  {
+    title: "Batches, Turnaround & Transfers",
+    description: "P1: Delivery batches, walk-out vs vehicle turnaround, and transfer delays",
+    href: "/reports/p1/deliveries",
+    icon: Truck,
+    tag: "P1",
+  },
+  {
+    title: "Brand Margin, Vendors & POs",
+    description: "P1: Brand profitability, vendor SLA, and 30/60/90d batch sell-through",
+    href: "/reports/p1/purchasing",
+    icon: BarChart3,
+    tag: "P1",
+  },
+  {
+    title: "P2 Intelligence & Planning",
+    description: "P2: Assistant, product lifecycle, PO audit, PO drafts, forecast & ₹10L planner",
+    href: "/reports/p2",
+    icon: Sparkles,
+    tag: "P2",
   },
 ];
 

@@ -9,7 +9,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import {
   formatBinBarcode,
   loadDetailedWarehouseBinRules,
@@ -49,26 +49,33 @@ export async function GET(req: NextRequest) {
     }
 
     const scope = getUserSiteScope(user);
+    const stores = scopedStoreIds(scope);
     const { searchParams } = new URL(req.url);
     const requestedWarehouseId = searchParams.get("warehouseId")?.trim() || undefined;
-    if (scope.warehouseId && requestedWarehouseId && requestedWarehouseId !== scope.warehouseId) {
+    if (
+      scope.warehouseIds.length > 0 &&
+      requestedWarehouseId &&
+      !scope.warehouseIds.includes(requestedWarehouseId)
+    ) {
       return errorResponse("You do not have access to this location's bin labels", 403);
     }
-    const warehouseId = scope.warehouseId ?? requestedWarehouseId;
+    const warehouseIds = requestedWarehouseId
+      ? [requestedWarehouseId]
+      : scope.warehouseIds;
     const binIdsParam = searchParams.get("binIds")?.trim() || undefined;
 
     const binIds = binIdsParam
       ? [...new Set(binIdsParam.split(",").map((s) => s.trim()).filter(Boolean))]
       : [];
 
-    if (!warehouseId && binIds.length === 0) {
+    if (warehouseIds.length === 0 && binIds.length === 0) {
       return errorResponse("Choose a warehouse or select bins to print labels", 400);
     }
 
     const where: Prisma.BinWhereInput = {
       isActive: true,
-      ...(warehouseId ? { warehouseId } : {}),
-      ...(scope.storeId ? { warehouse: { storeId: scope.storeId } } : {}),
+      ...(warehouseIds.length > 0 ? { warehouseId: { in: warehouseIds } } : {}),
+      ...(stores.length > 0 ? { warehouse: { storeId: { in: stores } } } : {}),
       ...(binIds.length > 0 ? { id: { in: binIds } } : {}),
     };
 
@@ -160,7 +167,7 @@ export async function GET(req: NextRequest) {
 
     log.info("bin barcode labels prepared", {
       count: labels.length,
-      warehouseId: warehouseId ?? null,
+      warehouseIds: warehouseIds.length > 0 ? warehouseIds : null,
     });
     return successResponse({ labels, total: labels.length });
   } catch (error) {

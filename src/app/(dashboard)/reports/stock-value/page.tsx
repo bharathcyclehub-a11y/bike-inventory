@@ -1,9 +1,11 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { TrendingUp, TrendingDown, Package } from "lucide-react";
+import { TrendingUp, TrendingDown, Package, Download } from "lucide-react";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { WorkbenchHeader, KpiTile } from "@/components/ui/workbench";
+import { useStores } from "@/hooks/use-sites";
+import { exportToExcel, exportToPDF, type ExportColumn } from "@/lib/export";
 
 interface StockValueData {
   canSeeCost?: boolean;
@@ -46,20 +48,59 @@ const TABS = [
 ];
 
 export default function StockValuePage() {
+  const { stores } = useStores();
+  const [brands, setBrands] = useState<Array<{ id: string; name: string }>>([]);
+  const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
+  const [storeId, setStoreId] = useState("");
+  const [warehouseId, setWarehouseId] = useState("");
+  const [brandId, setBrandId] = useState("");
+  const [categoryId, setCategoryId] = useState("");
+  const [condition, setCondition] = useState("ALL");
   const [data, setData] = useState<StockValueData | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState("category");
 
+  const selectedStore = stores.find((s) => s.id === storeId);
+  const warehouses = selectedStore?.warehouses ?? [];
+
+  useEffect(() => {
+    fetch("/api/brands")
+      .then((r) => r.json())
+      .then((res) => { if (res.success) setBrands(res.data ?? []); })
+      .catch(() => {});
+    fetch("/api/categories")
+      .then((r) => r.json())
+      .then((res) => { if (res.success) setCategories(res.data ?? []); })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     setLoading(true);
-    fetch(`/api/reports/stock-value?groupBy=${tab}`)
+    const params = new URLSearchParams({ groupBy: tab });
+    if (storeId) params.set("storeId", storeId);
+    if (warehouseId) params.set("warehouseId", warehouseId);
+    if (brandId) params.set("brandId", brandId);
+    if (categoryId) params.set("categoryId", categoryId);
+    if (condition !== "ALL") params.set("condition", condition);
+    fetch(`/api/reports/stock-value?${params.toString()}`)
       .then((r) => r.json())
       .then((res) => {
         if (res.success) setData(res.data);
       })
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, [tab]);
+  }, [tab, storeId, warehouseId, brandId, categoryId, condition]);
+
+  const exportCols: ExportColumn[] = [
+    { header: tab === "brand" ? "Brand" : "Category", key: "name" },
+    { header: "Products", key: "count" },
+    { header: "Stock Qty", key: "qty" },
+    ...(data?.canSeeCost ? [{ header: "Cost Value", key: "costValue" }] : []),
+    { header: "Selling Value", key: "sellingValue" },
+    { header: "MRP Value", key: "mrpValue" },
+    { header: "In Transit Qty", key: "inTransitQty" },
+    { header: "Outward Pending Qty", key: "outwardQty" },
+  ];
 
   return (
     <div className="space-y-4">
@@ -69,7 +110,78 @@ export default function StockValuePage() {
         eyebrow="Inventory Valuation"
         title="Stock Value"
         subtitle="Effective cost, selling, and MRP valuation across stock, inbound, and pending dispatch"
+        actions={
+          data && data.breakdown.length > 0 ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void exportToExcel(data.breakdown as unknown as Record<string, unknown>[], exportCols, "stock-value")}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" /> Excel
+              </button>
+              <button
+                type="button"
+                onClick={() => void exportToPDF("Stock Valuation", data.breakdown as unknown as Record<string, unknown>[], exportCols, "stock-value")}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" /> PDF
+              </button>
+            </div>
+          ) : undefined
+        }
       />
+
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 rounded-lg border border-slate-200 bg-white p-3">
+        <select
+          aria-label="Store"
+          value={storeId}
+          onChange={(e) => { setStoreId(e.target.value); setWarehouseId(""); }}
+          className="min-h-[38px] rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800"
+        >
+          <option value="">All Stores</option>
+          {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+        <select
+          aria-label="Warehouse"
+          value={warehouseId}
+          onChange={(e) => setWarehouseId(e.target.value)}
+          disabled={!storeId}
+          className="min-h-[38px] rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800 disabled:bg-slate-50"
+        >
+          <option value="">All Warehouses</option>
+          {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+        </select>
+        <select
+          aria-label="Brand"
+          value={brandId}
+          onChange={(e) => setBrandId(e.target.value)}
+          className="min-h-[38px] rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800"
+        >
+          <option value="">All Brands</option>
+          {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+        </select>
+        <select
+          aria-label="Category"
+          value={categoryId}
+          onChange={(e) => setCategoryId(e.target.value)}
+          className="min-h-[38px] rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800"
+        >
+          <option value="">All Categories</option>
+          {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <select
+          aria-label="Condition"
+          value={condition}
+          onChange={(e) => setCondition(e.target.value)}
+          className="min-h-[38px] rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800"
+        >
+          <option value="ALL">All Conditions</option>
+          <option value="SELL">Sellable Only</option>
+          <option value="REPAIR">Repair Queue</option>
+          <option value="DAMAGED">Damaged</option>
+        </select>
+      </div>
 
       {data && (
         <div className="space-y-3">

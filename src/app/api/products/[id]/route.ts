@@ -1,6 +1,6 @@
 export const dynamic = "force-dynamic";
 
-import { NextRequest } from "next/server";
+import { NextRequest, after } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { productUpdateSchema } from "@/lib/validations";
@@ -12,6 +12,7 @@ const log = createLogger("api:products:id");
 import { userCan } from "@/lib/rbac";
 import { validateReorderVendor } from "@/lib/vendors/validate";
 import { LIVE_UNIT_STATUSES } from "@/lib/units";
+import { runProductBrandEnrichment } from "@/lib/products/brand-enrichment";
 
 export async function GET(
   _req: NextRequest,
@@ -164,9 +165,23 @@ export async function PUT(
 
     const current = await prisma.product.findUnique({
       where: { id },
-      select: { sku: true, categoryId: true, brandId: true, hsnCode: true, gstRate: true },
+      select: {
+        sku: true,
+        name: true,
+        color: true,
+        categoryId: true,
+        brandId: true,
+        hsnCode: true,
+        gstRate: true,
+        packingType: true,
+        cyclesPerBox: true,
+      },
     });
     if (!current) return errorResponse("Product not found", 404);
+
+    if (data.packingType !== undefined && data.cyclesPerBox === undefined && data.packingType !== current.packingType) {
+      data.cyclesPerBox = data.packingType === "CKD" ? 2 : 1;
+    }
 
     if (data.sku !== undefined) {
       const normalizedSku = data.sku.trim();
@@ -251,6 +266,42 @@ export async function PUT(
         userId: user.id,
         userName: user.name,
       });
+    }
+
+    if (
+      (data.packingType !== undefined || data.cyclesPerBox !== undefined) &&
+      (current.packingType !== product.packingType || current.cyclesPerBox !== product.cyclesPerBox)
+    ) {
+      await logActivity(prisma, {
+        module: "stock",
+        action: "updated",
+        entityType: "Product",
+        entityId: product.id,
+        entityRef: product.sku,
+        fromValue: `${current.packingType} (${current.cyclesPerBox}/box)`,
+        toValue: `${product.packingType} (${product.cyclesPerBox}/box)`,
+        details: `Updated packing rules for ${product.name}`,
+        userId: user.id,
+        userName: user.name,
+      });
+    }
+
+    const identityChanged =
+      current.sku !== product.sku ||
+      current.name !== product.name ||
+      current.brandId !== product.brandId ||
+      current.categoryId !== product.categoryId ||
+      current.color !== product.color;
+
+    if (identityChanged) {
+      after(() =>
+        runProductBrandEnrichment(product.id).catch((err) => {
+          log.warn("auto brand enrichment after identity edit failed", {
+            productId: product.id,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        })
+      );
     }
 
     return successResponse(product);

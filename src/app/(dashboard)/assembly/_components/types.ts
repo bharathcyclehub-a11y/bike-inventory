@@ -66,7 +66,7 @@ export interface AssemblyTask {
   payrollEligible?: boolean;
   assignedTo: { id: string; name: string; email: string } | null;
   assignedBy: { id: string; name: string };
-  warehouse: { id: string; name: string; code: string; kind: string };
+  warehouse: { id: string; name: string; code: string; kind: string; storeId?: string | null };
   unit: {
     id: string;
     unitCode: string;
@@ -88,7 +88,7 @@ export interface PendingUnit {
   createdAt?: string;
   product: ProductRef;
   bin?: BinRef | null;
-  warehouse: { id: string; name: string; code: string };
+  warehouse: { id: string; name: string; code: string; storeId?: string | null };
   reservedFor?: ReservedFor | null;
 }
 
@@ -96,6 +96,11 @@ export interface Mechanic {
   id: string;
   name: string;
   email: string;
+  roleKey?: string | null;
+  roleName?: string | null;
+  warehouseIds?: string[];
+  warehouseNames?: string[];
+  storeIds?: string[];
 }
 
 export interface Bin {
@@ -130,6 +135,7 @@ export interface AssemblyData {
   mechanics: Mechanic[];
   serviceAssemblyLogs?: ServiceAssemblyLogRef[];
   isSupervisor: boolean;
+  isAdmin?: boolean;
   pendingTotal: number;
   starredTotal?: number;
   pendingPage: number;

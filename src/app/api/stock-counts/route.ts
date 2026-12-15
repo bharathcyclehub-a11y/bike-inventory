@@ -14,6 +14,7 @@ import {
   summarizeBinRules,
 } from "@/lib/bins/audit-rule-check";
 import { nextSequence } from "@/lib/sequence";
+import { syncMissingDisplayBinsForAudit } from "@/lib/stock-counts/sync-bins";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
 import { notifyStockAudit } from "@/lib/notify/stock-audit";
@@ -238,6 +239,7 @@ export async function POST(req: NextRequest) {
         orderBy: { createdAt: "desc" },
       });
       if (existingOpen) {
+        await syncMissingDisplayBinsForAudit(existingOpen.id, scopedWarehouse.id);
         return successResponse({ ...existingOpen, joinedExisting: true }, 200);
       }
       const activeBins = await prisma.bin.findMany({
@@ -382,6 +384,7 @@ export async function POST(req: NextRequest) {
       });
 
       if ("joinedExisting" in stockCount && stockCount.joinedExisting) {
+        await syncMissingDisplayBinsForAudit(stockCount.id, scopedWarehouse.id);
         return successResponse(stockCount, 200);
       }
 

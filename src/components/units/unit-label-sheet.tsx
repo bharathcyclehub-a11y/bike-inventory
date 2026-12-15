@@ -2,8 +2,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { Check, CheckCircle2, Download, MousePointerClick, Printer, QrCode, RefreshCw, Search, Settings, X } from "lucide-react";
+import { Check, CheckCircle2, Download, MousePointerClick, Printer, QrCode, RefreshCw, Search, Settings, Usb, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { isWebUsbSupported, printViaUsbOtg } from "@/lib/barcode/tspl-usb-otg";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 import {
@@ -13,6 +14,11 @@ import {
   type CycleLabelSettings,
 } from "@/lib/settings/cycle-labels-types";
 import { formatCycleStickerTitle } from "@/lib/units/cycle-label-title";
+import {
+  buildPairedLabelSequence,
+  type PackingAssemblyType,
+  type CyclesPerBox,
+} from "@/lib/packing";
 
 const log = createLogger("units:label-sheet");
 
@@ -49,7 +55,13 @@ export interface UnitLabel {
   qrSvg?: string | null;
   skuBarcode?: string | null;
   skuBarcodeSvg?: string | null;
+  packingType?: PackingAssemblyType;
+  cyclesPerBox?: CyclesPerBox;
+  isSpecialPacking?: boolean;
+  packingLabel?: string;
 }
+
+type LabelLayoutMode = "packing" | "single" | "pair_2x";
 
 interface UnitLabelSheetProps {
   unitIds?: string[];
@@ -124,15 +136,24 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [printingUsb, setPrintingUsb] = useState(false);
+  const [usbSupported, setUsbSupported] = useState(false);
   const [filterText, setFilterText] = useState("");
   const [customMode, setCustomMode] = useState(false);
   const [selectedUnitIds, setSelectedUnitIds] = useState<Set<string>>(() => new Set());
   const [viewSelectedOnly, setViewSelectedOnly] = useState(false);
+  const [layoutMode, setLayoutMode] = useState<LabelLayoutMode>(
+    defaultCopies === 1 ? "single" : "packing"
+  );
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = useRef(false);
 
   const query = buildQuery(props);
   const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    setUsbSupported(isWebUsbSupported());
+  }, []);
 
   useEffect(() => {
     if (!onClose) return;
@@ -236,12 +257,49 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
     setViewSelectedOnly(false);
   }
 
-  // Expand each cycle to N consecutive copies (`6` = 3 full 2-across rows per cycle = zero waste)
+  // Build 2-across sticker sequence using shared BCH SKD/CKD packing rules:
+  // - "packing": SKD (1/box) -> [A | A], CKD or 2/box special SKD -> [A | B] / [A | B]
+  // - "single":  1x individual replacement sticker [A]
+  // - "pair_2x": force [A | A] per cycle
   const expandedLabels = useMemo(() => {
-    const copies = Math.max(1, settings.copiesPerCycle || 1);
-    if (copies === 1) return filteredLabels;
-    return filteredLabels.flatMap((label) => Array.from({ length: copies }, () => label));
-  }, [filteredLabels, settings.copiesPerCycle]);
+    if (layoutMode === "single") return filteredLabels;
+    if (layoutMode === "pair_2x") {
+      return buildPairedLabelSequence(filteredLabels, () => ({ cyclesPerBox: 1 }));
+    }
+    return buildPairedLabelSequence(filteredLabels, (label) => ({
+      cyclesPerBox: label.cyclesPerBox === 2 ? 2 : 1,
+    }));
+  }, [filteredLabels, layoutMode]);
+
+  const packingStats = useMemo(() => {
+    const types = new Set<string>();
+    let boxCount = 0;
+    let twoBoxPending = 0;
+    for (const l of filteredLabels) {
+      const cpb: CyclesPerBox = l.cyclesPerBox === 2 ? 2 : 1;
+      const pType: PackingAssemblyType = l.packingType === "CKD" ? "CKD" : "SKD";
+      types.add(
+        l.packingLabel ||
+          (pType === "SKD" && cpb === 2 ? "SKD · 2/Box" : pType === "CKD" ? "CKD · 2/Box" : "SKD · 1/Box")
+      );
+      if (cpb === 2) {
+        twoBoxPending += 1;
+        if (twoBoxPending === 2) {
+          boxCount += 1;
+          twoBoxPending = 0;
+        }
+      } else {
+        boxCount += 1;
+      }
+    }
+    if (twoBoxPending > 0) boxCount += 1;
+    return {
+      packingSummary: types.size > 0 ? [...types].join(" + ") : "SKD · 1/Box",
+      boxCount,
+      bicycleCount: filteredLabels.length,
+      labelCount: expandedLabels.length,
+    };
+  }, [filteredLabels, expandedLabels.length]);
 
   const format = "roll_40x30_2ac" as CycleLabelFormat;
 
@@ -408,6 +466,23 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
       `</div>` +
       `</div>`
     );
+  }
+
+  async function handleUsbOtgPrint() {
+    if (expandedLabels.length === 0) return;
+    setPrintingUsb(true);
+    setWarning(null);
+    const tsplInputs = expandedLabels.map((l) => ({
+      unitCode: l.unitCode,
+      title: getStickerTitle(l),
+      sku: l.sku,
+      qrUrl: settings.qrTargetUrl || "https://bharathcyclehub.store",
+    }));
+    const res = await printViaUsbOtg(tsplInputs, settings);
+    setPrintingUsb(false);
+    if (!res.ok && res.error) {
+      setWarning(res.error);
+    }
   }
 
   function handlePrint() {
@@ -801,17 +876,14 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
   const rowPairs = chunkIntoPages(expandedLabels, 2);
 
   // Visual preview list: in custom pick mode (unless user toggled "Preview Selected Layout"),
-  // keep all searched cycles visible so the user can click multiple sticker cards directly!
+  // keep all searched cycles visible (1 card per cycle) so clicking multiple sticker cards is fast;
+  // otherwise render the exact `expandedLabels` sequence used for Print / PDF / WebUSB.
   const previewExpandedLabels = useMemo(() => {
-    const source = customMode && !viewSelectedOnly ? searchedLabels : filteredLabels;
     if (customMode && !viewSelectedOnly) {
-      // Show 1 card per unique cycle while picking so clicking across 20+ cycles is fast & clear
-      return source;
+      return searchedLabels;
     }
-    const copies = Math.max(1, settings.copiesPerCycle || 1);
-    if (copies === 1) return source;
-    return source.flatMap((label) => Array.from({ length: copies }, () => label));
-  }, [customMode, viewSelectedOnly, searchedLabels, filteredLabels, settings.copiesPerCycle]);
+    return expandedLabels;
+  }, [customMode, viewSelectedOnly, searchedLabels, expandedLabels]);
 
   const previewSheetPairs = chunkIntoPages(previewExpandedLabels, 2);
   const previewRowPairs = chunkIntoPages(previewExpandedLabels, 2);
@@ -1107,23 +1179,22 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
 
         <div
           role="group"
-          aria-label="Stickers per cycle"
-          className="grid grid-cols-4 sm:inline-flex gap-1 rounded-lg border border-slate-200 bg-slate-200/70 p-0.5"
+          aria-label="Packing print layout"
+          className="grid grid-cols-3 sm:inline-flex gap-1 rounded-lg border border-slate-200 bg-slate-200/70 p-0.5"
         >
           {(
             [
-              { value: 6 as CycleLabelCopies, short: "6× (3r)", full: "6× (3 Rows)" },
-              { value: 4 as CycleLabelCopies, short: "4× (2r)", full: "4× (2 Rows)" },
-              { value: 2 as CycleLabelCopies, short: "2× (1r)", full: "2× (1 Row)" },
-              { value: 1 as CycleLabelCopies, short: "1×", full: "1× Single" },
+              { value: "packing" as LabelLayoutMode, short: "SKD/CKD", full: "SKD / CKD Rule" },
+              { value: "pair_2x" as LabelLayoutMode, short: "2× [A|A]", full: "2× [A | A]" },
+              { value: "single" as LabelLayoutMode, short: "1× Repl.", full: "1× Replacement" },
             ] as const
           ).map((opt) => (
             <button
               key={opt.value}
               type="button"
-              onClick={() => setSettings((s) => ({ ...s, copiesPerCycle: opt.value }))}
+              onClick={() => setLayoutMode(opt.value)}
               className={`min-h-[32px] rounded-md px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer ${
-                settings.copiesPerCycle === opt.value
+                layoutMode === opt.value
                   ? "bg-white text-slate-900 shadow-2xs"
                   : "text-slate-600 hover:text-slate-900"
               }`}
@@ -1135,8 +1206,16 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
         </div>
       </div>
 
-      {/* Slim Zero-Waste Status */}
+      {/* Highlighted Packing Type, Box Count, Bicycle Qty & Label Count */}
       <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-[#185ad8]">
+            {packingStats.packingSummary}
+          </span>
+          <span className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-800 tabular-nums">
+            {packingStats.boxCount} Box{packingStats.boxCount === 1 ? "" : "es"} · {packingStats.bicycleCount} Bicycle{packingStats.bicycleCount === 1 ? "" : "s"} · {packingStats.labelCount} Label{packingStats.labelCount === 1 ? "" : "s"}
+          </span>
+        </div>
         <div
           className={`inline-flex flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
             expandedLabels.length === 0
@@ -1152,7 +1231,7 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
               ? "0 stickers selected — click any sticker card or serial below"
               : expandedLabels.length % 2 === 0
                 ? `Zero waste · ${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"} (${expandedLabels.length} stickers)`
-                : `${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"} (1 blank slot on last row — click 1 more cycle or use 2×/6×)`}
+                : `${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"} (1 blank slot — individual replacement)`}
           </span>
         </div>
       </div>
@@ -1383,6 +1462,20 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
               <Download className="h-4 w-4" aria-hidden="true" />
               {pdfLabel}
             </Button>
+            {usbSupported && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleUsbOtgPrint()}
+                disabled={loading || expandedLabels.length === 0 || printingUsb}
+                className="min-h-[42px] sm:min-h-[38px] gap-1.5 text-xs font-semibold justify-center"
+                title="Direct TVS LP 46 Neo thermal print via Android USB OTG"
+              >
+                <Usb className="h-4 w-4" aria-hidden="true" />
+                {printingUsb ? "Sending…" : "USB OTG"}
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"

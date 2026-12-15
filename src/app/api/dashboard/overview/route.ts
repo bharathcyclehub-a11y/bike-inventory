@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { getAccess, userCan } from "@/lib/rbac";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { listPendingApprovals } from "@/lib/approvals/pending";
 import { INBOUND_NOT_APPROVED_WHERE } from "@/lib/inbound/filters";
@@ -93,32 +93,38 @@ export async function GET() {
     const access = await getAccess(user.id);
     const isAdmin = access.roleKey === "ADMIN";
     const scope = getUserSiteScope(user);
+    const stores = scopedStoreIds(scope);
 
-    const whScope: Prisma.AssemblyTaskWhereInput = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { warehouse: { storeId: scope.storeId } }
-        : {};
-    const unitScope: Prisma.InventoryUnitWhereInput = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { warehouse: { storeId: scope.storeId } }
-        : {};
-    const deliveryScope: Prisma.DeliveryWhereInput = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { storeId: scope.storeId }
-        : {};
-    const transferScope: Prisma.TransferOrderWhereInput = scope.warehouseId
-      ? { OR: [{ fromWarehouseId: scope.warehouseId }, { toWarehouseId: scope.warehouseId }] }
-      : scope.storeId
-        ? { OR: [{ fromWarehouse: { storeId: scope.storeId } }, { toWarehouse: { storeId: scope.storeId } }] }
-        : {};
-    const auditScope: Prisma.StockCountWhereInput = scope.warehouseId
-      ? { warehouseId: scope.warehouseId }
-      : scope.storeId
-        ? { storeId: scope.storeId }
-        : {};
+    const whScope: Prisma.AssemblyTaskWhereInput =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { warehouse: { storeId: { in: stores } } }
+          : {};
+    const unitScope: Prisma.InventoryUnitWhereInput =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { warehouse: { storeId: { in: stores } } }
+          : {};
+    const deliveryScope: Prisma.DeliveryWhereInput =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { storeId: { in: stores } }
+          : {};
+    const transferScope: Prisma.TransferOrderWhereInput =
+      scope.warehouseIds.length > 0
+        ? { OR: [{ fromWarehouseId: { in: scope.warehouseIds } }, { toWarehouseId: { in: scope.warehouseIds } }] }
+        : stores.length > 0
+          ? { OR: [{ fromWarehouse: { storeId: { in: stores } } }, { toWarehouse: { storeId: { in: stores } } }] }
+          : {};
+    const auditScope: Prisma.StockCountWhereInput =
+      scope.warehouseIds.length > 0
+        ? { warehouseId: { in: scope.warehouseIds } }
+        : stores.length > 0
+          ? { storeId: { in: stores } }
+          : {};
 
     // One `getAccess` read backs all of these — it is React-`cache`d per request.
     const [
@@ -275,7 +281,7 @@ export async function GET() {
             where: {
               ...deliveryScope,
               status: { in: [...PRE_DISPATCH_STATUSES] },
-              warehouseId: scope.warehouseId ?? { not: null },
+              warehouseId: scope.warehouseIds.length > 0 ? { in: scope.warehouseIds } : { not: null },
               stockReservedAt: null,
             },
           }),
@@ -381,11 +387,12 @@ export async function GET() {
       when(
         canStock,
         () => {
-          const siteSql = scope.warehouseId
-            ? Prisma.sql`AND u.warehouse_id = ${scope.warehouseId}`
-            : scope.storeId
-              ? Prisma.sql`AND w."storeId" = ${scope.storeId}`
-              : Prisma.empty;
+          const siteSql =
+            scope.warehouseIds.length > 0
+              ? Prisma.sql`AND u.warehouse_id = ANY(${scope.warehouseIds})`
+              : stores.length > 0
+                ? Prisma.sql`AND w."storeId" = ANY(${stores})`
+                : Prisma.empty;
           return prisma.$queryRaw<
             [{ assembled: number; unassembled: number; no_assembly: number; oldest: Date | null }]
           >`
@@ -395,7 +402,9 @@ export async function GET() {
                    MIN(u.received_at) FILTER (WHERE NOT u.non_assemblable AND u.assembled_at IS NULL) AS oldest
             FROM inventory_units u
             JOIN "Warehouse" w ON w.id = u.warehouse_id
-            WHERE u.status::text = ANY(${LIVE}) ${siteSql}
+            WHERE u.status::text = ANY(${LIVE})
+              AND u.status::text <> 'DAMAGED'
+              AND u.unit_condition = 'SELL' ${siteSql}
           `;
         },
         [{ assembled: 0, unassembled: 0, no_assembly: 0, oldest: null }] as [

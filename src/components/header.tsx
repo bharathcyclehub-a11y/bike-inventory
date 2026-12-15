@@ -19,7 +19,9 @@ export function Header() {
   function handleSignOut() {
     log.info("sign out");
     clearPermissionCache();
-    void signOut({ callbackUrl: "/login" });
+    void signOut({ redirect: false }).finally(() => {
+      window.location.assign("/login");
+    });
   }
 
   return (

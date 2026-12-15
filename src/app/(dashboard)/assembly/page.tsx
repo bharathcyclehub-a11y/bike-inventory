@@ -90,7 +90,7 @@ function AssemblyScreen() {
     // 2. Supervisors: every task, the mechanics and the Awaiting count. The Awaiting rows are
     //    loaded by that tab itself, with its filters.
     if (isSupervisor) {
-      const all = await apiTry<AssemblyData>("/api/assembly/tasks?only=tasks");
+      const all = await apiTry<AssemblyData>("/api/assembly/tasks?only=tasks", { cacheTtlMs: 0 });
       if (all.error) {
         log.error("workshop data load failed", { status: all.status });
         setLoadError(all.error);
@@ -99,9 +99,8 @@ function AssemblyScreen() {
         setMechanics(all.data.mechanics || []);
         setServiceAssemblyLogs(all.data.serviceAssemblyLogs || []);
         setPendingTotal(all.data.pendingTotal ?? 0);
+        setIsAdmin(Boolean(all.data.isAdmin));
       }
-      const perfCheck = await apiTry("/api/assembly/admin-performance?days=1");
-      setIsAdmin(!perfCheck.error);
     }
 
     setLoading(false);

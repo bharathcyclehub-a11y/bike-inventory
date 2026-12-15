@@ -55,7 +55,8 @@ export async function POST(req: NextRequest) {
       "ZOHO_INVENTORY",
       effectiveClientId,
       effectiveSecret,
-      String(grantToken).trim()
+      String(grantToken).trim(),
+      effectiveOrgId
     );
     const expiresAt = new Date(Date.now() + tokens.expiresIn * 1000);
 
@@ -95,6 +96,9 @@ export async function POST(req: NextRequest) {
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
+    if (error instanceof Error && error.name === "IntegrationBlockedError") {
+      return errorResponse(error.message, 403);
+    }
     const message = error instanceof Error ? error.message : "Failed to connect Zoho";
     log.error("unified Zoho connect failed", { error: message });
     return errorResponse(message, 500);

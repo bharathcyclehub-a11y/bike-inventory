@@ -40,6 +40,7 @@ export const cycleLabelSettingsSchema = z.object({
     .max(200)
     .optional()
     .default(DEFAULT_CYCLE_LABEL_SETTINGS.qrTargetUrl),
+  customerQrEnabled: z.boolean().optional().default(false),
   brandLine1: z.string().trim().min(1).max(24),
   brandLine2: z.string().trim().max(24),
   showSku: z.boolean(),

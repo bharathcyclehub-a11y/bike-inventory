@@ -4,7 +4,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { isProviderKey } from "@/lib/integrations";
+import { isProviderKey, resolveIntegrationSafetyPolicy } from "@/lib/integrations";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("integrations:status");
@@ -61,11 +61,13 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ provider: 
     const tokenValid = config.accessTokenExpiresAt
       ? new Date(config.accessTokenExpiresAt).getTime() > Date.now()
       : false;
+    const policy = resolveIntegrationSafetyPolicy(config.organizationId);
 
     log.debug("status read", {
       provider,
       connected: config.isConnected,
       hasSavedCredentials: Boolean(config.clientId),
+      executionMode: policy.mode,
     });
 
     return successResponse({
@@ -76,11 +78,10 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ provider: 
       hasClientSecret: Boolean(config.clientSecret),
       lastSyncAt: config.lastSyncAt,
       tokenValid,
-      // When set, a token refresh was REFUSED (base.ts). `connected` alone cannot express
-      // that: it is only ever written by a successful connect, so a revoked refresh token
-      // leaves it true forever while every fetch quietly returns nothing. Cleared on the
-      // next successful refresh.
       lastAuthErrorAt: config.lastAuthErrorAt,
+      executionMode: policy.mode,
+      isNonProduction: policy.isNonProduction,
+      safetyReason: policy.reason,
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);

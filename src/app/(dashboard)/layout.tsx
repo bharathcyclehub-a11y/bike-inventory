@@ -55,7 +55,9 @@ export default function DashboardLayout({
     log.info("sign out");
     clearPermissionCache();
     invalidateApiCache();
-    void signOut({ callbackUrl: "/login" });
+    void signOut({ redirect: false }).finally(() => {
+      window.location.assign("/login");
+    });
   }
 
   return (

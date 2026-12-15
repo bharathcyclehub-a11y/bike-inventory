@@ -1,6 +1,6 @@
 export const dynamic = "force-dynamic";
 
-import { NextRequest } from "next/server";
+import { NextRequest, after } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import {
@@ -21,6 +21,7 @@ import { productHasNoBinWhere } from "@/lib/products/bin-filter";
 import { warehouseById } from "@/lib/warehouses";
 import { getBinQtyMap, getWarehouseHoldings } from "@/lib/units/bin-qty";
 import { isLowStock } from "@/lib/reorder";
+import { runProductBrandEnrichment } from "@/lib/products/brand-enrichment";
 
 const log = createLogger("products:list");
 
@@ -196,6 +197,8 @@ export async function GET(req: NextRequest) {
       // The row's assembly-level chip and the sheet it opens pre-filled (plan 1509-assembly-
       // queue…, E1). Without it the sheet would open on "Not set" for a product that has one.
       assemblyLevel: true,
+      packingType: true,
+      cyclesPerBox: true,
       category: { select: { id: true, name: true } },
       brand: { select: { id: true, name: true } },
       bin: {
@@ -422,6 +425,15 @@ export async function POST(req: NextRequest) {
       },
       include: { category: true, brand: true, bin: true },
     });
+
+    after(() =>
+      runProductBrandEnrichment(product.id).catch((err) => {
+        log.warn("auto brand enrichment after create failed", {
+          productId: product.id,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      })
+    );
 
     return successResponse(product, 201);
   } catch (error) {

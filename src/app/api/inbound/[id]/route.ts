@@ -9,6 +9,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { userCan } from "@/lib/rbac";
 import { resolveWarehouse, primaryFloorWarehouse } from "@/lib/warehouses";
 import { adjustWarehouseQty, deductAnywhere } from "@/lib/stock-location";
 import { inboundReceiveLineSchema, inboundCategorySchema } from "@/lib/validations";
@@ -51,6 +52,8 @@ export async function GET(
                 id: true,
                 name: true,
                 sku: true,
+                packingType: true,
+                cyclesPerBox: true,
                 brandId: true,
                 brand: { select: { id: true, name: true } },
                 categoryId: true,
@@ -104,6 +107,99 @@ export async function PUT(
 
     const existing = await prisma.inboundShipment.findUnique({ where: { id } });
     if (!existing) return errorResponse("Not found", 404);
+
+    // ─── AUTHORIZED INWARD PACKING OVERRIDE (THIS SHIPMENT ONLY, UNLESS MASTER OPTED) ────
+    if (typeof body.confirmPackingLineId === "string" && body.confirmPackingLineId.trim()) {
+      const canConfirmPacking = await userCan(user.id, "inbound", "approve");
+      if (!canConfirmPacking) {
+        return errorResponse(
+          "Only authorized supervisors (inbound.approve) can confirm actual inward packaging overrides.",
+          403
+        );
+      }
+
+      const lineId = body.confirmPackingLineId.trim();
+      const nextPackingType = body.packingType === "CKD" ? "CKD" : body.packingType === "SKD" ? "SKD" : null;
+      const nextCyclesPerBox = body.cyclesPerBox === 2 ? 2 : body.cyclesPerBox === 1 ? 1 : null;
+      const updateProductMaster = body.updateProductMaster === true;
+      const note = typeof body.note === "string" ? body.note.trim().slice(0, 300) : null;
+
+      if (!nextPackingType || !nextCyclesPerBox) {
+        return errorResponse("packingType (SKD or CKD) and cyclesPerBox (1 or 2) are required.", 400);
+      }
+
+      const targetLine = await prisma.inboundLineItem.findFirst({
+        where: { id: lineId, shipmentId: id },
+        select: {
+          id: true,
+          productId: true,
+          productName: true,
+          sku: true,
+          packingType: true,
+          cyclesPerBox: true,
+        },
+      });
+      if (!targetLine) {
+        return errorResponse("Inbound line item not found in this shipment", 404);
+      }
+
+      if (updateProductMaster) {
+        if (!targetLine.productId) {
+          return errorResponse("Cannot update Product Master because this line is not linked to a catalog product.", 400);
+        }
+        const [canEditStock, canEditCatalog] = await Promise.all([
+          userCan(user.id, "stock", "edit"),
+          userCan(user.id, "product_catalog", "edit"),
+        ]);
+        if (!canEditStock && !canEditCatalog) {
+          return errorResponse(
+            "You are not authorized to update Product Master defaults (requires stock.edit or product_catalog.edit).",
+            403
+          );
+        }
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const updatedLine = await tx.inboundLineItem.update({
+          where: { id: targetLine.id },
+          data: {
+            packingType: nextPackingType,
+            cyclesPerBox: nextCyclesPerBox,
+            packingConfirmedById: user.id,
+            packingConfirmedByName: user.name,
+            packingConfirmedAt: new Date(),
+            packingOverrideNote: note || null,
+          },
+        });
+
+        if (updateProductMaster && targetLine.productId) {
+          await tx.product.update({
+            where: { id: targetLine.productId },
+            data: {
+              packingType: nextPackingType,
+              cyclesPerBox: nextCyclesPerBox,
+            },
+          });
+        }
+
+        await logActivity(tx, {
+          module: "inbound",
+          action: "packing_confirmed",
+          entityType: "InboundShipment",
+          entityId: id,
+          entityRef: existing.shipmentNo,
+          fromValue: targetLine.packingType ? `${targetLine.packingType} (${targetLine.cyclesPerBox ?? "?"}/box)` : "Product default",
+          toValue: `${nextPackingType} (${nextCyclesPerBox}/box)`,
+          details: `Confirmed inward packing for ${targetLine.productName}${updateProductMaster ? " + updated Product Master" : " (shipment only)"}${note ? ` — ${note}` : ""}`,
+          userId: user.id,
+          userName: user.name,
+        });
+
+        return updatedLine;
+      });
+
+      return successResponse({ lineItem: result, updatedProductMaster: updateProductMaster });
+    }
 
     // ─── UPLOAD TRUCK / LOT ARRIVAL PHOTO ─────────────────────────────────────────────────
     if (typeof body.vehiclePhotoUrl === "string") {

@@ -7,6 +7,7 @@ import { InventoryClient } from "./inventory";
 import { IntegrationClient, type ProviderKey } from "./base";
 
 export * from "./base";
+export * from "./safety-guard";
 export { BooksClient } from "./books";
 export { ZakyaClient } from "./zakya";
 export { InventoryClient } from "./inventory";

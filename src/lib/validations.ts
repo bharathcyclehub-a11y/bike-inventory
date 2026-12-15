@@ -54,6 +54,8 @@ export const productSchema = z.object({
   imageUrls: z.array(z.string().url()).optional(),
   tags: z.array(z.string()).optional(),
   binId: z.string().optional(),
+  packingType: z.enum(["SKD", "CKD"]).optional(),
+  cyclesPerBox: z.number().int().min(1).max(2).optional(),
 });
 
 export const productUpdateSchema = productSchema.partial();
@@ -865,6 +867,7 @@ export const inboundShipmentSchema = z.object({
   brandId: z.string().optional(),
   vendorId: z.string().optional(),
   categoryId: z.string().optional(),
+  warehouseId: z.string().min(1).optional(),
   billNo: z.string().min(1, "Bill number is required"),
   billImageUrl: z.string().optional(),
   billPdfUrl: z.string().optional(),

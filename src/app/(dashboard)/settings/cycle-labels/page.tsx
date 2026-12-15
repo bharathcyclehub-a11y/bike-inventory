@@ -76,7 +76,7 @@ export default function CycleLabelSettingsPage() {
               Cycle &amp; Bin Label Settings
             </h1>
             <p className="text-xs text-slate-500">
-              40×30 mm 2-Up silver roll (6 stickers = 3 rows × 2 per cycle, zero waste) + 100×50 mm big roll for Bins.
+              40×30 mm 2-Up silver roll (SKD: [A | A] 2 labels · CKD / 2-per-carton: [A | B] / [A | B] 4 labels) + 100×50 mm big roll for Bins.
             </p>
           </div>
         </div>
@@ -267,6 +267,20 @@ export default function CycleLabelSettingsPage() {
                 />
                 <label htmlFor="show-sku" className="text-xs font-medium text-slate-700 cursor-pointer select-none">
                   Also print <code className="font-mono text-[11px]">SKU:</code> next to <code className="font-mono text-[11px]">SN:</code> (off by default)
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <input
+                  id="customer-qr-enabled"
+                  name="customerQrEnabled"
+                  type="checkbox"
+                  checked={Boolean(settings.customerQrEnabled)}
+                  onChange={(e) => setSettings((s) => ({ ...s, customerQrEnabled: e.target.checked }))}
+                  className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                />
+                <label htmlFor="customer-qr-enabled" className="text-xs font-medium text-slate-700 cursor-pointer select-none">
+                  Enable per-product Customer QR links (<code className="font-mono text-[11px]">/p/[token]</code>) on labels when activated on a product
                 </label>
               </div>
             </CardContent>

@@ -13,6 +13,13 @@ import { createLogger } from "@/lib/logger";
 // Type-only: the registry describes the endpoints, it does not dispatch them. Importing the
 // key type keeps a typo in a log label a compile error rather than a mystery in a log file.
 import type { EndpointKey } from "./endpoints";
+import {
+  IntegrationBlockedError,
+  buildMockIntegrationResponse,
+  resolveIntegrationSafetyPolicy,
+} from "./safety-guard";
+
+export { IntegrationBlockedError };
 
 const log = createLogger("integrations");
 
@@ -236,6 +243,7 @@ export abstract class IntegrationClient {
 
   protected accessToken: string | null = null;
   protected organizationId: string | null = null;
+  public isMock = false;
 
   protected get label(): string {
     return PROVIDER_LABELS[this.provider];
@@ -250,9 +258,34 @@ export abstract class IntegrationClient {
     const config = await prisma.integrationConfig.findUnique({
       where: { provider: this.provider },
     });
+    const effectiveOrgId = organizationIdOverride?.trim() || config?.organizationId || null;
+    const policy = resolveIntegrationSafetyPolicy(effectiveOrgId);
+
+    if (policy.mode === "blocked") {
+      log.warn("integration init blocked by safety guard", {
+        provider: this.provider,
+        organizationId: effectiveOrgId,
+        reason: policy.reason,
+      });
+      return false;
+    }
+
+    if (policy.mode === "mock") {
+      this.isMock = true;
+      this.organizationId = effectiveOrgId || "MOCK_ORG";
+      this.accessToken = "MOCK_TOKEN";
+      log.info("integration init running in MOCK mode (zero external requests)", {
+        provider: this.provider,
+        organizationId: this.organizationId,
+        reason: policy.reason,
+      });
+      return true;
+    }
+
     if (!config || !config.isConnected || !config.refreshToken) return false;
 
-    this.organizationId = organizationIdOverride?.trim() || config.organizationId;
+    this.isMock = false;
+    this.organizationId = effectiveOrgId;
 
     // Reuse the stored access token while it has more than five minutes left. The buffer
     // stops a token expiring mid-request on a slow call.
@@ -272,6 +305,17 @@ export abstract class IntegrationClient {
     clientSecret: string,
     refreshToken: string
   ): Promise<boolean> {
+    const policy = resolveIntegrationSafetyPolicy(this.organizationId);
+    if (policy.mode === "blocked") {
+      throw new IntegrationBlockedError(policy.reason);
+    }
+    if (policy.mode === "mock" || this.isMock) {
+      log.info("skipping OAuth token refresh in MOCK mode", { provider: this.provider });
+      this.isMock = true;
+      this.accessToken = "MOCK_TOKEN";
+      return true;
+    }
+
     const params = new URLSearchParams({
       refresh_token: refreshToken,
       client_id: clientId,
@@ -364,11 +408,30 @@ export abstract class IntegrationClient {
     _attempt = 0,
     signal?: AbortSignal
   ): Promise<T> {
-    if (!this.accessToken || !this.organizationId) {
-      throw new Error(`${this.label} client not initialized`);
-    }
     if (signal?.aborted) {
       throw new Error("Request aborted");
+    }
+
+    const policy = resolveIntegrationSafetyPolicy(this.organizationId);
+    if (policy.mode === "blocked") {
+      log.error("outbound integration request blocked before fetch", {
+        provider: this.provider,
+        method,
+        endpoint,
+        organizationId: this.organizationId,
+        reason: policy.reason,
+      });
+      throw new IntegrationBlockedError(policy.reason);
+    }
+    if (policy.mode === "mock" || this.isMock) {
+      log.info(`[MOCK] -> ${this.label} ${method} ${key ?? endpoint}`, {
+        organizationId: this.organizationId,
+      });
+      return buildMockIntegrationResponse(this.provider, method, endpoint, body) as T;
+    }
+
+    if (!this.accessToken || !this.organizationId) {
+      throw new Error(`${this.label} client not initialized`);
     }
 
     const bucket = rateLimitBucketForEndpoint(endpoint, key);
@@ -848,6 +911,14 @@ export abstract class IntegrationClient {
     fileBytes: ArrayBuffer | Buffer | Uint8Array,
     mimeType = "application/pdf"
   ) {
+    const policy = resolveIntegrationSafetyPolicy(this.organizationId);
+    if (policy.mode === "blocked") {
+      throw new IntegrationBlockedError(policy.reason);
+    }
+    if (policy.mode === "mock" || this.isMock) {
+      log.info(`[MOCK] -> ${this.label} POST /bills/${billId}/attachment`, { fileName });
+      return { code: 0, mock: true };
+    }
     if (!this.accessToken || !this.organizationId) {
       throw new Error(`${this.label} client not initialized`);
     }
@@ -884,8 +955,16 @@ export async function exchangeGrantToken(
   provider: ProviderKey,
   clientId: string,
   clientSecret: string,
-  grantToken: string
+  grantToken: string,
+  organizationId?: string | null
 ): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
+  const policy = resolveIntegrationSafetyPolicy(organizationId);
+  if (policy.mode !== "live") {
+    throw new IntegrationBlockedError(
+      `OAuth grant exchange is disabled (${policy.mode}): ${policy.reason}`,
+      policy.mode === "mock" ? "mock_mode_active" : "blocked_organization"
+    );
+  }
   const label = PROVIDER_LABELS[provider];
   const params = new URLSearchParams({
     code: grantToken,

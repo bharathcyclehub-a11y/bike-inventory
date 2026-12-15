@@ -49,7 +49,13 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ provider: 
 
     // A grant token is single-use and short-lived, so this is the step that fails most
     // often. exchangeGrantToken turns Zoho's invalid_code into a message that says so.
-    const tokens = await exchangeGrantToken(provider, effectiveClientId, effectiveSecret, grantToken);
+    const tokens = await exchangeGrantToken(
+      provider,
+      effectiveClientId,
+      effectiveSecret,
+      grantToken,
+      organizationId || stored?.organizationId || null
+    );
     const expiresAt = new Date(Date.now() + tokens.expiresIn * 1000);
 
     const data = {
@@ -80,6 +86,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ provider: 
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
+    if (error instanceof Error && error.name === "IntegrationBlockedError") {
+      return errorResponse(error.message, 403);
+    }
     const message = error instanceof Error ? error.message : "Failed to connect";
     log.error("connect failed", { error: message });
     return errorResponse(message, 500);

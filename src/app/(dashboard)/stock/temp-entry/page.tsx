@@ -107,7 +107,7 @@ export default function TempStockEntryPage() {
   const [filterUserId, setFilterUserId] = useState<string>("ALL");
   const [filterMethod, setFilterMethod] = useState<"ALL" | "TYPED" | "SCANNED">("ALL");
   const [queueSearch, setQueueSearch] = useState("");
-  const [collapsedBins, setCollapsedBins] = useState<Set<string>>(() => new Set());
+  const [expandedBins, setExpandedBins] = useState<Set<string>>(() => new Set());
   const [followSelectedBin, setFollowSelectedBin] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -193,7 +193,7 @@ export default function TempStockEntryPage() {
     setSelectedBinId("");
     setFilterBinId("ALL");
     setFilterUserId("ALL");
-    setCollapsedBins(new Set());
+    setExpandedBins(new Set());
     void loadData(true, whId);
   }
 
@@ -394,7 +394,7 @@ export default function TempStockEntryPage() {
   }
 
   function toggleBinCollapse(binId: string) {
-    setCollapsedBins((prev) => {
+    setExpandedBins((prev) => {
       const next = new Set(prev);
       if (next.has(binId)) next.delete(binId);
       else next.add(binId);
@@ -976,7 +976,7 @@ export default function TempStockEntryPage() {
           ) : (
             <div className="space-y-3">
               {groupedByBin.map((binGroup) => {
-                const isCollapsed = collapsedBins.has(binGroup.binId);
+                const isCollapsed = !expandedBins.has(binGroup.binId);
                 return (
                   <section
                     key={binGroup.binId}

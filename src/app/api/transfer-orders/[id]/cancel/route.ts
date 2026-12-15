@@ -47,18 +47,30 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     });
     if (!order) return errorResponse("Transfer order not found", 404);
 
-    const canDelete = await userCan(user.id, "transfers", "delete");
-    if (!canDelete && order.createdById !== user.id) {
-      return errorResponse("You can only cancel a transfer you raised.", 403);
+    const [canDelete, canApprove] = await Promise.all([
+      userCan(user.id, "transfers", "delete"),
+      userCan(user.id, "transfers", "approve"),
+    ]);
+    if (!canDelete && !canApprove && order.createdById !== user.id) {
+      return errorResponse("You do not have permission to cancel this transfer.", 403);
     }
 
     assertTransition(order.status, "CANCELLED");
     const fromStatus = order.status;
 
-    // The precondition is in the WHERE, so a second press lands as a 409 rather than a second
-    // write over somebody else's dispatch. Claim and log commit together: cancelling somebody
-    // else's transfer is exactly the kind of act the log exists to attribute.
     const claimed = await prisma.$transaction(async (tx) => {
+      const dispatchedCount = await tx.transferOrderUnit.count({
+        where: { transferOrderId: id, dispatchedAt: { not: null } },
+      });
+      if (dispatchedCount > 0) {
+        return "DISPATCHED" as const;
+      }
+
+      // Clean up any pre-linked draft TransferOrderUnit rows before cancelling
+      await tx.transferOrderUnit.deleteMany({
+        where: { transferOrderId: id, dispatchedAt: null },
+      });
+
       const claim = await tx.transferOrder.updateMany({
         where: { id, status: fromStatus },
         data: {
@@ -105,6 +117,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       });
       return true;
     });
+    if (claimed === "DISPATCHED") {
+      return errorResponse(
+        "Dispatched cycles have already left the source warehouse. Complete Receive (or log shortfall) instead of cancelling.",
+        409
+      );
+    }
     if (!claimed) {
       return errorResponse("This transfer has already moved on and can no longer be cancelled.", 409);
     }
