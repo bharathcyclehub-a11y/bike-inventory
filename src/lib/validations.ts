@@ -269,12 +269,18 @@ export const userSchema = z.object({
   // recommendation; see docs/code-review-2026-09-02.md for the rate limiting that is still owed.
   accessCode: z.string().min(8, "Access code must be at least 8 characters"),
   isActive: z.boolean().optional(),
-  // Where this person works. Both optional, and `null` is meaningful — it is how the client
-  // clears an assignment, which `undefined` cannot express (undefined means "leave alone").
+  // Where this person works: MANY stores and MANY warehouses. Both optional; an empty
+  // array (or omitting on create) means no assignment on that axis — both empty overall
+  // is a global user. On UPDATE the routes read these by hand (undefined = leave alone,
+  // [] = clear all), so the distinction matters there, not in this schema.
   //
-  // These are NOT permissions. Assigning someone to BCH does not restrict what they can see;
-  // a BCH user still sees BCC stock. Storing and displaying the assignment is the whole
-  // scope — see the plan's Phase 3, "Not in scope".
+  // These narrow WHERE a role's permissions apply; they are not permissions themselves.
+  // A BCH-assigned user with stock_audit.view still only audits BCH warehouses.
+  storeIds: z.array(z.string().min(1)).max(100).optional(),
+  warehouseIds: z.array(z.string().min(1)).max(500).optional(),
+  // Legacy single-value fields from before multi-assignment. Accepted and normalised to
+  // one-element lists by the routes so an older client keeps working; new clients send
+  // the arrays above. `null` clears, exactly as the arrays' [] does.
   storeId: z.string().min(1).nullable().optional(),
   warehouseId: z.string().min(1).nullable().optional(),
 });

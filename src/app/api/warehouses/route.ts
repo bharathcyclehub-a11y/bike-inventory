@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { clearWarehouseCache } from "@/lib/warehouses";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { serverCache } from "@/lib/server-cache";
 import { warehouseSchema } from "@/lib/validations";
 import {
@@ -33,17 +33,25 @@ export async function GET(req: NextRequest) {
     const scope = getUserSiteScope(user);
 
     const requestedStoreId = new URL(req.url).searchParams.get("storeId") || undefined;
-    const effectiveStoreId = scope.storeId ?? requestedStoreId;
+    // A scoped user only ever sees their assigned stores; a requested store outside that
+    // scope narrows to nothing rather than widening the list.
+    const assignedStores = scopedStoreIds(scope);
+    const storeScope =
+      assignedStores.length > 0
+        ? requestedStoreId && assignedStores.includes(requestedStoreId)
+          ? requestedStoreId
+          : { in: assignedStores }
+        : requestedStoreId;
 
     const warehouses = await serverCache.getOrSet(
-      `warehouses:${effectiveStoreId ?? "all"}:${scope.warehouseId ?? "all"}`,
+      `warehouses:${typeof storeScope === "string" ? storeScope : storeScope ? storeScope.in.join(",") : "all"}:${scope.warehouseIds.join(",") || "all"}`,
       30_000,
       () =>
         prisma.warehouse.findMany({
           where: {
             isActive: true,
-            ...(effectiveStoreId ? { storeId: effectiveStoreId } : {}),
-            ...(scope.warehouseId ? { id: scope.warehouseId } : {}),
+            ...(storeScope ? { storeId: storeScope } : {}),
+            ...(scope.warehouseIds.length > 0 ? { id: { in: scope.warehouseIds } } : {}),
           },
           select: {
             id: true,
@@ -60,7 +68,7 @@ export async function GET(req: NextRequest) {
         })
     );
 
-    log.debug("warehouses listed", { count: warehouses.length, filtered: Boolean(effectiveStoreId) });
+    log.debug("warehouses listed", { count: warehouses.length, filtered: Boolean(storeScope) });
     return successResponse(warehouses);
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);

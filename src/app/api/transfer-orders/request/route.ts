@@ -7,6 +7,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { listWarehouses } from "@/lib/warehouses";
+import { canAccessAnyStore, getUserSiteScope, isSiteScoped, scopedStoreIds } from "@/lib/site-scope";
 import { modeForKinds, docTypeForLane } from "@/lib/transfers/mode";
 import { nextSequence } from "@/lib/sequence";
 import { trfSeedSql, trfSequenceKey, currentTransferYm, TRF_SEQUENCE_PAD } from "@/lib/transfers/sequence";
@@ -48,11 +49,11 @@ export async function POST(req: NextRequest) {
 
     const destinationId =
       data.toWarehouseId &&
-      (!user.warehouseId ||
-        user.warehouseId === data.fromWarehouseId ||
-        user.warehouseId === data.toWarehouseId)
+      (user.warehouseIds.length === 0 ||
+        user.warehouseIds.includes(data.fromWarehouseId) ||
+        user.warehouseIds.includes(data.toWarehouseId))
         ? data.toWarehouseId
-        : (user.warehouseId ?? data.toWarehouseId ?? null);
+        : (user.warehouseIds[0] ?? data.toWarehouseId ?? null);
 
     if (!destinationId) {
       return errorResponse("Choose which location this transfer is for.", 400);
@@ -66,19 +67,34 @@ export async function POST(req: NextRequest) {
     if (fromWh.id === toWh.id) {
       return errorResponse("Source and destination locations must be different.", 400);
     }
-    if (user.warehouseId && fromWh.id !== user.warehouseId && toWh.id !== user.warehouseId) {
-      return errorResponse("Your account is locked to your assigned location.", 403);
+    if (
+      user.warehouseIds.length > 0 &&
+      !user.warehouseIds.includes(fromWh.id) &&
+      !user.warehouseIds.includes(toWh.id)
+    ) {
+      return errorResponse("Your account is locked to your assigned locations.", 403);
     }
 
-    if (user.storeId && (fromWh.storeId !== user.storeId || toWh.storeId !== user.storeId)) {
-      return errorResponse("You can only create stock transfers within your assigned store.", 403);
+    const actorScope = getUserSiteScope(user);
+    const actorStores = scopedStoreIds(actorScope);
+    if (
+      actorStores.length > 0 &&
+      (!actorStores.includes(fromWh.storeId) || !actorStores.includes(toWh.storeId))
+    ) {
+      return errorResponse("You can only create stock transfers within your assigned stores.", 403);
     }
 
     let assignee: { id: string; name: string } | null = null;
     if (data.assignedToId) {
       const found = await prisma.user.findUnique({
         where: { id: data.assignedToId },
-        select: { id: true, name: true, isActive: true, warehouseId: true, storeId: true },
+        select: {
+          id: true,
+          name: true,
+          isActive: true,
+          warehouseAssignments: { select: { warehouseId: true } },
+          storeAssignments: { select: { storeId: true } },
+        },
       });
       if (!found || !found.isActive) {
         return errorResponse("The assigned staff member was not found or is inactive.", 400);
@@ -86,10 +102,15 @@ export async function POST(req: NextRequest) {
       if (!(await userCan(found.id, "transfers", "edit"))) {
         return errorResponse(`${found.name} does not have permission to send stock transfers.`, 400);
       }
-      if (found.warehouseId && found.warehouseId !== fromWh.id) {
+      const foundWarehouseIds = found.warehouseAssignments.map((a) => a.warehouseId);
+      if (foundWarehouseIds.length > 0 && !foundWarehouseIds.includes(fromWh.id)) {
         return errorResponse(`${found.name} is pinned to a different location than ${fromWh.name}.`, 400);
       }
-      if (user.storeId && found.storeId && found.storeId !== user.storeId) {
+      if (
+        isSiteScoped(actorScope) &&
+        found.storeAssignments.length > 0 &&
+        !canAccessAnyStore(actorScope, found.storeAssignments.map((a) => a.storeId))
+      ) {
         return errorResponse(`${found.name} is not assigned to this store.`, 403);
       }
       assignee = { id: found.id, name: found.name };

@@ -332,7 +332,10 @@ export function notifyStockRequested(input: {
         usersWithPermission("transfers", "edit"),
         usersWithPermission("transfers", "approve"),
         prisma.user.findMany({
-          where: { warehouseId: input.fromWarehouseId, isActive: true },
+          where: {
+            warehouseAssignments: { some: { warehouseId: input.fromWarehouseId } },
+            isActive: true,
+          },
           select: { id: true },
         }),
       ]);
@@ -381,7 +384,10 @@ export function notifyTransferDispatched(input: {
         usersWithPermission("transfers", "edit"),
         usersWithPermission("transfers", "approve"),
         prisma.user.findMany({
-          where: { warehouseId: input.toWarehouseId, isActive: true },
+          where: {
+            warehouseAssignments: { some: { warehouseId: input.toWarehouseId } },
+            isActive: true,
+          },
           select: { id: true },
         }),
       ]);

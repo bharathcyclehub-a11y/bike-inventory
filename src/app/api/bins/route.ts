@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { binSchema } from "@/lib/validations";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 import { getBinUnitCounts, EMPTY_BIN_COUNTS } from "@/lib/bins/unit-counts";
 import { binDeleteBlockers, binDeleteRefusal } from "@/lib/bins/delete-check";
@@ -20,15 +20,16 @@ export async function GET(req: NextRequest) {
     const warehouseId = searchParams.get("warehouseId");
 
     const where: Record<string, unknown> = { isActive: true };
-    if (scope.warehouseId) {
-      where.warehouseId = scope.warehouseId;
+    const assignedStores = scopedStoreIds(scope);
+    if (scope.warehouseIds.length > 0) {
+      where.warehouseId = { in: scope.warehouseIds };
     } else if (warehouseId) {
       where.warehouseId = warehouseId;
-      if (scope.storeId) {
-        where.warehouse = { storeId: scope.storeId };
+      if (assignedStores.length > 0) {
+        where.warehouse = { storeId: { in: assignedStores } };
       }
-    } else if (scope.storeId) {
-      where.warehouse = { storeId: scope.storeId };
+    } else if (assignedStores.length > 0) {
+      where.warehouse = { storeId: { in: assignedStores } };
     }
 
     const bins = await prisma.bin.findMany({

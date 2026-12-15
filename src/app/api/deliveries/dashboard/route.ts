@@ -57,9 +57,10 @@ export async function GET(req: NextRequest) {
       prisma.user.findUnique({
         where: { id: user.id },
         select: {
-          warehouseId: true,
-          storeId: true,
-          warehouse: { select: { id: true, name: true, kind: true } },
+          warehouseAssignments: {
+            select: { warehouse: { select: { id: true, name: true, kind: true } } },
+            orderBy: { warehouse: { sortOrder: "asc" } },
+          },
           role: { select: { hierarchyLevel: true, name: true } },
         },
       }),
@@ -339,7 +340,12 @@ export async function GET(req: NextRequest) {
     return successResponse({
       tier,
       roleLabel: userRow?.role?.name ?? "Staff",
-      activeWarehouse: userRow?.warehouse ?? null,
+      // Their pinned warehouse when assigned exactly one; several assignments (or none)
+      // mean a choice, reported as no single active warehouse.
+      activeWarehouse:
+        userRow?.warehouseAssignments.length === 1
+          ? userRow.warehouseAssignments[0].warehouse
+          : null,
       permissions: {
         canApprove,
         canEdit,

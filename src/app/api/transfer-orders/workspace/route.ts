@@ -7,7 +7,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan, usersWithPermission } from "@/lib/rbac";
 import { listWarehouses } from "@/lib/warehouses";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, isSiteScoped, scopedStoreIds } from "@/lib/site-scope";
 import { getWarehouseQtyMap } from "@/lib/stock-location";
 import { createLogger } from "@/lib/logger";
 
@@ -24,8 +24,10 @@ const log = createLogger("transfer-orders:workspace");
  * - `managerOpen` / `managerAlerts` — only for holders of `transfers.approve`: every open request
  *   across all locations, and every missing-cycle escalation waiting for them. No approval step.
  *
- * Pinned staff (`user.warehouseId`) are always scoped to their own location. Users with no fixed
- * location (e.g. Admin) pass `?warehouseId=` to choose which location they act for.
+ * Pinned staff (one `user.warehouseIds` entry) are always scoped to that location; staff
+ * pinned to several locations (or none, e.g. Admin) pass `?warehouseId=` to choose which
+ * of their locations they act for. `pinnedWarehouseId` in the response is that single
+ * location, or null whenever a choice exists.
  */
 export async function GET(req: NextRequest) {
   try {
@@ -41,15 +43,23 @@ export async function GET(req: NextRequest) {
     ]);
 
     const scope = getUserSiteScope(user);
-    // Keep all active warehouses within the user's assigned store (so a floor clerk can still
-    // choose "Bring From: Warehouse" within the same store), while hiding all other stores.
-    const warehouses = scope.storeId
-      ? allWarehouses.filter((w) => w.storeId === scope.storeId)
-      : allWarehouses;
+    // Keep all active warehouses within the user's assigned stores (so a floor clerk can still
+    // choose "Bring From: Warehouse" within the same store), while hiding other stores.
+    const assignedStores = scopedStoreIds(scope);
+    const warehouses =
+      assignedStores.length > 0
+        ? allWarehouses.filter((w) => assignedStores.includes(w.storeId))
+        : allWarehouses;
 
+    // Exactly one warehouse assignment pins the workspace; several (or none) leave the
+    // choice to ?warehouseId=, validated against the visible list above.
     const effectiveWarehouseId =
-      scope.warehouseId ??
-      (askedWarehouseId && warehouses.some((w) => w.id === askedWarehouseId) ? askedWarehouseId : warehouses[0]?.id ?? null);
+      (scope.warehouseIds.length === 1 ? scope.warehouseIds[0] : null) ??
+      (askedWarehouseId && warehouses.some((w) => w.id === askedWarehouseId)
+        ? askedWarehouseId
+        : (scope.warehouseIds.find((id) => warehouses.some((w) => w.id === id)) ??
+          warehouses[0]?.id ??
+          null));
     const activeWarehouse = effectiveWarehouseId
       ? warehouses.find((w) => w.id === effectiveWarehouseId) ?? null
       : null;
@@ -135,10 +145,20 @@ export async function GET(req: NextRequest) {
         ? prisma.transferOrder.findMany({
             where: {
               status: { in: [...OPEN, "IN_TRANSIT"] },
-              ...(scope.warehouseId
-                ? { OR: [{ fromWarehouseId: scope.warehouseId }, { toWarehouseId: scope.warehouseId }] }
-                : scope.storeId
-                  ? { OR: [{ fromStoreId: scope.storeId }, { toStoreId: scope.storeId }] }
+              ...(scope.warehouseIds.length > 0
+                ? {
+                    OR: [
+                      { fromWarehouseId: { in: scope.warehouseIds } },
+                      { toWarehouseId: { in: scope.warehouseIds } },
+                    ],
+                  }
+                : assignedStores.length > 0
+                  ? {
+                      OR: [
+                        { fromStoreId: { in: assignedStores } },
+                        { toStoreId: { in: assignedStores } },
+                      ],
+                    }
                   : {}),
             },
             include: includeShape,
@@ -151,10 +171,20 @@ export async function GET(req: NextRequest) {
             where: {
               status: "IN_TRANSIT",
               missingEscalatedAt: { not: null },
-              ...(scope.warehouseId
-                ? { OR: [{ fromWarehouseId: scope.warehouseId }, { toWarehouseId: scope.warehouseId }] }
-                : scope.storeId
-                  ? { OR: [{ fromStoreId: scope.storeId }, { toStoreId: scope.storeId }] }
+              ...(scope.warehouseIds.length > 0
+                ? {
+                    OR: [
+                      { fromWarehouseId: { in: scope.warehouseIds } },
+                      { toWarehouseId: { in: scope.warehouseIds } },
+                    ],
+                  }
+                : assignedStores.length > 0
+                  ? {
+                      OR: [
+                        { fromStoreId: { in: assignedStores } },
+                        { toStoreId: { in: assignedStores } },
+                      ],
+                    }
                   : {}),
             },
             include: includeShape,
@@ -167,12 +197,21 @@ export async function GET(req: NextRequest) {
             where: {
               isActive: true,
               id: { in: editorIds },
-              ...(scope.storeId ? { OR: [{ storeId: scope.storeId }, { storeId: null }] } : {}),
+              // Staff of the actor's stores, plus globally-unassigned staff (no store
+              // assignments at all — the old `storeId: null` case, now an empty set).
+              ...(isSiteScoped(scope)
+                ? {
+                    OR: [
+                      { storeAssignments: { some: { storeId: { in: assignedStores } } } },
+                      { storeAssignments: { none: {} } },
+                    ],
+                  }
+                : {}),
             },
             select: {
               id: true,
               name: true,
-              warehouseId: true,
+              warehouseAssignments: { select: { warehouseId: true } },
               role: { select: { name: true } },
             },
             orderBy: { name: "asc" },
@@ -203,7 +242,9 @@ export async function GET(req: NextRequest) {
     const senderStaff = rawSenderStaff.map((u) => ({
       id: u.id,
       name: u.name,
-      warehouseId: u.warehouseId,
+      warehouseIds: u.warehouseAssignments.map((a) => a.warehouseId),
+      // Kept for older clients: first assignment, or null when unassigned/multi.
+      warehouseId: u.warehouseAssignments.length === 1 ? u.warehouseAssignments[0].warehouseId : null,
       roleLabel: u.role.name,
     }));
 
@@ -217,7 +258,8 @@ export async function GET(req: NextRequest) {
     }));
 
     return successResponse({
-      pinnedWarehouseId: user.warehouseId,
+      pinnedWarehouseId: user.warehouseIds.length === 1 ? user.warehouseIds[0] : null,
+      pinnedWarehouseIds: user.warehouseIds,
       activeWarehouse: activeWarehouse
         ? { id: activeWarehouse.id, name: activeWarehouse.name, kind: activeWarehouse.kind }
         : null,

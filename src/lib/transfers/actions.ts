@@ -42,8 +42,8 @@ export interface ActionContext {
   docUrl: string | null;
   user: {
     id: string;
-    /** `User.warehouseId`. Null means unpinned: this user works across every site. */
-    warehouseId: string | null;
+    /** `User.warehouseIds`. Empty means unpinned: this user works across every site. */
+    warehouseIds: string[];
     canApprove: boolean;
     canEdit: boolean;
     canDelete: boolean;
@@ -55,14 +55,13 @@ export interface ActionContext {
 /**
  * A user pinned to a warehouse acts only on that warehouse's side of a lane.
  *
- * `User.warehouseId` has existed for a while and NOTHING has ever enforced it — P14 writes the
- * first site scoping in the application. An unpinned user (null) passes everything, which is
- * every user today, so this is inert until somebody is actually pinned.
+ * P14 writes the first site scoping in the application. An unpinned user (no warehouse
+ * assignments) passes everything; a pinned user passes for any of their warehouses.
  */
-function atSite(userWarehouseId: string | null, warehouseId: string | null): boolean {
-  if (!userWarehouseId) return true; // unpinned: works everywhere
+function atSite(userWarehouseIds: string[], warehouseId: string | null): boolean {
+  if (userWarehouseIds.length === 0) return true; // unpinned: works everywhere
   if (!warehouseId) return true; // legacy order with no header lane: do not strand it
-  return userWarehouseId === warehouseId;
+  return userWarehouseIds.includes(warehouseId);
 }
 
 /** True when the document gate would let a dispatch through right now. */
@@ -90,7 +89,7 @@ export function computeActions(ctx: ActionContext): TransferAction[] {
     (ctx.status === "PENDING" || ctx.status === "APPROVED") &&
     user.canEdit &&
     canTransition(ctx.status, "IN_TRANSIT") &&
-    atSite(user.warehouseId, ctx.fromWarehouseId) &&
+    atSite(user.warehouseIds, ctx.fromWarehouseId) &&
     documentSatisfied(ctx)
   ) {
     actions.push("dispatch");
@@ -100,7 +99,7 @@ export function computeActions(ctx: ActionContext): TransferAction[] {
   if (
     ctx.status === "IN_TRANSIT" &&
     user.canEdit &&
-    atSite(user.warehouseId, ctx.toWarehouseId)
+    atSite(user.warehouseIds, ctx.toWarehouseId)
   ) {
     actions.push("receive");
   }

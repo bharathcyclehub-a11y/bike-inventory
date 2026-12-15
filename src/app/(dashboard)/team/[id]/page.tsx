@@ -32,10 +32,8 @@ interface UserDetail {
   roleId: string;
   role: { id: string; key: string; name: string } | null;
   accessCode?: string;
-  storeId: string | null;
-  warehouseId: string | null;
-  store: { id: string; code: string; name: string } | null;
-  warehouse: { id: string; code: string; name: string; storeId: string } | null;
+  stores: { id: string; code: string; name: string }[];
+  warehouses: { id: string; code: string; name: string; storeId: string }[];
   navTabs?: string[];
   grantedModules?: GrantedModule[];
   isActive: boolean;
@@ -70,8 +68,8 @@ export default function EditTeamMemberPage({ params }: { params: Promise<{ id: s
   const [accessCode, setAccessCode] = useState("");
   const [isActive, setIsActive] = useState(true);
   const [navTabs, setNavTabs] = useState<string[]>([]);
-  const [storeId, setStoreId] = useState<string | null>(null);
-  const [warehouseId, setWarehouseId] = useState<string | null>(null);
+  const [storeIds, setStoreIds] = useState<string[]>([]);
+  const [warehouseIds, setWarehouseIds] = useState<string[]>([]);
   const [grantedModules, setGrantedModules] = useState<GrantedModule[]>([]);
 
   const [loading, setLoading] = useState(true);
@@ -103,8 +101,8 @@ export default function EditTeamMemberPage({ params }: { params: Promise<{ id: s
         setIsActive(d.isActive);
         setNavTabs(Array.isArray(d.navTabs) ? d.navTabs : []);
         setGrantedModules(d.grantedModules || []);
-        setStoreId(d.storeId ?? null);
-        setWarehouseId(d.warehouseId ?? null);
+        setStoreIds((d.stores ?? []).map((s) => s.id));
+        setWarehouseIds((d.warehouses ?? []).map((w) => w.id));
       }
 
       if (rl.error) {
@@ -126,15 +124,20 @@ export default function EditTeamMemberPage({ params }: { params: Promise<{ id: s
     setError("");
     setSuccess("");
     try {
-      // storeId/warehouseId are sent explicitly, including as null. The API treats null as
-      // "clear it" and undefined as "leave alone", so omitting them would make an assignment
-      // impossible to remove from this screen.
+      // storeIds/warehouseIds are sent explicitly, including as []. The API treats []
+      // as "clear it" and an absent key as "leave alone", so omitting them would make an
+      // assignment impossible to remove from this screen.
       await apiFetch(`/api/users/${id}`, {
         method: "PUT",
-        json: { name, email, roleId, accessCode, isActive, navTabs, storeId, warehouseId },
+        json: { name, email, roleId, accessCode, isActive, navTabs, storeIds, warehouseIds },
       });
 
-      log.info("member saved", { userId: id, roleId, hasStore: Boolean(storeId) });
+      log.info("member saved", {
+        userId: id,
+        roleId,
+        storeCount: storeIds.length,
+        warehouseCount: warehouseIds.length,
+      });
       setSuccess("Saved. The change applies on their next request — no re-login needed.");
 
       // Their granted modules may have changed with the role, so refresh the picker source.
@@ -272,11 +275,11 @@ export default function EditTeamMemberPage({ params }: { params: Promise<{ id: s
             </div>
 
             <SiteSelect
-              storeId={storeId}
-              warehouseId={warehouseId}
-              onChange={({ storeId: st, warehouseId: wh }) => {
-                setStoreId(st);
-                setWarehouseId(wh);
+              storeIds={storeIds}
+              warehouseIds={warehouseIds}
+              onChange={({ storeIds: sts, warehouseIds: whs }) => {
+                setStoreIds(sts);
+                setWarehouseIds(whs);
               }}
               disabled={!mayEdit || saving}
             />

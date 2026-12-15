@@ -131,7 +131,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       docUrl: order.docUrl,
       user: {
         id: user.id,
-        warehouseId: user.warehouseId,
+        warehouseIds: user.warehouseIds,
         canApprove,
         canEdit,
         canDelete,

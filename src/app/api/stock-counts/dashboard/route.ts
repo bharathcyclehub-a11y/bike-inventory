@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAccess, requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { getUserSiteScope } from "@/lib/site-scope";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("stock-counts:dashboard");
@@ -45,8 +45,9 @@ export async function GET(req: NextRequest) {
           ? "manager"
           : "auditor";
 
-    const pinnedWarehouseId = access.user?.warehouseId ?? null;
-    const pinnedStoreId = tier === "manager" && !pinnedWarehouseId ? (access.user?.storeId ?? null) : null;
+    const pinnedWarehouseIds = access.user?.warehouseIds ?? [];
+    const pinnedStoreIds =
+      tier === "manager" && pinnedWarehouseIds.length === 0 ? (access.user?.storeIds ?? []) : [];
 
     const now = new Date();
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
@@ -57,11 +58,12 @@ export async function GET(req: NextRequest) {
     // ── TIER 3: FLOOR AUDITOR / EXECUTOR VIEW ──
     if (tier === "auditor") {
       const scope = getUserSiteScope(user);
-      const auditorScopeFilter = scope.warehouseId
-        ? { warehouseId: scope.warehouseId }
-        : scope.storeId
-          ? { storeId: scope.storeId }
-          : {};
+      const auditorScopeFilter =
+        scope.warehouseIds.length > 0
+          ? { warehouseId: { in: scope.warehouseIds } }
+          : scope.storeIds.length > 0
+            ? { storeId: { in: scopedStoreIds(scope) } }
+            : {};
       const auditorVisibility = {
         OR: [
           { assignedToId: user.id },
@@ -247,10 +249,10 @@ export async function GET(req: NextRequest) {
 
     // ── TIER 1 (ADMIN) & TIER 2 (MANAGER) VIEWS ──
     const siteScopeWhere =
-      tier === "manager" && pinnedWarehouseId
-        ? { warehouseId: pinnedWarehouseId }
-        : tier === "manager" && pinnedStoreId
-          ? { storeId: pinnedStoreId }
+      tier === "manager" && pinnedWarehouseIds.length > 0
+        ? { warehouseId: { in: pinnedWarehouseIds } }
+        : tier === "manager" && pinnedStoreIds.length > 0
+          ? { storeId: { in: pinnedStoreIds } }
           : warehouseFilter
             ? { warehouseId: warehouseFilter }
             : {};
@@ -259,9 +261,11 @@ export async function GET(req: NextRequest) {
       prisma.warehouse.findMany({
         where: {
           isActive: true,
-          ...(tier === "manager" && pinnedWarehouseId ? { id: pinnedWarehouseId } : {}),
-          ...(tier === "manager" && !pinnedWarehouseId && pinnedStoreId
-            ? { storeId: pinnedStoreId }
+          ...(tier === "manager" && pinnedWarehouseIds.length > 0
+            ? { id: { in: pinnedWarehouseIds } }
+            : {}),
+          ...(tier === "manager" && pinnedWarehouseIds.length === 0 && pinnedStoreIds.length > 0
+            ? { storeId: { in: pinnedStoreIds } }
             : {}),
         },
         include: {
@@ -331,7 +335,9 @@ export async function GET(req: NextRequest) {
         where: {
           moduleKey: { in: ["stock_audit", "stock_counts"] },
           status: "OPEN",
-          ...(tier === "manager" && pinnedWarehouseId ? { warehouseId: pinnedWarehouseId } : {}),
+          ...(tier === "manager" && pinnedWarehouseIds.length > 0
+            ? { warehouseId: { in: pinnedWarehouseIds } }
+            : {}),
         },
         include: {
           requester: { select: { name: true } },

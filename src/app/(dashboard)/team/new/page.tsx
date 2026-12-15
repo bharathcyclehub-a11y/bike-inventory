@@ -37,8 +37,8 @@ export default function NewTeamMemberPage() {
   const [email, setEmail] = useState("");
   const [roleId, setRoleId] = useState("");
   const [accessCode, setAccessCode] = useState("");
-  const [storeId, setStoreId] = useState<string | null>(null);
-  const [warehouseId, setWarehouseId] = useState<string | null>(null);
+  const [storeIds, setStoreIds] = useState<string[]>([]);
+  const [warehouseIds, setWarehouseIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -77,11 +77,15 @@ export default function NewTeamMemberPage() {
           email,
           roleId,
           accessCode: accessCode.toUpperCase(),
-          storeId,
-          warehouseId,
+          storeIds,
+          warehouseIds,
         },
       });
-      log.info("team member created", { roleId, hasStore: Boolean(storeId), hasWarehouse: Boolean(warehouseId) });
+      log.info("team member created", {
+        roleId,
+        storeCount: storeIds.length,
+        warehouseCount: warehouseIds.length,
+      });
       router.push("/team");
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Failed to create user";
@@ -180,11 +184,11 @@ export default function NewTeamMemberPage() {
             </div>
 
             <SiteSelect
-              storeId={storeId}
-              warehouseId={warehouseId}
-              onChange={({ storeId: s, warehouseId: w }) => {
-                setStoreId(s);
-                setWarehouseId(w);
+              storeIds={storeIds}
+              warehouseIds={warehouseIds}
+              onChange={({ storeIds: sts, warehouseIds: whs }) => {
+                setStoreIds(sts);
+                setWarehouseIds(whs);
               }}
               disabled={submitting}
             />

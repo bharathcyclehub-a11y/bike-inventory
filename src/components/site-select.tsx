@@ -22,26 +22,28 @@ interface StoreOption {
 }
 
 interface SiteSelectProps {
-  storeId: string | null;
-  warehouseId: string | null;
-  onChange: (next: { storeId: string | null; warehouseId: string | null }) => void;
+  storeIds: string[];
+  warehouseIds: string[];
+  onChange: (next: { storeIds: string[]; warehouseIds: string[] }) => void;
   disabled?: boolean;
 }
 
-const SELECT_CLASS =
-  "flex min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus-ring disabled:opacity-60";
-
 /**
- * Store + Warehouse pickers, used by /team/new and /team/[id]. One component so the two
+ * Store + Warehouse assignment, used by /team/new and /team/[id]. One component so the two
  * screens cannot drift on the rules below.
  *
- * Reads GET /api/stores, which nests each store's warehouses — one request, no second call
- * when the store changes.
+ * MANY stores and MANY warehouses per person, picked as grouped checkboxes: ticking a
+ * warehouse also ticks its parent store (a warehouse without its store is an assignment
+ * nobody can act on); unticking a store unticks all of its warehouses. Ticking NO
+ * warehouses under a ticked store means "every warehouse in that store"; ticking some
+ * narrows the person to exactly those warehouses.
  *
- * **This filtering is cosmetic.** The API re-validates the pair and rejects a warehouse that
- * belongs to a different store (src/lib/site-assignment.ts). Never treat this as the gate.
+ * Reads GET /api/stores, which nests each store's warehouses AND scopes the list to the
+ * actor's own sites — one request, no second call, and a store-scoped manager physically
+ * cannot pick a site outside their scope here. The API still re-validates everything
+ * (src/lib/site-assignment.ts); this filtering is cosmetic, never the gate.
  */
-export function SiteSelect({ storeId, warehouseId, onChange, disabled }: SiteSelectProps) {
+export function SiteSelect({ storeIds, warehouseIds, onChange, disabled }: SiteSelectProps) {
   const [stores, setStores] = useState<StoreOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -52,8 +54,8 @@ export function SiteSelect({ storeId, warehouseId, onChange, disabled }: SiteSel
       const { data, error: err } = await apiTry<StoreOption[]>("/api/stores");
       if (cancelled) return;
       if (err) {
-        // Never swallowed. An empty dropdown with no explanation reads as "no warehouses
-        // exist", which is the single most confusing way this can fail.
+        // Never swallowed. An empty list with no explanation reads as "no sites exist",
+        // which is the single most confusing way this can fail.
         log.error("could not load stores", { message: err });
         setError(err);
       } else {
@@ -66,66 +68,181 @@ export function SiteSelect({ storeId, warehouseId, onChange, disabled }: SiteSel
     };
   }, []);
 
-  const selectedStore = stores.find((s) => s.id === storeId) || null;
-  const warehouses = selectedStore?.warehouses ?? [];
+  const picked = storeIds.length > 0 || warehouseIds.length > 0;
 
-  function handleStore(nextStoreId: string) {
-    const id = nextStoreId || null;
-    // Changing the store MUST clear the warehouse. Keeping it would leave a warehouse
-    // belonging to the previous site, which the API rejects on save — better to drop it here
-    // than to let someone submit a pair that cannot be stored.
-    onChange({ storeId: id, warehouseId: null });
+  function toggleStore(store: StoreOption, checked: boolean) {
+    if (checked) {
+      onChange({
+        storeIds: storeIds.includes(store.id) ? storeIds : [...storeIds, store.id],
+        warehouseIds,
+      });
+    } else {
+      // Unticking a store unticks every warehouse under it — leaving them ticked would
+      // submit a pair the API rightly rejects.
+      const childIds = new Set(store.warehouses.map((w) => w.id));
+      onChange({
+        storeIds: storeIds.filter((id) => id !== store.id),
+        warehouseIds: warehouseIds.filter((id) => !childIds.has(id)),
+      });
+    }
+  }
+
+  function toggleWarehouse(store: StoreOption, warehouseId: string, checked: boolean) {
+    const nextWarehouses = checked
+      ? warehouseIds.includes(warehouseId)
+        ? warehouseIds
+        : [...warehouseIds, warehouseId]
+      : warehouseIds.filter((id) => id !== warehouseId);
+    onChange({
+      // Ticking a warehouse pulls its parent store in with it.
+      storeIds:
+        checked && !storeIds.includes(store.id) ? [...storeIds, store.id] : storeIds,
+      warehouseIds: nextWarehouses,
+    });
   }
 
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-      <div>
-        <label className="block text-sm font-medium text-slate-700 mb-1">Store</label>
-        <select
-          value={storeId ?? ""}
-          onChange={(e) => handleStore(e.target.value)}
-          disabled={disabled || loading || Boolean(error)}
-          className={SELECT_CLASS}
-        >
-          <option value="">{loading ? "Loading…" : "Not assigned"}</option>
-          {stores.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-      </div>
+    <div>
+      <label className="block text-sm font-medium text-slate-700 mb-1">
+        Stores &amp; Warehouses
+      </label>
+      <p className="text-[11px] text-slate-500 mb-2">
+        <strong className="text-slate-700">1.</strong> Tick a store.{" "}
+        <strong className="text-slate-700">2.</strong> Its warehouses unlock below it —
+        tick specific ones to narrow this person to those places, or leave them all
+        unticked for every warehouse in that store.
+      </p>
 
-      <div>
-        <label className="block text-sm font-medium text-slate-700 mb-1">Warehouse</label>
-        <select
-          value={warehouseId ?? ""}
-          onChange={(e) => onChange({ storeId, warehouseId: e.target.value || null })}
-          disabled={disabled || loading || Boolean(error) || !storeId}
-          className={SELECT_CLASS}
-        >
-          <option value="">
-            {!storeId ? "Select a store first" : "Not assigned"}
-          </option>
-          {warehouses.map((w) => (
-            <option key={w.id} value={w.id}>
-              {w.name}
-            </option>
-          ))}
-        </select>
-      </div>
+      {loading ? (
+        <p className="text-sm text-slate-500 py-3">Loading stores…</p>
+      ) : error ? (
+        <p className="text-sm text-red-600 py-3">Could not load stores — {error}</p>
+      ) : stores.length === 0 ? (
+        <p className="text-sm text-slate-500 py-3">No stores available.</p>
+      ) : (
+        <div className="space-y-2.5">
+          {stores.map((store) => {
+            const storeChecked = storeIds.includes(store.id);
+            const selectedWarehouses = store.warehouses.filter((w) =>
+              warehouseIds.includes(w.id)
+            );
+            return (
+              <div
+                key={store.id}
+                className={`rounded-xl border-2 transition-colors ${
+                  storeChecked
+                    ? "border-[#11633e]/60 bg-green-50/40"
+                    : "border-slate-200 bg-white"
+                }`}
+              >
+                {/* Store header — ticking it unlocks its warehouse panel below. */}
+                <label
+                  className={`flex min-h-[48px] cursor-pointer items-center gap-3 px-3 py-2.5 ${
+                    disabled ? "opacity-60" : ""
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={storeChecked}
+                    disabled={disabled}
+                    onChange={(e) => toggleStore(store, e.target.checked)}
+                    aria-label={`Assign ${store.name}`}
+                    className="h-6 w-6 shrink-0 accent-[#11633e]"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold text-slate-800">
+                      {store.name}
+                    </span>
+                    <span className="block text-[11px] text-slate-500">
+                      {store.code} · {store.warehouses.length} warehouse
+                      {store.warehouses.length === 1 ? "" : "s"}
+                    </span>
+                  </span>
+                  {storeChecked && (
+                    <span className="shrink-0 rounded-full bg-[#11633e] px-2.5 py-1 text-[11px] font-medium text-white">
+                      {selectedWarehouses.length === 0
+                        ? "All warehouses"
+                        : `${selectedWarehouses.length} of ${store.warehouses.length} warehouses`}
+                    </span>
+                  )}
+                </label>
 
-      <p className="sm:col-span-2 flex items-start gap-1.5 text-xs text-slate-500">
+                {/* This store's warehouses — selectable only while the store is ticked. */}
+                <div
+                  className={`mx-3 mb-3 rounded-lg border-l-4 py-2.5 pl-3 pr-2.5 transition-colors ${
+                    storeChecked
+                      ? "border-[#11633e] bg-white"
+                      : "border-slate-200 bg-slate-50"
+                  }`}
+                >
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">
+                    {store.name} warehouses
+                    {storeChecked
+                      ? " — tick to narrow to specific warehouses"
+                      : " — select the store above to choose"}
+                  </p>
+                  {store.warehouses.length === 0 ? (
+                    <p className="text-xs text-slate-500">No warehouses in this store.</p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {store.warehouses.map((w) => {
+                        const whChecked = warehouseIds.includes(w.id);
+                        // Locked until the parent store is ticked — except a warehouse
+                        // already ticked in saved data, which stays untickable-off.
+                        const whDisabled = disabled || (!storeChecked && !whChecked);
+                        return (
+                          <label
+                            key={w.id}
+                            className={`flex min-h-[44px] items-center gap-2.5 rounded-lg border px-2.5 py-2 ${
+                              whChecked
+                                ? "border-[#11633e]/50 bg-green-50"
+                                : "border-slate-200 bg-white"
+                            } ${
+                              whDisabled
+                                ? "opacity-50"
+                                : "cursor-pointer hover:border-slate-300"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={whChecked}
+                              disabled={whDisabled}
+                              onChange={(e) =>
+                                toggleWarehouse(store, w.id, e.target.checked)
+                              }
+                              aria-label={`${w.name} (${store.name})`}
+                              className="h-5 w-5 shrink-0 accent-[#11633e]"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm text-slate-800">
+                                {w.name}
+                              </span>
+                              <span className="block text-[11px] text-slate-400">{w.code}</span>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {!picked && !loading && !error && (
+        <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          Nothing selected: saving like this gives this person access to <strong>all</strong>{" "}
+          stores and warehouses.
+        </p>
+      )}
+
+      <p className="mt-2 flex items-start gap-1.5 text-xs text-slate-500">
         <Building2 className="h-3.5 w-3.5 shrink-0 mt-0.5" />
         <span>
-          {error ? (
-            <span className="text-red-600">Could not load stores — {error}</span>
-          ) : (
-            // Said plainly on the screen, because "assigned to BCH" reads like a restriction
-            // and is not one. See the plan's Phase 3, "Not in scope".
-            <>Where this person works. This is a record, not a restriction — it does not limit
-            what they can see or do.</>
-          )}
+          Where this person may work. This limits what they can see and do — their role
+          decides which modules, this decides which sites.
         </span>
       </p>
     </div>

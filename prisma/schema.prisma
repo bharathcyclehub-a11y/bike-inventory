@@ -281,8 +281,8 @@ model Store {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  warehouses Warehouse[]
-  users      User[]
+  warehouses      Warehouse[]
+  userAssignments UserStore[]
 
   // Footfall is counted at the shop door, so these hang off the store, not a warehouse.
   // All three already carried a column named `storeId`; Phase 4 changed its TYPE from the
@@ -347,8 +347,8 @@ model Warehouse {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  deliveries    Delivery[]
-  users         User[]
+  deliveries      Delivery[]
+  userAssignments UserWarehouse[]
   stockLevels   StockLevel[]
   transfersFrom TransferOrderItem[] @relation("TransferFromWarehouse")
   transfersTo   TransferOrderItem[] @relation("TransferToWarehouse")
@@ -391,18 +391,15 @@ model User {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
-  // Where this person works. BOTH nullable and independent: a user may be assigned to a
-  // store, to a warehouse, to both, or to neither. Neither is a permission — access is
-  // decided by the role's grants, never by which site someone is attached to. Assigned on
-  // /team in Phase 3.
-  // SetNull, explicitly, and it differs from Warehouse.store on purpose. A staff assignment
-  // must NOT block deleting a site — the person still exists and still logs in, they are
-  // simply unassigned. Restrict here would mean reassigning every employee before a store
-  // could be closed. What blocks a store delete is its warehouses (see Warehouse.store).
-  storeId     String?
-  store       Store?     @relation(fields: [storeId], references: [id], onDelete: SetNull)
-  warehouseId String?
-  warehouse   Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  // Where this person works — MANY stores and MANY warehouses (join tables below).
+  // This IS a restriction as well as a record: role grants decide WHAT a person can do,
+  // these assignments decide WHERE. Warehouse assignments narrow store assignments (a
+  // ticked warehouse is the exact godown/floor they may operate in). No assignments at
+  // all means global access (e.g. Administrator). Assigned on /team.
+  // Cascade on the join rows, deliberately: deleting a site removes the assignment row,
+  // never the person — what blocks a store delete is its warehouses (see Warehouse.store).
+  storeAssignments     UserStore[]
+  warehouseAssignments UserWarehouse[]
 
   transactions InventoryTransaction[]
   stockCounts  StockCount[]
@@ -513,6 +510,33 @@ model User {
   movedMisplacedItems         StockCountMisplacedItem[] @relation("MisplacedMovedBy")
 
   @@index([roleId])
+}
+
+/// One store a team member is assigned to. Composite PK = the pair can never duplicate.
+/// Cascade both ends: the assignment is meaningless without either side, and removing it
+/// must never block deleting the user or the store.
+model UserStore {
+  userId  String
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  storeId String
+  store   Store  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@id([userId, storeId])
+  @@index([storeId])
+}
+
+/// One warehouse a team member is assigned to. Same reasoning as UserStore. A warehouse
+/// assignment narrows the member's store assignments: ticked warehouses are the exact
+/// places they may operate in; their parent stores are always among the store assignments
+/// (enforced by validateSiteAssignment, not the DB, so the error can say so clearly).
+model UserWarehouse {
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  warehouseId String
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+
+  @@id([userId, warehouseId])
+  @@index([warehouseId])
 }
 
 model Category {
