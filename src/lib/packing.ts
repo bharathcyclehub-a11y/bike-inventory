@@ -80,8 +80,6 @@ export function resolveProductPacking(
   const productType = normalizePackingType(product?.packingType);
   const productCpb = product?.cyclesPerBox === 2 ? 2 : product?.cyclesPerBox === 1 ? 1 : null;
 
-  const specialXenon = Boolean(product && isCultSportXenonSkd(product));
-
   const packingType: PackingAssemblyType =
     overrideType ?? productType ?? "SKD";
 
@@ -90,20 +88,13 @@ export function resolveProductPacking(
     cyclesPerBox = overrideCpb;
   } else if (overrideType !== null) {
     // When an inward override specifies packingType without explicit cyclesPerBox,
-    // follow the packing type's standard default (unless special Xenon SKD with 2/box).
-    cyclesPerBox =
-      overrideType === "CKD" ? 2 : specialXenon && productCpb === 2 ? 2 : 1;
+    // follow the packing type's standard default (CKD=2, SKD=1).
+    cyclesPerBox = defaultCyclesPerBox(overrideType);
   } else if (productCpb !== null) {
-    // Honor explicit Product Master cyclesPerBox, while ensuring Cult Sport Xenon SKD
-    // defaults to 2/box if still at legacy unconfigured default (SKD + 1) unless explicitly overridden.
-    if (specialXenon && packingType === "SKD" && productCpb === 1 && !product?.packingType) {
-      cyclesPerBox = 2;
-    } else {
-      cyclesPerBox = productCpb;
-    }
+    // Honor explicit Product Master cyclesPerBox (including SKD 2/Box exceptions).
+    cyclesPerBox = productCpb;
   } else {
-    cyclesPerBox =
-      packingType === "CKD" ? 2 : specialXenon ? 2 : 1;
+    cyclesPerBox = defaultCyclesPerBox(packingType);
   }
 
   const isSpecialPacking = packingType === "SKD" && cyclesPerBox === 2;
@@ -170,17 +161,66 @@ export function computePackingSummary(params: {
   };
 }
 
+export interface PackingIssue {
+  sku: string;
+  message: string;
+}
+
+/**
+ * Flags missing or conflicting packaging configuration on a product/line item
+ * rather than silently guessing.
+ */
+export function detectPackingConfigIssues(
+  product?: PackingSubject | null,
+  inwardOverride?: { packingType?: string | null; cyclesPerBox?: number | null } | null
+): string[] {
+  const issues: string[] = [];
+  if (!product) return issues;
+  const rawType = inwardOverride?.packingType ?? product.packingType;
+  const rawCpb = inwardOverride?.cyclesPerBox ?? product.cyclesPerBox;
+  const normType = normalizePackingType(rawType);
+
+  if (!normType) {
+    issues.push("Missing packingType in Product Master (defaulted to SKD)");
+  }
+  if (rawCpb !== 1 && rawCpb !== 2) {
+    issues.push("Missing cyclesPerBox in Product Master");
+  }
+  if (normType === "CKD" && rawCpb === 1) {
+    issues.push("Conflicting config: CKD is set to 1/Box (expected 2/Box)");
+  }
+  return issues;
+}
+
+export interface MixedPackingPlan<T> {
+  sequence: T[];
+  boxCount: number;
+  bicycleCount: number;
+  stickerCount: number;
+  rowCount: number;
+  skdBicycleCount: number;
+  skdBoxCount: number;
+  skdSpecialBicycleCount: number;
+  skdSpecialBoxCount: number;
+  ckdBicycleCount: number;
+  ckdBoxCount: number;
+  packingSummary: string;
+  warnings: PackingIssue[];
+}
+
 /**
  * Builds the 2-across sticker sequence for thermal and A4/PDF printing:
  * - Single replacement (explicitly requested): [A]
  * - 1 bicycle per box (SKD): [A, A] -> 1 row [A | A]
  * - 2 bicycles per carton (CKD or 2-per-box SKD):
- *   Pairs consecutive 2-per-box units (A, B) -> [A, B, A, B] (2 rows: [A | B] / [A | B])
- *   Any odd trailing 2-per-box unit C prints [C, C] -> 1 row [C | C]
+ *   Groups by `groupKey` (SKU + packing rule) so different SKUs NEVER pair together,
+ *   while preserving serial number order within each group.
+ *   Pairs consecutive 2-per-box units (A, B) -> [A, B, A, B] (2 rows: [A | B] / [A | B]).
+ *   Any odd trailing 2-per-box unit C prints [C, C] -> 1 row [C | C].
  */
 export function buildPairedLabelSequence<T>(
   items: T[],
-  getPacking: (item: T) => { cyclesPerBox: CyclesPerBox },
+  getPacking: (item: T) => { cyclesPerBox: CyclesPerBox; groupKey?: string },
   options?: { singleReplacement?: boolean }
 ): T[] {
   if (items.length === 0) return [];
@@ -188,36 +228,157 @@ export function buildPairedLabelSequence<T>(
     return [...items];
   }
 
-  const out: T[] = [];
-  let pendingTwoPerBox: T | null = null;
+  // Partition into SKU/packing groups in first-seen order while keeping serial order inside each group.
+  const hasGroupKeys = items.some((item) => Boolean(getPacking(item).groupKey));
+  const groups: T[][] = [];
+  if (hasGroupKeys) {
+    const groupMap = new Map<string, T[]>();
+    for (const item of items) {
+      const { cyclesPerBox, groupKey } = getPacking(item);
+      const key = groupKey || `__ungrouped_${cyclesPerBox}`;
+      let list = groupMap.get(key);
+      if (!list) {
+        list = [];
+        groupMap.set(key, list);
+        groups.push(list);
+      }
+      list.push(item);
+    }
+  } else {
+    groups.push(items);
+  }
 
-  for (const item of items) {
-    const { cyclesPerBox } = getPacking(item);
-    if (cyclesPerBox === 2) {
-      if (pendingTwoPerBox === null) {
-        pendingTwoPerBox = item;
+  const out: T[] = [];
+  for (const groupItems of groups) {
+    let pendingTwoPerBox: T | null = null;
+    for (const item of groupItems) {
+      const { cyclesPerBox } = getPacking(item);
+      if (cyclesPerBox === 2) {
+        if (pendingTwoPerBox === null) {
+          pendingTwoPerBox = item;
+        } else {
+          // Pair two bicycles of the same SKU in one 2-per-box carton:
+          // Row 1: [A | B]
+          // Row 2: [A | B]
+          out.push(pendingTwoPerBox, item, pendingTwoPerBox, item);
+          pendingTwoPerBox = null;
+        }
       } else {
-        // Pair two bicycles in one 2-per-box carton:
-        // Row 1: [A | B]
-        // Row 2: [A | B]
-        out.push(pendingTwoPerBox, item, pendingTwoPerBox, item);
-        pendingTwoPerBox = null;
+        if (pendingTwoPerBox !== null) {
+          out.push(pendingTwoPerBox, pendingTwoPerBox);
+          pendingTwoPerBox = null;
+        }
+        // 1 bicycle per box (SKD): [A | A]
+        out.push(item, item);
       }
-    } else {
-      if (pendingTwoPerBox !== null) {
-        // Flush unpaired 2-per-box unit before switching to a 1-per-box unit
-        out.push(pendingTwoPerBox, pendingTwoPerBox);
-        pendingTwoPerBox = null;
-      }
-      // 1 bicycle per box (SKD): [A | A]
-      out.push(item, item);
+    }
+    if (pendingTwoPerBox !== null) {
+      // Unpaired trailing unit (e.g. odd count or single reprint): [A | A]
+      out.push(pendingTwoPerBox, pendingTwoPerBox);
     }
   }
 
-  if (pendingTwoPerBox !== null) {
-    // Unpaired trailing unit (e.g. odd count or single reprint): [A | A]
-    out.push(pendingTwoPerBox, pendingTwoPerBox);
+  return out;
+}
+
+/**
+ * Shared backend/frontend printing plan calculator for any list of bicycle units
+ * (single SKU or mixed SKD/CKD bin/queue).
+ */
+export function computeMixedPackingPlan<T>(
+  items: T[],
+  getPacking: (item: T) => {
+    sku: string;
+    packingType: PackingAssemblyType;
+    cyclesPerBox: CyclesPerBox;
+    packingLabel?: string;
+    warning?: string | null;
+  },
+  options?: { singleReplacement?: boolean }
+): MixedPackingPlan<T> {
+  const singleReplacement = Boolean(options?.singleReplacement);
+  const sequence = buildPairedLabelSequence(
+    items,
+    (item) => {
+      const p = getPacking(item);
+      return {
+        cyclesPerBox: p.cyclesPerBox === 2 ? 2 : 1,
+        groupKey: `${p.sku}::${p.packingType}::${p.cyclesPerBox === 2 ? 2 : 1}`,
+      };
+    },
+    { singleReplacement }
+  );
+
+  // Count boxes per SKU+packing group so odd 2/box units of different SKUs never merge into one box.
+  const groupCounts = new Map<
+    string,
+    { packingType: PackingAssemblyType; cyclesPerBox: CyclesPerBox; count: number; label: string }
+  >();
+  const labelOrder = new Set<string>();
+  const warningMap = new Map<string, string>();
+
+  let skdBicycleCount = 0;
+  let skdSpecialBicycleCount = 0;
+  let ckdBicycleCount = 0;
+
+  for (const item of items) {
+    const p = getPacking(item);
+    const cpb: CyclesPerBox = p.cyclesPerBox === 2 ? 2 : 1;
+    const pType: PackingAssemblyType = p.packingType === "CKD" ? "CKD" : "SKD";
+    const label =
+      p.packingLabel ||
+      (pType === "SKD" && cpb === 2 ? "SKD · 2/Box" : pType === "CKD" ? "CKD · 2/Box" : "SKD · 1/Box");
+    labelOrder.add(label);
+
+    if (p.warning && !warningMap.has(p.sku)) {
+      warningMap.set(p.sku, p.warning);
+    }
+
+    if (pType === "CKD") ckdBicycleCount += 1;
+    else if (cpb === 2) skdSpecialBicycleCount += 1;
+    else skdBicycleCount += 1;
+
+    const gKey = `${p.sku}::${pType}::${cpb}`;
+    const existing = groupCounts.get(gKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      groupCounts.set(gKey, { packingType: pType, cyclesPerBox: cpb, count: 1, label });
+    }
   }
 
-  return out;
+  let boxCount = 0;
+  let skdBoxCount = 0;
+  let skdSpecialBoxCount = 0;
+  let ckdBoxCount = 0;
+
+  for (const g of groupCounts.values()) {
+    const boxes = Math.ceil(g.count / g.cyclesPerBox);
+    boxCount += boxes;
+    if (g.packingType === "CKD") ckdBoxCount += boxes;
+    else if (g.cyclesPerBox === 2) skdSpecialBoxCount += boxes;
+    else skdBoxCount += boxes;
+  }
+
+  const bicycleCount = items.length;
+  const stickerCount = sequence.length;
+  const rowCount = Math.ceil(stickerCount / 2);
+  const packingSummary = labelOrder.size > 0 ? [...labelOrder].join(" + ") : "SKD · 1/Box";
+  const warnings: PackingIssue[] = [...warningMap.entries()].map(([sku, message]) => ({ sku, message }));
+
+  return {
+    sequence,
+    boxCount,
+    bicycleCount,
+    stickerCount,
+    rowCount,
+    skdBicycleCount,
+    skdBoxCount,
+    skdSpecialBicycleCount,
+    skdSpecialBoxCount,
+    ckdBicycleCount,
+    ckdBoxCount,
+    packingSummary,
+    warnings,
+  };
 }

@@ -108,7 +108,6 @@ export default function TempStockEntryPage() {
   const [filterMethod, setFilterMethod] = useState<"ALL" | "TYPED" | "SCANNED">("ALL");
   const [queueSearch, setQueueSearch] = useState("");
   const [expandedBins, setExpandedBins] = useState<Set<string>>(() => new Set());
-  const [followSelectedBin, setFollowSelectedBin] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
@@ -199,9 +198,6 @@ export default function TempStockEntryPage() {
 
   function handleSelectBin(binId: string) {
     setSelectedBinId(binId);
-    if (followSelectedBin) {
-      setFilterBinId(binId);
-    }
   }
 
   async function handleTypedAdd(product: ProductOption) {
@@ -309,7 +305,7 @@ export default function TempStockEntryPage() {
       type: "ok",
       text:
         action === "approve"
-          ? `Approved ${entry.product.name} in ${entry.bin.code} (+${createdIds.length || entry.quantity} label ready)`
+          ? `Approved ${entry.product.name} in ${entry.bin.code} (+${createdIds.length || entry.quantity} ready to print)`
           : "Rejected.",
       printUnitIds: action === "approve" && createdIds.length > 0 ? createdIds : undefined,
       printHeading: `${entry.bin.code} · ${entry.product.sku}`,
@@ -560,7 +556,7 @@ export default function TempStockEntryPage() {
                 className="h-8 px-3 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5" />
-                <span>Print 1 Label Each ({message.printUnitIds.length})</span>
+                <span>Print Labels ({message.printUnitIds.length})</span>
               </button>
             )}
             <button
@@ -606,49 +602,24 @@ export default function TempStockEntryPage() {
               </div>
             )}
             <div>
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700">
-                  1. Select Bin
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={followSelectedBin}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setFollowSelectedBin(next);
-                      setFilterBinId(next && selectedBinId ? selectedBinId : "ALL");
-                    }}
-                    className="rounded border-slate-300"
-                  />
-                  <span>Show only this bin</span>
-                </label>
-              </div>
+              <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 block mb-1.5">
+                1. Add to Bin
+              </label>
               <div className="flex flex-wrap gap-1.5">
                 {(data?.bins ?? []).map((b) => {
-                  const stats = pendingByBin.get(b.id);
                   const isSel = selectedBinId === b.id;
                   return (
                     <button
                       key={b.id}
                       type="button"
                       onClick={() => handleSelectBin(b.id)}
-                      className={`h-9 px-2.5 rounded-lg font-mono text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      className={`h-9 px-2.5 rounded-lg font-mono text-xs font-semibold inline-flex items-center transition-colors cursor-pointer ${
                         isSel
                           ? "bg-slate-900 text-white"
                           : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                       }`}
                     >
                       <span>{b.code}</span>
-                      {stats && (
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                            isSel ? "bg-amber-400 text-slate-950" : "bg-amber-100 text-amber-900"
-                          }`}
-                        >
-                          {stats.qty}
-                        </span>
-                      )}
                     </button>
                   );
                 })}
@@ -841,7 +812,6 @@ export default function TempStockEntryPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    setFollowSelectedBin(false);
                     setFilterBinId("ALL");
                   }}
                   className={`h-8 px-2.5 rounded-lg text-xs font-semibold shrink-0 cursor-pointer ${
@@ -857,7 +827,6 @@ export default function TempStockEntryPage() {
                     key={b.id}
                     type="button"
                     onClick={() => {
-                      setFollowSelectedBin(false);
                       setFilterBinId((prev) => (prev === b.id ? "ALL" : b.id));
                     }}
                     className={`h-8 px-2.5 rounded-lg font-mono text-xs font-semibold shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
@@ -960,7 +929,6 @@ export default function TempStockEntryPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      setFollowSelectedBin(false);
                       setFilterBinId("ALL");
                       setFilterUserId("ALL");
                       setFilterMethod("ALL");
@@ -1231,14 +1199,12 @@ export default function TempStockEntryPage() {
                                         </button>
                                       </div>
                                     )
-                                  ) : e.status === "APPROVED" ? (
+                                  ) : e.status === "APPROVED" && e.unitIds && e.unitIds.length > 0 ? (
                                     <button
                                       type="button"
                                       onClick={() =>
                                         setLabelSheetTarget({
-                                          ...(e.unitIds && e.unitIds.length > 0
-                                            ? { unitIds: e.unitIds }
-                                            : { productId: e.product.id, binId: e.bin.id }),
+                                          unitIds: e.unitIds,
                                           heading: `${e.bin.code} · ${e.product.sku} · ${e.product.name}`,
                                         })
                                       }
@@ -1269,7 +1235,6 @@ export default function TempStockEntryPage() {
           productId={labelSheetTarget.productId}
           binId={labelSheetTarget.binId}
           heading={labelSheetTarget.heading}
-          defaultCopies={1}
           onClose={() => setLabelSheetTarget(null)}
         />
       )}

@@ -18,6 +18,8 @@ import { reconcileWarehouseReservations } from "@/lib/deliveries/floor-stock";
 import { assertRuleBin, RuleBinLocked } from "@/lib/inbound/rule-bin";
 import { isProductBicycleCycle } from "@/lib/inward/serials";
 import { recordApprovalEvent } from "@/lib/approvals/events";
+import { getInboundApprovalPolicyView } from "@/lib/approvals/actions/inbound";
+import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
 import { logActivity } from "@/lib/activity-log";
 import { finaliseDelivered, scheduleDeliveredSideEffects } from "@/lib/inbound/complete-shipment";
 import { createLogger } from "@/lib/logger";
@@ -30,7 +32,7 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireFeature("inbound", "view");
+    const user = await requireFeature("inbound", "view");
     const { id } = await params;
 
     const shipment = await prisma.inboundShipment.findUnique({
@@ -38,11 +40,13 @@ export async function GET(
       include: {
         brand: { select: { name: true } },
         vendor: { select: { id: true, name: true } },
+        warehouse: { select: { id: true, name: true, code: true, storeId: true } },
         // The receiving gate: no line can be received until this is set (R3). `parent` so the
         // picker and the header can show "Spare Parts › Tyres" rather than a bare leaf name.
         category: { select: { id: true, name: true, parent: { select: { name: true } } } },
-        createdBy: { select: { name: true } },
-        approvedBy: { select: { name: true } },
+        createdBy: { select: { id: true, name: true, role: { select: { name: true } } } },
+        approvedBy: { select: { id: true, name: true, role: { select: { name: true } } } },
+        rejectedBy: { select: { id: true, name: true } },
         deliveredBy: { select: { name: true } },
         putawayBy: { select: { name: true } },
         lineItems: {
@@ -88,7 +92,21 @@ export async function GET(
     });
 
     if (!shipment) return errorResponse("Not found", 404);
-    return successResponse(shipment);
+
+    const approvalPolicy = await getInboundApprovalPolicyView({
+      shipmentId: shipment.id,
+      viewerId: user.id,
+      createdById: shipment.createdById,
+      createdByName: shipment.createdBy.name,
+      createdByRoleName: shipment.createdBy.role?.name ?? null,
+      approvedAt: shipment.approvedAt,
+      rejectedAt: shipment.rejectedAt,
+    });
+
+    return successResponse({
+      ...shipment,
+      approvalPolicy,
+    });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed", 500);
@@ -295,7 +313,7 @@ export async function PUT(
           code: true,
           isActive: true,
           nonAssemblable: true,
-          warehouse: { select: { id: true, name: true, isActive: true } },
+          warehouse: { select: { id: true, name: true, storeId: true, isActive: true } },
         },
       });
       if (!targetBin || !targetBin.isActive) {
@@ -303,6 +321,12 @@ export async function PUT(
       }
       if (!targetBin.warehouse.isActive) {
         return errorResponse(`${targetBin.warehouse.name} is not active — pick a bin in an active warehouse`, 400);
+      }
+      if (!canAccessWarehouse(getUserSiteScope(user), targetBin.warehouse)) {
+        return errorResponse(
+          `Cross-warehouse scan blocked: bin ${targetBin.code} belongs to ${targetBin.warehouse.name}, outside your assigned warehouse.`,
+          403
+        );
       }
 
       let ruleBinCode: string | null = null;
@@ -895,6 +919,36 @@ export async function PUT(
       const updated = await prisma.inboundShipment.update({
         where: { id },
         data: { notes: body.notes },
+      });
+      return successResponse(updated);
+    }
+
+    // Pre-approval / Sent-Back correction (billNo / notes) so returned shipments can be corrected before resubmission
+    if (body.updateCorrection && typeof body.updateCorrection === "object") {
+      if (existing.approvedAt || existing.status === "DELIVERED") {
+        return errorResponse("Approved or received shipments cannot be edited here.", 409);
+      }
+      const patch = body.updateCorrection as { billNo?: string; notes?: string };
+      const nextBillNo = typeof patch.billNo === "string" && patch.billNo.trim() ? patch.billNo.trim() : existing.billNo;
+      const nextNotes = typeof patch.notes === "string" ? patch.notes.trim() || null : existing.notes;
+
+      const updated = await prisma.$transaction(async (tx) => {
+        const row = await tx.inboundShipment.update({
+          where: { id },
+          data: { billNo: nextBillNo, notes: nextNotes },
+          select: { id: true, billNo: true, notes: true },
+        });
+        await logActivity(tx, {
+          module: "inbound",
+          action: "updated",
+          entityType: "InboundShipment",
+          entityId: id,
+          entityRef: existing.shipmentNo,
+          details: `Invoice correction saved (Bill #${nextBillNo})`,
+          userId: user.id,
+          userName: user.name,
+        });
+        return row;
       });
       return successResponse(updated);
     }

@@ -13,7 +13,7 @@ import { createLogger } from "@/lib/logger";
 import { getCycleLabelSettings } from "@/lib/settings/cycle-labels";
 import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { formatCycleStickerTitle } from "@/lib/units/cycle-label-title";
-import { resolveProductPacking } from "@/lib/packing";
+import { computeMixedPackingPlan, detectPackingConfigIssues, resolveProductPacking } from "@/lib/packing";
 
 const log = createLogger("units:labels");
 
@@ -365,6 +365,15 @@ export async function GET(req: NextRequest) {
           },
           unit.inboundLineItem
         );
+        const configIssues = detectPackingConfigIssues(
+          {
+            packingType: unit.product.packingType,
+            cyclesPerBox: unit.product.cyclesPerBox,
+            name: unit.product.name,
+            sku: unit.product.sku,
+          },
+          unit.inboundLineItem
+        );
 
         return {
           id: unit.id,
@@ -381,6 +390,7 @@ export async function GET(req: NextRequest) {
           cyclesPerBox: packing.cyclesPerBox,
           isSpecialPacking: packing.isSpecialPacking,
           packingLabel: packing.shortLabel,
+          packingIssues: configIssues,
           barcode,
           barcodeThermalPng,
           barcodeSvg,
@@ -393,15 +403,42 @@ export async function GET(req: NextRequest) {
       })
     );
 
+    const packingPlan = computeMixedPackingPlan(labels, (l) => ({
+      sku: l.sku,
+      packingType: l.packingType,
+      cyclesPerBox: l.cyclesPerBox,
+      packingLabel: l.packingLabel,
+      warning: l.packingIssues.length > 0 ? l.packingIssues.join("; ") : null,
+    }));
+
     log.info("unit labels prepared", {
       count: labels.length,
       binId: binId ?? null,
       inboundShipmentId: inboundShipmentId ?? null,
       byIds: unitIds.length,
       failedBarcodes: labels.filter((l) => !l.barcode).length,
+      boxCount: packingPlan.boxCount,
+      rowCount: packingPlan.rowCount,
     });
 
-    return successResponse({ labels, total: labels.length });
+    return successResponse({
+      labels,
+      total: labels.length,
+      packingPlan: {
+        boxCount: packingPlan.boxCount,
+        bicycleCount: packingPlan.bicycleCount,
+        stickerCount: packingPlan.stickerCount,
+        rowCount: packingPlan.rowCount,
+        skdBoxCount: packingPlan.skdBoxCount,
+        skdBicycleCount: packingPlan.skdBicycleCount,
+        skdSpecialBoxCount: packingPlan.skdSpecialBoxCount,
+        skdSpecialBicycleCount: packingPlan.skdSpecialBicycleCount,
+        ckdBoxCount: packingPlan.ckdBoxCount,
+        ckdBicycleCount: packingPlan.ckdBicycleCount,
+        packingSummary: packingPlan.packingSummary,
+        warnings: packingPlan.warnings,
+      },
+    });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     log.error("unit labels failed", { message: error instanceof Error ? error.message : String(error) });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import dynamic from "next/dynamic";
 import { ScanBarcode, Camera, X, Loader2 } from "lucide-react";
 import { playScanSound, unlockScanAudio } from "@/lib/scan-sound";
@@ -18,6 +18,10 @@ interface InlineBarcodeInputProps {
   autoFocus?: boolean;
   buttonLabel?: string;
   hideSubmitButton?: boolean;
+  /** When true, clicking the submit button while the input is empty opens the camera scanner instead of being disabled. */
+  emptySubmitOpensCamera?: boolean;
+  /** Incrementing this counter focuses the input (and opens camera if `openCameraOnTrigger` is true). */
+  focusTrigger?: number;
   continuous?: boolean;
   feedback?: "success" | "error" | null;
   onScan: (barcode: string) => boolean | void | Promise<boolean | void>;
@@ -36,6 +40,8 @@ export function InlineBarcodeInput({
   autoFocus = false,
   buttonLabel = "Add",
   hideSubmitButton = false,
+  emptySubmitOpensCamera = false,
+  focusTrigger,
   continuous = false,
   feedback = null,
   onScan,
@@ -46,6 +52,12 @@ export function InlineBarcodeInput({
   const [flash, setFlash] = useState<"success" | "error" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const lastScanRef = useRef<{ code: string; at: number } | null>(null);
+
+  useEffect(() => {
+    if (focusTrigger && focusTrigger > 0) {
+      inputRef.current?.focus();
+    }
+  }, [focusTrigger]);
 
   const submitCode = useCallback(
     async (raw: string) => {
@@ -82,6 +94,11 @@ export function InlineBarcodeInput({
         onSubmit={(e) => {
           e.preventDefault();
           unlockScanAudio();
+          if (!value.trim() && emptySubmitOpensCamera && !disabled && !loading) {
+            setCameraError("");
+            setCameraActive((prev) => !prev);
+            return;
+          }
           void submitCode(value);
         }}
         className="flex items-center gap-2"
@@ -109,7 +126,7 @@ export function InlineBarcodeInput({
         {!hideSubmitButton && (
           <button
             type="submit"
-            disabled={disabled || loading || !value.trim()}
+            disabled={disabled || loading || (!emptySubmitOpensCamera && !value.trim())}
             className="h-12 sm:h-11 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 cursor-pointer"
           >
             {loading ? (

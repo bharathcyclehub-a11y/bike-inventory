@@ -367,8 +367,9 @@ model Warehouse {
   inventoryUnits InventoryUnit[]
   assemblyTasks  AssemblyTask[]
   binMovements   BinMovementLog[]
-  approvalEvents ApprovalEvent[]
+  approvalEvents   ApprovalEvent[]
   tempStockEntries TempStockEntry[]
+  inboundShipments InboundShipment[] @relation("InboundReceivingWarehouse")
 
   // `code` is globally unique above, which already prevents a duplicate. This pair is kept
   // because the natural key of a warehouse is (site, code) and a future rename that relaxes
@@ -856,8 +857,9 @@ model TempStockEntry {
   enteredBy    User            @relation("TempStockEnteredBy", fields: [enteredById], references: [id])
   reviewedById String?         @map("reviewed_by_id")
   reviewedBy   User?           @relation("TempStockReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
-  reviewedAt   DateTime?       @map("reviewed_at")
-  createdAt    DateTime        @default(now()) @map("created_at")
+  reviewedAt      DateTime?       @map("reviewed_at")
+  approvedUnitIds String[]        @default([]) @map("approved_unit_ids")
+  createdAt       DateTime        @default(now()) @map("created_at")
   updatedAt    DateTime        @updatedAt @map("updated_at")
 
   @@index([warehouseId, status, createdAt])
@@ -2757,6 +2759,8 @@ model InboundShipment {
   // received stock is history and must not be deletable out from under it.
   categoryId           String?
   category             Category?             @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  warehouseId          String?               @map("warehouse_id")
+  warehouse            Warehouse?            @relation("InboundReceivingWarehouse", fields: [warehouseId], references: [id], onDelete: SetNull)
   totalAmount          Float
   totalItems           Int
   approvedAt           DateTime?
@@ -2809,6 +2813,7 @@ model InboundShipment {
   // that is a sequential scan while the merge holds its locks. P7 then filters receiving by
   // category on the same index.
   @@index([categoryId])
+  @@index([warehouseId])
   // The Requests page reads "raised, not approved, not sent back"
   // (api/approvals/pending/route.ts:80, R25, Q17). Both halves are `IS NULL`, which a btree
   // serves, and the pair is the selective one: `rejectedAt IS NULL` alone matches nearly every

@@ -5,7 +5,7 @@
 // there. Nothing about the form itself changed in that split.
 
 import { useState } from "react";
-import { signIn } from "next-auth/react";
+import { getSession, signIn } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import { LogIn } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -46,10 +46,21 @@ export function LoginForm({ redirectTo = "/" }: { redirectTo?: string }) {
         return;
       }
 
-      log.info("signed in", { redirectTo });
+      let finalTarget = redirectTo;
+      if (finalTarget === "/") {
+        const session = await getSession();
+        const roleKey = (session?.user as { roleKey?: string } | undefined)?.roleKey;
+        if (roleKey === "ADMIN") {
+          finalTarget = "/activity";
+        } else if (roleKey === "MECHANIC") {
+          finalTarget = "/assembly?tab=mine";
+        }
+      }
+
+      log.info("signed in", { redirectTo: finalTarget });
       // `replace`, not `push`: the login page must not sit in the history stack, or Back
       // returns to it after signing in.
-      router.replace(redirectTo);
+      router.replace(finalTarget);
       router.refresh();
       setLoading(false);
     } catch (err) {

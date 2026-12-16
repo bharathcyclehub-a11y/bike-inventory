@@ -29,6 +29,26 @@ export async function reviewTempStockEntry(
   }
 ) {
   const { id, action, reviewerId, quantity } = params;
+  const now = new Date();
+
+  // Atomically claim the PENDING entry inside this transaction to prevent duplicate approval/serials.
+  const claimed = await tx.tempStockEntry.updateMany({
+    where: { id, status: "PENDING" },
+    data: {
+      status: action === "reject" ? "REJECTED" : "APPROVED",
+      reviewedById: reviewerId,
+      reviewedAt: now,
+    },
+  });
+  if (claimed.count === 0) {
+    const existing = await tx.tempStockEntry.findUnique({
+      where: { id },
+      select: { status: true },
+    });
+    if (!existing) throw new Error("Temp stock entry not found");
+    throw new Error(`Entry is already ${existing.status.toLowerCase()}`);
+  }
+
   const entry = await tx.tempStockEntry.findUnique({
     where: { id },
     include: {
@@ -37,20 +57,9 @@ export async function reviewTempStockEntry(
     },
   });
   if (!entry) throw new Error("Temp stock entry not found");
-  if (entry.status !== "PENDING") {
-    throw new Error(`Entry is already ${entry.status.toLowerCase()}`);
-  }
 
   if (action === "reject") {
-    const updated = await tx.tempStockEntry.update({
-      where: { id },
-      data: {
-        status: "REJECTED",
-        reviewedById: reviewerId,
-        reviewedAt: new Date(),
-      },
-    });
-    return { updated, createdUnitIds: [] as string[] };
+    return { updated: entry, createdUnitIds: [] as string[] };
   }
 
   const qtyToAdd = quantity ?? entry.quantity;
@@ -97,9 +106,7 @@ export async function reviewTempStockEntry(
     where: { id },
     data: {
       quantity: qtyToAdd,
-      status: "APPROVED",
-      reviewedById: reviewerId,
-      reviewedAt: new Date(),
+      approvedUnitIds: synced.createdUnitIds,
     },
   });
 

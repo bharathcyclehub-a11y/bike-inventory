@@ -5,7 +5,7 @@ import { recordApprovalEvent } from "@/lib/approvals/events";
 import { notifyInboundApprovalRequested } from "@/lib/approvals/actions/inbound";
 import { preGenerateShipmentSerialUnits } from "@/lib/inward/serials";
 import { pushInboundShipmentToZoho, type PushInwardResult } from "@/lib/inward/zoho-push";
-import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
+import { canAccessStore, canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 
 export interface InwardLineInput {
   productName: string;
@@ -189,36 +189,44 @@ export async function createInwardShipmentWithSerials(input: CreateInwardShipmen
     if (!requestedWh) {
       throw new Error("Selected receiving warehouse was not found or is inactive.");
     }
-    if (!canAccessWarehouse(actorScope, requestedWh)) {
+    if (!canAccessWarehouse(actorScope, requestedWh) && !canAccessStore(actorScope, requestedWh.storeId)) {
       throw new Error(
         `Receiving warehouse ${requestedWh.name} is outside your assigned location scope.`
       );
     }
     targetWarehouse = requestedWh;
-  } else if (actorScope.warehouseIds.length > 0) {
+  } else if (actorScope.warehouseIds.length > 0 || actorStoreIds.length > 0) {
+    // Prefer an active GODOWN in the actor's assigned warehouse(s) first, then their store's GODOWN
+    // (so Accounts/Purchase staff seated at a Store Floor route inward goods to the Store's Godown).
     targetWarehouse =
-      (await prisma.warehouse.findFirst({
-        where: { isActive: true, id: { in: actorScope.warehouseIds }, kind: "GODOWN" },
-        select: { id: true, storeId: true, name: true },
-        orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
-      })) ??
-      (await prisma.warehouse.findFirst({
-        where: { isActive: true, id: { in: actorScope.warehouseIds } },
-        select: { id: true, storeId: true, name: true },
-        orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
-      }));
-  } else if (actorStoreIds.length > 0) {
-    targetWarehouse =
-      (await prisma.warehouse.findFirst({
-        where: { isActive: true, storeId: { in: actorStoreIds }, kind: "GODOWN" },
-        select: { id: true, storeId: true, name: true },
-        orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
-      })) ??
-      (await prisma.warehouse.findFirst({
-        where: { isActive: true, storeId: { in: actorStoreIds } },
-        select: { id: true, storeId: true, name: true },
-        orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
-      }));
+      (actorScope.warehouseIds.length > 0
+        ? await prisma.warehouse.findFirst({
+            where: { isActive: true, id: { in: actorScope.warehouseIds }, kind: "GODOWN" },
+            select: { id: true, storeId: true, name: true },
+            orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
+          })
+        : null) ??
+      (actorStoreIds.length > 0
+        ? await prisma.warehouse.findFirst({
+            where: { isActive: true, storeId: { in: actorStoreIds }, kind: "GODOWN" },
+            select: { id: true, storeId: true, name: true },
+            orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
+          })
+        : null) ??
+      (actorScope.warehouseIds.length > 0
+        ? await prisma.warehouse.findFirst({
+            where: { isActive: true, id: { in: actorScope.warehouseIds } },
+            select: { id: true, storeId: true, name: true },
+            orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
+          })
+        : null) ??
+      (actorStoreIds.length > 0
+        ? await prisma.warehouse.findFirst({
+            where: { isActive: true, storeId: { in: actorStoreIds } },
+            select: { id: true, storeId: true, name: true },
+            orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }, { name: "asc" }],
+          })
+        : null);
   } else {
     targetWarehouse =
       (await prisma.warehouse.findFirst({
@@ -269,6 +277,7 @@ export async function createInwardShipmentWithSerials(input: CreateInwardShipmen
           vendorId: vendor?.id ?? null,
           vendorBillId,
           categoryId: input.categoryId?.trim() || null,
+          warehouseId: targetWarehouse?.id ?? null,
           billNo: input.billNo.trim(),
           billImageUrl: input.billImageUrl || "",
           billPdfUrl: input.billPdfUrl || null,
@@ -333,6 +342,7 @@ export async function createInwardShipmentWithSerials(input: CreateInwardShipmen
         recordRef: created.shipmentNo,
         actorId: input.actor.id,
         approverId: null,
+        warehouseId: targetWarehouse?.id ?? null,
       });
 
       return { shipment: created, serialsGenerated: generatedCount };

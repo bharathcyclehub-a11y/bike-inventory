@@ -3,7 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { notifyInboundApprovalRequested } from "@/lib/approvals/actions/inbound";
 import { logActivity } from "@/lib/activity-log";
@@ -26,7 +26,10 @@ const log = createLogger("inbound:resubmit");
 export async function POST(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   try {
-    const user = await requireFeature("inbound", "edit");
+    const user = await requireAnyFeature([
+      { module: "inbound", action: "edit" },
+      { module: "inbound", action: "create" },
+    ]);
 
     const shipment = await prisma.inboundShipment.findUnique({
       where: { id },

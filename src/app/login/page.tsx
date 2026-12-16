@@ -39,10 +39,18 @@ export default async function LoginPage({
   // Only ever redirect to a path on this origin. A `callbackUrl` arrives from the middleware
   // as a query parameter, so an absolute URL there would be an open redirect — hand someone a
   // /login?callbackUrl=https://… link and a signed-in click lands them off-site.
+  const defaultHome =
+    user?.roleKey === "ADMIN"
+      ? "/activity"
+      : user?.roleKey === "MECHANIC"
+        ? "/assembly?tab=mine"
+        : "/";
   const safeTarget =
     callbackUrl && callbackUrl.startsWith("/") && !callbackUrl.startsWith("//")
-      ? callbackUrl
-      : "/";
+      ? callbackUrl === "/"
+        ? defaultHome
+        : callbackUrl
+      : defaultHome;
 
   if (user) redirect(safeTarget);
 

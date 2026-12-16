@@ -107,6 +107,16 @@ interface PutawayItemInfo {
   ruleLocked?: boolean;
 }
 
+interface ShipmentApprovalPolicy {
+  canApprove: boolean;
+  canReject: boolean;
+  restrictionCode: "NO_PERMISSION" | "SELF_APPROVAL" | "CROSS_WAREHOUSE" | "ALREADY_APPROVED" | "RETURNED" | null;
+  restrictionReason: string | null;
+  receivingWarehouse: { id: string; name: string; code: string; storeId: string } | null;
+  createdBy: { id: string; name: string; roleName: string | null };
+  eligibleApprovers: Array<{ id: string; name: string; roleName: string }>;
+}
+
 interface Shipment {
   id: string;
   shipmentNo: string;
@@ -119,8 +129,9 @@ interface Shipment {
   totalAmount: number;
   totalItems: number;
   approvedAt: string | null;
-  approvedBy: { name: string } | null;
+  approvedBy: { name: string; role?: { name: string } | null } | null;
   rejectedAt: string | null;
+  rejectedBy?: { name: string } | null;
   rejectionNote: string | null;
   resubmittedAt: string | null;
   deliveredAt: string | null;
@@ -134,7 +145,8 @@ interface Shipment {
   vehiclePhotoUrl: string | null;
   brand: { name: string };
   vendor: { id: string; name: string } | null;
-  createdBy: { name: string };
+  warehouse?: { id: string; name: string; code: string; storeId: string } | null;
+  createdBy: { name: string; role?: { name: string } | null };
   deliveredBy: { name: string } | null;
   putawayBy: { name: string } | null;
   putawayAt: string | null;
@@ -144,6 +156,7 @@ interface Shipment {
   preBookings: { id: string; customerName: string; customerPhone: string | null; status: string; productName: string }[];
   vendorBillId: string | null;
   vendorBill: { vendorId: string } | null;
+  approvalPolicy?: ShipmentApprovalPolicy;
 }
 
 function formatINR(n: number) {
@@ -197,6 +210,10 @@ export default function InwardDetailPage({
   const rejectDialogRef = useRef<HTMLDialogElement>(null);
   const issueDialogRef = useRef<HTMLDialogElement>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const approvingRef = useRef(false);
+  const receivingSectionRef = useRef<HTMLDivElement>(null);
+  const [correctionBillNo, setCorrectionBillNo] = useState("");
+  const [correctionNotes, setCorrectionNotes] = useState("");
 
   const [successMsg, setSuccessMsg] = useState<{ shipmentNo: string; deliveredCount: number } | null>(null);
   const [confirmation, setConfirmation] = useState<{
@@ -243,6 +260,8 @@ export default function InwardDetailPage({
         setActionError(shipRes.error);
       } else if (shipRes.data) {
         setShipment(shipRes.data);
+        setCorrectionBillNo(shipRes.data.billNo || "");
+        setCorrectionNotes(shipRes.data.notes || "");
       }
       if (binRes.data) {
         setBins(binRes.data);
@@ -275,6 +294,8 @@ export default function InwardDetailPage({
       setActionError(error);
     } else if (data) {
       setShipment(data);
+      setCorrectionBillNo(data.billNo || "");
+      setCorrectionNotes(data.notes || "");
     }
   };
 
@@ -316,50 +337,98 @@ export default function InwardDetailPage({
   }, [showDeleteConfirm]);
 
   const handleApprove = async () => {
+    if (approvingRef.current) return;
+    approvingRef.current = true;
     setApproveLoading(true);
-    const { data, error } = await apiTry<{ message?: string }>(`/api/inbound/${id}/approve`, {
-      method: "POST",
-      json: {},
-    });
-    setApproveLoading(false);
-    if (!data) {
-      setActionError(error || "Approval failed");
-      return;
+    try {
+      const { data, error } = await apiTry<{ message?: string }>(`/api/inbound/${id}/approve`, {
+        method: "POST",
+        json: {},
+      });
+      if (!data) {
+        setActionError(error || "Approval failed");
+        return;
+      }
+      setActionError("");
+      await refreshShipment();
+    } finally {
+      approvingRef.current = false;
+      setApproveLoading(false);
     }
-    setActionError("");
-    await refreshShipment();
   };
 
   const handleReject = async () => {
+    if (approvingRef.current) return;
+    approvingRef.current = true;
     setApproveLoading(true);
-    const { data, error } = await apiTry<{ message?: string }>(`/api/inbound/${id}/reject`, {
-      method: "POST",
-      json: { rejectionNote: rejectNote.trim() },
-    });
-    setApproveLoading(false);
-    if (!data) {
-      setActionError(error || "Could not send back");
-      return;
+    try {
+      const { data, error } = await apiTry<{ message?: string }>(`/api/inbound/${id}/reject`, {
+        method: "POST",
+        json: { rejectionNote: rejectNote.trim() },
+      });
+      if (!data) {
+        setActionError(error || "Could not send back");
+        return;
+      }
+      setActionError("");
+      setShowReject(false);
+      setRejectNote("");
+      await refreshShipment();
+    } finally {
+      approvingRef.current = false;
+      setApproveLoading(false);
     }
-    setActionError("");
-    setShowReject(false);
-    setRejectNote("");
-    await refreshShipment();
   };
 
   const handleResubmit = async () => {
+    if (approvingRef.current) return;
+    approvingRef.current = true;
     setApproveLoading(true);
-    const { data, error } = await apiTry<{ message?: string }>(`/api/inbound/${id}/resubmit`, {
-      method: "POST",
-      json: {},
-    });
-    setApproveLoading(false);
-    if (!data) {
-      setActionError(error || "Could not resubmit");
-      return;
+    try {
+      if (
+        shipment &&
+        (correctionBillNo.trim() !== shipment.billNo ||
+          (correctionNotes.trim() || null) !== (shipment.notes || null))
+      ) {
+        const saveRes = await apiTry(`/api/inbound/${id}`, {
+          method: "PUT",
+          json: {
+            updateCorrection: {
+              billNo: correctionBillNo.trim() || shipment.billNo,
+              notes: correctionNotes.trim(),
+            },
+          },
+        });
+        if (saveRes.error) {
+          setActionError(saveRes.error);
+          return;
+        }
+      }
+      const { data, error } = await apiTry<{ message?: string }>(`/api/inbound/${id}/resubmit`, {
+        method: "POST",
+        json: {},
+      });
+      if (!data) {
+        setActionError(error || "Could not resubmit");
+        return;
+      }
+      setActionError("");
+      await refreshShipment();
+    } finally {
+      approvingRef.current = false;
+      setApproveLoading(false);
     }
-    setActionError("");
-    await refreshShipment();
+  };
+
+  const handleStartReceiving = () => {
+    const container = receivingSectionRef.current;
+    if (container) {
+      container.scrollIntoView({ behavior: "smooth", block: "start" });
+      const input = container.querySelector<HTMLInputElement>("input[type='text'], input:not([type='hidden'])");
+      if (input) {
+        setTimeout(() => input.focus(), 180);
+      }
+    }
   };
 
   async function handleConfirmPacking() {
@@ -799,13 +868,16 @@ export default function InwardDetailPage({
 
       {/* Sent Back / Reject Resubmit Banner (Creator / Manager) */}
       {isReturned && (
-        <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 space-y-2">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <p className="text-xs font-bold text-red-900">Sent Back for Correction</p>
-              <p className="text-xs text-red-700 mt-0.5">{shipment.rejectionNote || "Fix the invoice details and resubmit."}</p>
+        <div className="rounded-2xl border border-red-200 bg-red-50/90 p-3.5 sm:p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+            <div className="space-y-0.5">
+              <p className="text-xs font-bold text-red-900">
+                Sent Back for Correction
+                {shipment.rejectedBy?.name ? ` by ${shipment.rejectedBy.name}` : ""}
+              </p>
+              <p className="text-xs text-red-800">{shipment.rejectionNote || "Fix the invoice details and resubmit."}</p>
             </div>
-            {canIntake && (
+            {(canIntake || canDeliver) && (
               <Button
                 type="button"
                 size="sm"
@@ -813,57 +885,149 @@ export default function InwardDetailPage({
                 disabled={approveLoading}
                 className="min-h-[38px] bg-red-700 hover:bg-red-800 text-white text-xs font-semibold shrink-0"
               >
-                {approveLoading ? "Working…" : "Fixed — Resubmit"}
+                {approveLoading ? "Submitting…" : "Save & Resubmit"}
               </Button>
             )}
           </div>
-        </div>
-      )}
-
-      {/* Approval Gate Card */}
-      {!isApproved && !isReturned && shipment.status !== "DELIVERED" && (
-        <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-            <span className="h-8 w-8 rounded-lg bg-amber-100 border border-amber-200 text-amber-800 inline-flex items-center justify-center shrink-0">
-              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-            </span>
-            <div className="min-w-0">
-              <h2 className="text-sm font-bold text-slate-900">Pending Manager Approval</h2>
-              <p className="text-xs text-slate-600">
-                Entered by <strong className="font-semibold text-slate-800">{shipment.createdBy.name}</strong> · Approve to unlock arrival scanning &amp; bin putaway
-              </p>
-            </div>
-          </div>
-          {canApproveInward && (
-            <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => void handleApprove()}
-                disabled={approveLoading}
-                className="min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                {approveLoading ? "Approving…" : "Approve"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowReject(true);
-                  setRejectNote("");
-                }}
-                disabled={approveLoading}
-                className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
-              >
-                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Send Back
-              </button>
+          {(canIntake || canDeliver) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-red-200/70">
+              <div>
+                <label className="block text-[11px] font-semibold text-red-900 mb-1">Bill / Invoice No</label>
+                <input
+                  type="text"
+                  value={correctionBillNo}
+                  onChange={(e) => setCorrectionBillNo(e.target.value)}
+                  className="h-9 w-full rounded-lg border border-red-200 bg-white px-2.5 text-xs font-mono text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-red-900 mb-1">Correction Note</label>
+                <input
+                  type="text"
+                  value={correctionNotes}
+                  onChange={(e) => setCorrectionNotes(e.target.value)}
+                  placeholder="Describe what was corrected…"
+                  className="h-9 w-full rounded-lg border border-red-200 bg-white px-2.5 text-xs text-slate-900"
+                />
+              </div>
             </div>
           )}
         </div>
       )}
 
+      {/* Approval Gate Card */}
+      {!isApproved && !isReturned && shipment.status !== "DELIVERED" && (() => {
+        const policy = shipment.approvalPolicy;
+        const viewerAuthorized = policy ? policy.canApprove : canApproveInward;
+        const creatorRoleLabel = policy?.createdBy?.roleName || shipment.createdBy.role?.name || null;
+        const receivingWhName = policy?.receivingWarehouse?.name || shipment.warehouse?.name || null;
+        const approverSummary =
+          policy && policy.eligibleApprovers.length > 0
+            ? policy.eligibleApprovers.map((a) => `${a.name} (${a.roleName})`).join(", ")
+            : receivingWhName
+              ? `Warehouse Manager (${receivingWhName}) or Administrator`
+              : "Authorized Warehouse Manager or Administrator";
+
+        return (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <span className="h-8 w-8 rounded-lg bg-amber-100 border border-amber-200 text-amber-800 inline-flex items-center justify-center shrink-0 mt-0.5">
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-bold text-slate-900">Pending Warehouse Approval</h2>
+                  {receivingWhName && (
+                    <span className="inline-flex items-center rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-800">
+                      {receivingWhName}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-700">
+                  Entered by{" "}
+                  <strong className="font-semibold text-slate-900">
+                    {shipment.createdBy.name}
+                    {creatorRoleLabel ? ` (${creatorRoleLabel})` : ""}
+                  </strong>
+                  {" · "}Can be approved by:{" "}
+                  <strong className="font-semibold text-slate-900">{approverSummary}</strong>
+                </p>
+                {!viewerAuthorized && policy?.restrictionReason && (
+                  <p className="text-xs font-medium text-amber-900 bg-amber-100/80 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                    {policy.restrictionReason}
+                  </p>
+                )}
+              </div>
+            </div>
+            {viewerAuthorized && (
+              <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleApprove()}
+                  disabled={approveLoading}
+                  className="min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  {approveLoading ? "Approving…" : "Approve"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowReject(true);
+                    setRejectNote("");
+                  }}
+                  disabled={approveLoading}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+                >
+                  <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Send Back
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Approved & Ready for Receiving Action Card */}
+      {isApproved && shipment.status !== "DELIVERED" && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <span className="h-8 w-8 rounded-lg bg-emerald-100 border border-emerald-200 text-emerald-800 inline-flex items-center justify-center shrink-0">
+              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900">
+                Approved for Receiving
+                {(shipment.approvalPolicy?.receivingWarehouse?.name || shipment.warehouse?.name)
+                  ? ` · ${shipment.approvalPolicy?.receivingWarehouse?.name || shipment.warehouse?.name}`
+                  : ""}
+              </h2>
+              <p className="text-xs text-slate-600">
+                Entered by <strong className="font-semibold text-slate-800">{shipment.createdBy.name}</strong>
+                {shipment.approvedBy?.name ? (
+                  <>
+                    {" · "}Approved by <strong className="font-semibold text-emerald-900">{shipment.approvedBy.name}</strong>
+                    {shipment.approvedAt ? ` (${formatDateTime(shipment.approvedAt)})` : ""}
+                  </>
+                ) : null}
+              </p>
+            </div>
+          </div>
+          {canDeliver && (
+            <button
+              type="button"
+              onClick={handleStartReceiving}
+              className="min-h-[40px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer focus-ring"
+            >
+              <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{expectedUnitsCount > 0 ? "Scan & Put Away" : "Start Receiving"}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main Content Stack */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+      <div ref={receivingSectionRef} className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
         <div className="lg:col-span-8 space-y-3">
           {/* Physical Arrival Barcode Scanner Bar (Receiver / Approved only) */}
           {canDeliver && isApproved && shipment.status !== "DELIVERED" && expectedUnitsCount > 0 && (

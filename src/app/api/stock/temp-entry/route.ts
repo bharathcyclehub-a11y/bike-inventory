@@ -6,7 +6,6 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
-import { LIVE_UNIT_STATUSES } from "@/lib/units";
 import { reviewTempStockEntry, userCanReviewTempStock } from "@/lib/stock/temp-entry";
 import { canAccessWarehouse, getUserSiteScope, scopedStoreIds, type SiteScopeSource } from "@/lib/site-scope";
 
@@ -144,42 +143,10 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
-    // Attach minted live unit IDs to approved rows so "Print Label" opens exact 1-label stickers.
-    const approvedEntries = entries.filter((e) => e.status === "APPROVED");
-    const unitIdsByEntryId = new Map<string, string[]>();
-    if (approvedEntries.length > 0) {
-      const prodIds = [...new Set(approvedEntries.map((e) => e.product.id))];
-      const binIds = [...new Set(approvedEntries.map((e) => e.bin.id))];
-      const liveUnits = await prisma.inventoryUnit.findMany({
-        where: {
-          warehouseId,
-          productId: { in: prodIds },
-          binId: { in: binIds },
-          status: { in: LIVE_UNIT_STATUSES },
-        },
-        select: { id: true, productId: true, binId: true, createdAt: true },
-        orderBy: { createdAt: "desc" },
-      });
-      const usedUnitIds = new Set<string>();
-      for (const e of approvedEntries) {
-        const refTime = (e.reviewedAt ?? e.createdAt).getTime();
-        const candidates = liveUnits.filter(
-          (u) => u.productId === e.product.id && u.binId === e.bin.id && !usedUnitIds.has(u.id)
-        );
-        // Prefer units created close to approval time, falling back to newest in that bin.
-        candidates.sort(
-          (a, b) =>
-            Math.abs(a.createdAt.getTime() - refTime) - Math.abs(b.createdAt.getTime() - refTime)
-        );
-        const picked = candidates.slice(0, e.quantity).map((u) => u.id);
-        picked.forEach((id) => usedUnitIds.add(id));
-        unitIdsByEntryId.set(e.id, picked);
-      }
-    }
-
+    // Return exact persisted approvedUnitIds so printing never pulls unrelated units from the same bin.
     const enrichedEntries = entries.map((e) => ({
       ...e,
-      unitIds: unitIdsByEntryId.get(e.id) ?? [],
+      unitIds: e.status === "APPROVED" ? e.approvedUnitIds : [],
     }));
 
     const canApprove = canEditTemp || canEditStock || canApproveAudit;
@@ -359,7 +326,7 @@ export async function PATCH(req: NextRequest) {
           createdUnitIds,
         };
       },
-      { timeout: 30_000 }
+      { timeout: 60_000, maxWait: 10_000 }
     );
 
     return successResponse(result);

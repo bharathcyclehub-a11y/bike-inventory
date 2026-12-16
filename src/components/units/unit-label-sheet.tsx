@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { Check, CheckCircle2, Download, MousePointerClick, Printer, QrCode, RefreshCw, Search, Settings, Usb, X } from "lucide-react";
+import { AlertTriangle, Check, Download, Lock, Printer, QrCode, RefreshCw, Search, Settings, Usb, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isWebUsbSupported, printViaUsbOtg } from "@/lib/barcode/tspl-usb-otg";
 import { apiTry } from "@/lib/api-client";
@@ -15,7 +15,7 @@ import {
 } from "@/lib/settings/cycle-labels-types";
 import { formatCycleStickerTitle } from "@/lib/units/cycle-label-title";
 import {
-  buildPairedLabelSequence,
+  computeMixedPackingPlan,
   type PackingAssemblyType,
   type CyclesPerBox,
 } from "@/lib/packing";
@@ -59,9 +59,8 @@ export interface UnitLabel {
   cyclesPerBox?: CyclesPerBox;
   isSpecialPacking?: boolean;
   packingLabel?: string;
+  packingIssues?: string[];
 }
-
-type LabelLayoutMode = "packing" | "single" | "pair_2x";
 
 interface UnitLabelSheetProps {
   unitIds?: string[];
@@ -142,9 +141,7 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
   const [customMode, setCustomMode] = useState(false);
   const [selectedUnitIds, setSelectedUnitIds] = useState<Set<string>>(() => new Set());
   const [viewSelectedOnly, setViewSelectedOnly] = useState(false);
-  const [layoutMode, setLayoutMode] = useState<LabelLayoutMode>(
-    defaultCopies === 1 ? "single" : "packing"
-  );
+  const [replacementMode, setReplacementMode] = useState<boolean>(defaultCopies === 1);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = useRef(false);
 
@@ -251,55 +248,26 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
     setViewSelectedOnly(false);
   }
 
-  function clearAllUnits() {
-    setCustomMode(true);
-    setSelectedUnitIds(new Set());
-    setViewSelectedOnly(false);
-  }
+  // Build 2-across sticker sequence using shared backend-locked BCH SKD/CKD packing rules:
+  // - Automatic (default): SKD (1/box) -> [A | A], CKD or 2/box SKD -> [A | B] / [A | B] grouped per SKU
+  // - Explicit replacementMode: 1x individual replacement sticker [A]
+  const packingPlan = useMemo(
+    () =>
+      computeMixedPackingPlan(
+        filteredLabels,
+        (label) => ({
+          sku: label.sku,
+          packingType: label.packingType === "CKD" ? "CKD" : "SKD",
+          cyclesPerBox: label.cyclesPerBox === 2 ? 2 : 1,
+          packingLabel: label.packingLabel,
+          warning: label.packingIssues?.length ? label.packingIssues.join("; ") : null,
+        }),
+        { singleReplacement: replacementMode }
+      ),
+    [filteredLabels, replacementMode]
+  );
 
-  // Build 2-across sticker sequence using shared BCH SKD/CKD packing rules:
-  // - "packing": SKD (1/box) -> [A | A], CKD or 2/box special SKD -> [A | B] / [A | B]
-  // - "single":  1x individual replacement sticker [A]
-  // - "pair_2x": force [A | A] per cycle
-  const expandedLabels = useMemo(() => {
-    if (layoutMode === "single") return filteredLabels;
-    if (layoutMode === "pair_2x") {
-      return buildPairedLabelSequence(filteredLabels, () => ({ cyclesPerBox: 1 }));
-    }
-    return buildPairedLabelSequence(filteredLabels, (label) => ({
-      cyclesPerBox: label.cyclesPerBox === 2 ? 2 : 1,
-    }));
-  }, [filteredLabels, layoutMode]);
-
-  const packingStats = useMemo(() => {
-    const types = new Set<string>();
-    let boxCount = 0;
-    let twoBoxPending = 0;
-    for (const l of filteredLabels) {
-      const cpb: CyclesPerBox = l.cyclesPerBox === 2 ? 2 : 1;
-      const pType: PackingAssemblyType = l.packingType === "CKD" ? "CKD" : "SKD";
-      types.add(
-        l.packingLabel ||
-          (pType === "SKD" && cpb === 2 ? "SKD · 2/Box" : pType === "CKD" ? "CKD · 2/Box" : "SKD · 1/Box")
-      );
-      if (cpb === 2) {
-        twoBoxPending += 1;
-        if (twoBoxPending === 2) {
-          boxCount += 1;
-          twoBoxPending = 0;
-        }
-      } else {
-        boxCount += 1;
-      }
-    }
-    if (twoBoxPending > 0) boxCount += 1;
-    return {
-      packingSummary: types.size > 0 ? [...types].join(" + ") : "SKD · 1/Box",
-      boxCount,
-      bicycleCount: filteredLabels.length,
-      labelCount: expandedLabels.length,
-    };
-  }, [filteredLabels, expandedLabels.length]);
+  const expandedLabels = packingPlan.sequence;
 
   const format = "roll_40x30_2ac" as CycleLabelFormat;
 
@@ -1101,25 +1069,14 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
           <span className="hidden sm:inline">Settings</span>
         </Link>
         {!onClose && (
-          <>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void handleDownloadPdf()}
-              disabled={loading || expandedLabels.length === 0 || downloadingPdf}
-              className="h-9 gap-1.5 text-xs font-semibold"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {pdfLabel}
-            </Button>
-            <Button
-              size="sm"
-              onClick={handlePrint}
-              disabled={loading || expandedLabels.length === 0}
-              className="h-9 gap-1.5 bg-slate-900 text-xs text-white hover:bg-slate-800"
-            >
-              <Printer className="h-3.5 w-3.5" aria-hidden="true" /> {printLabel}
-            </Button>
-          </>
+          <Button
+            size="sm"
+            onClick={handlePrint}
+            disabled={loading || expandedLabels.length === 0}
+            className="h-9 gap-1.5 bg-slate-900 text-xs text-white hover:bg-slate-800"
+          >
+            <Printer className="h-3.5 w-3.5" aria-hidden="true" /> {printLabel}
+          </Button>
         )}
         {onClose && (
           <button
@@ -1177,148 +1134,103 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
           </span>
         )}
 
-        <div
-          role="group"
-          aria-label="Packing print layout"
-          className="grid grid-cols-3 sm:inline-flex gap-1 rounded-lg border border-slate-200 bg-slate-200/70 p-0.5"
-        >
-          {(
-            [
-              { value: "packing" as LabelLayoutMode, short: "SKD/CKD", full: "SKD / CKD Rule" },
-              { value: "pair_2x" as LabelLayoutMode, short: "2× [A|A]", full: "2× [A | A]" },
-              { value: "single" as LabelLayoutMode, short: "1× Repl.", full: "1× Replacement" },
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setLayoutMode(opt.value)}
-              className={`min-h-[32px] rounded-md px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer ${
-                layoutMode === opt.value
-                  ? "bg-white text-slate-900 shadow-2xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {!replacementMode ? (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold text-emerald-800"
+              title="Packing rules are locked to backend Product Master and confirmed inward packaging"
             >
-              <span className="sm:hidden">{opt.short}</span>
-              <span className="hidden sm:inline">{opt.full}</span>
-            </button>
-          ))}
+              <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Automatic Packing Rules</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold text-amber-800">
+              <span>1× Replacement Sticker Mode</span>
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setReplacementMode((v) => !v)}
+            className={`min-h-[32px] rounded-lg border px-2.5 text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer ${
+              replacementMode
+                ? "border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                : "border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+            }`}
+          >
+            {replacementMode ? "Use Automatic Packing Rules" : "Print Replacement Sticker"}
+          </button>
         </div>
       </div>
 
-      {/* Highlighted Packing Type, Box Count, Bicycle Qty & Label Count */}
+      {/* Highlighted Packing Type, Box Count, Bicycle Qty, Stickers & Print Rows */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-[#185ad8]">
-            {packingStats.packingSummary}
+            {packingPlan.packingSummary}
           </span>
           <span className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-800 tabular-nums">
-            {packingStats.boxCount} Box{packingStats.boxCount === 1 ? "" : "es"} · {packingStats.bicycleCount} Bicycle{packingStats.bicycleCount === 1 ? "" : "s"} · {packingStats.labelCount} Label{packingStats.labelCount === 1 ? "" : "s"}
+            {packingPlan.boxCount} Box{packingPlan.boxCount === 1 ? "" : "es"} · {packingPlan.bicycleCount} Bicycle{packingPlan.bicycleCount === 1 ? "" : "s"} · {packingPlan.stickerCount} Sticker{packingPlan.stickerCount === 1 ? "" : "s"} · {packingPlan.rowCount} Print Row{packingPlan.rowCount === 1 ? "" : "s"}
           </span>
         </div>
-        <div
-          className={`inline-flex flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
-            expandedLabels.length === 0
-              ? "border-slate-200 bg-white text-slate-600"
-              : expandedLabels.length % 2 === 0
-                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                : "border-amber-200 bg-amber-50 text-amber-800"
-          }`}
-        >
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span className="font-semibold">
-            {expandedLabels.length === 0
-              ? "0 stickers selected — click any sticker card or serial below"
-              : expandedLabels.length % 2 === 0
-                ? `Zero waste · ${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"} (${expandedLabels.length} stickers)`
-                : `${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"} (1 blank slot — individual replacement)`}
-          </span>
-        </div>
+        {customMode && filteredLabels.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setViewSelectedOnly((v) => !v)}
+            className={`h-7 rounded-md border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+              viewSelectedOnly
+                ? "bg-emerald-700 border-emerald-700 text-white"
+                : "bg-white border-slate-200 text-slate-700 hover:bg-slate-100"
+            }`}
+          >
+            {viewSelectedOnly
+              ? `Showing Print Layout (${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"})`
+              : `Preview Print Layout (${filteredLabels.length})`}
+          </button>
+        )}
       </div>
 
-      {/* Multi-Select Custom Sticker Bar (click multiple serial chips OR click sticker cards directly!) */}
+      {/* Compact Serial Filter Chips */}
       {searchedLabels.length > 1 && (
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                onClick={selectAllUnits}
-                className={`h-7 rounded-md border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                  !customMode
-                    ? "bg-slate-900 border-slate-900 text-white"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-100"
-                }`}
-              >
-                All ({searchedLabels.length})
-              </button>
-              <button
-                type="button"
-                onClick={clearAllUnits}
-                className={`h-7 rounded-md border px-2.5 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                  customMode
-                    ? "bg-[#185ad8] border-[#185ad8] text-white"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-100"
-                }`}
-              >
-                <MousePointerClick className="h-3 w-3" aria-hidden="true" />
-                <span>
-                  {customMode
-                    ? `Custom Pick (${filteredLabels.length} chosen · Clear)`
-                    : "Pick Custom Stickers"}
-                </span>
-              </button>
-              {customMode && filteredLabels.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setViewSelectedOnly((v) => !v)}
-                  className={`h-7 rounded-md border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                    viewSelectedOnly
-                      ? "bg-emerald-700 border-emerald-700 text-white"
-                      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-100"
-                  }`}
-                >
-                  {viewSelectedOnly
-                    ? `Showing Print Layout (${rowPairs.length} row${rowPairs.length === 1 ? "" : "s"})`
-                    : `Preview Print Layout (${filteredLabels.length})`}
-                </button>
-              )}
-            </div>
-            <span className="text-[11px] text-slate-500 hidden sm:inline">
-              Tip: Click any sticker card below to toggle it
-            </span>
-          </div>
-
-          <div
-            role="group"
-            aria-label="Toggle custom bicycle serials to print"
-            className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide"
+        <div
+          role="group"
+          aria-label="Filter or pick bicycle serials to print"
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide"
+        >
+          <button
+            type="button"
+            onClick={selectAllUnits}
+            className={`shrink-0 h-7 rounded-md border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+              !customMode
+                ? "bg-slate-900 border-slate-900 text-white"
+                : "bg-white border-slate-200 text-slate-700 hover:bg-slate-100"
+            }`}
           >
-            {searchedLabels.slice(0, 40).map((u) => {
-              const active = customMode && selectedUnitIds.has(u.id);
-              return (
-                <button
-                  key={u.id}
-                  type="button"
-                  onClick={() => toggleCustomUnit(u.id)}
-                  title={`${u.unitCode} · ${u.productName}`}
-                  className={`shrink-0 h-7 rounded-md border px-2 font-mono text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                    active
-                      ? "bg-[#185ad8] border-[#185ad8] text-white"
-                      : "bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-100"
-                  }`}
-                >
-                  {active && <Check className="h-3 w-3 stroke-[2.5]" aria-hidden="true" />}
-                  <span>{u.unitCode}</span>
-                </button>
-              );
-            })}
-            {searchedLabels.length > 40 && (
-              <span className="shrink-0 text-[11px] text-slate-400 px-1">
-                +{searchedLabels.length - 40} more (click cards below or search)
-              </span>
-            )}
-          </div>
+            All ({searchedLabels.length})
+          </button>
+          {searchedLabels.slice(0, 40).map((u) => {
+            const active = customMode && selectedUnitIds.has(u.id);
+            return (
+              <button
+                key={u.id}
+                type="button"
+                onClick={() => toggleCustomUnit(u.id)}
+                title={`${u.unitCode} · ${u.productName}`}
+                className={`shrink-0 h-7 rounded-md border px-2 font-mono text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[#185ad8] border-[#185ad8] text-white"
+                    : "bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-100"
+                }`}
+              >
+                {active && <Check className="h-3 w-3 stroke-[2.5]" aria-hidden="true" />}
+                <span>{u.unitCode}</span>
+              </button>
+            );
+          })}
+          {searchedLabels.length > 40 && (
+            <span className="shrink-0 text-[11px] text-slate-400 px-1">
+              +{searchedLabels.length - 40} more
+            </span>
+          )}
         </div>
       )}
     </div>
@@ -1326,6 +1238,15 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
 
   const previewCanvas = (
     <div className="flex-1 overflow-y-auto bg-slate-100/80 px-3 sm:px-5 py-3.5 space-y-3">
+      {packingPlan.warnings.length > 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900 flex items-start gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" aria-hidden="true" />
+          <div>
+            <span className="font-semibold">Packaging config warning: </span>
+            {packingPlan.warnings.map((w) => `${w.sku}: ${w.message}`).join(" · ")}
+          </div>
+        </div>
+      )}
       {warning && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
           {warning}
@@ -1450,43 +1371,16 @@ export function UnitLabelSheet(props: UnitLabelSheetProps) {
           <p className="text-[11px] text-slate-500 font-mono truncate">
             Printer: <strong className="text-slate-800">Cycle Label (40x30)</strong> · Margins: None · Scale: 100%
           </p>
-          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => void handleDownloadPdf()}
-              disabled={loading || expandedLabels.length === 0 || downloadingPdf}
-              className="min-h-[42px] sm:min-h-[38px] gap-1.5 text-xs font-semibold justify-center"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              {pdfLabel}
-            </Button>
-            {usbSupported && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => void handleUsbOtgPrint()}
-                disabled={loading || expandedLabels.length === 0 || printingUsb}
-                className="min-h-[42px] sm:min-h-[38px] gap-1.5 text-xs font-semibold justify-center"
-                title="Direct TVS LP 46 Neo thermal print via Android USB OTG"
-              >
-                <Usb className="h-4 w-4" aria-hidden="true" />
-                {printingUsb ? "Sending…" : "USB OTG"}
-              </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              onClick={handlePrint}
-              disabled={loading || expandedLabels.length === 0}
-              className="min-h-[42px] sm:min-h-[38px] gap-1.5 bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white justify-center"
-            >
-              <Printer className="h-4 w-4" aria-hidden="true" />
-              {printLabel}
-            </Button>
-          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={handlePrint}
+            disabled={loading || expandedLabels.length === 0}
+            className="min-h-[42px] sm:min-h-[38px] gap-1.5 bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white justify-center"
+          >
+            <Printer className="h-4 w-4" aria-hidden="true" />
+            {printLabel}
+          </Button>
         </div>
       </div>
     </dialog>

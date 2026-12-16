@@ -125,8 +125,8 @@ function AssemblyScreen() {
     mine: mayMine && (!isSupervisor || activeTask !== null),
     "store-staff": isStoreStaff,
     performance: isAdmin,
-    labels: can("barcode", "view"),
-    "no-assembly": can("assembly", "view"),
+    labels: (isSupervisor || isStoreStaff) && can("barcode", "view"),
+    "no-assembly": (isSupervisor || isStoreStaff) && can("assembly", "view"),
   };
 
   // ── Which tab (R1, R2) ────────────────────────────────────────────────────────────────

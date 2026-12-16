@@ -39,6 +39,7 @@ interface RequestBody {
   pushToZoho?: boolean;
   createInward?: boolean;
   categoryId?: string | null;
+  warehouseId?: string | null;
   fileBase64?: string | null;
   fileName?: string | null;
 }
@@ -63,6 +64,7 @@ export async function POST(req: NextRequest) {
       pushToZoho = true,
       createInward = false,
       categoryId = null,
+      warehouseId = null,
       fileBase64,
       fileName,
     } = body;
@@ -263,6 +265,7 @@ export async function POST(req: NextRequest) {
       const { shipment, serialsGenerated, pushResult } = await createInwardShipmentWithSerials({
         vendorId: vendor.id,
         categoryId,
+        warehouseId,
         billNo: invoiceNumber.trim(),
         billDate: invoiceDate,
         dueDate: dueDate || null,
@@ -281,7 +284,13 @@ export async function POST(req: NextRequest) {
           amount: li.total ?? li.rate * li.quantity,
           hsn: li.hsn || null,
         })),
-        actor: { id: user.id, name: user.name },
+        actor: {
+          id: user.id,
+          name: user.name,
+          storeIds: user.storeIds,
+          warehouseIds: user.warehouseIds,
+          warehouseStoreIds: user.warehouseStoreIds,
+        },
       });
 
       return successResponse(

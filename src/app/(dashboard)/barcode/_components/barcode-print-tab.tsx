@@ -26,6 +26,7 @@ import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 import { loadTemplate, formatFieldValue } from "@/lib/label-template";
 import {
+  computeMixedPackingPlan,
   resolveProductPacking,
   type PackingAssemblyType,
   type CyclesPerBox,
@@ -364,13 +365,7 @@ export function BarcodePrintTab() {
   const skuQueueItems = useMemo(() => queue.filter((q) => q.kind !== "UNIT"), [queue]);
 
   const queuePackingSummary = useMemo(() => {
-    const typeSet = new Set<string>();
-    let boxCount = 0;
-    let twoBoxPending = 0;
-    let unitStickers = 0;
-    let unitCycles = 0;
-
-    for (const item of unitQueueItems) {
+    const expandedUnitCycles = unitQueueItems.flatMap((item) => {
       const resolved = resolveProductPacking({
         packingType: item.packingType,
         cyclesPerBox: item.cyclesPerBox,
@@ -378,29 +373,24 @@ export function BarcodePrintTab() {
         sku: item.sku,
         brandName: item.brandName,
       });
-      typeSet.add(item.packingLabel ?? resolved.shortLabel);
-      unitCycles += item.copies;
-      unitStickers += item.copies * (singleReplacement ? 1 : 2);
-      for (let i = 0; i < item.copies; i += 1) {
-        if (resolved.cyclesPerBox === 2) {
-          twoBoxPending += 1;
-          if (twoBoxPending === 2) {
-            boxCount += 1;
-            twoBoxPending = 0;
-          }
-        } else {
-          boxCount += 1;
-        }
-      }
-    }
-    if (twoBoxPending > 0) boxCount += 1;
-
+      return Array.from({ length: item.copies }, () => ({
+        sku: item.sku,
+        packingType: resolved.packingType,
+        cyclesPerBox: resolved.cyclesPerBox,
+        packingLabel: item.packingLabel ?? resolved.shortLabel,
+      }));
+    });
+    const plan = computeMixedPackingPlan(
+      expandedUnitCycles,
+      (u) => u,
+      { singleReplacement }
+    );
     const skuStickers = skuQueueItems.reduce((sum, q) => sum + q.copies, 0);
     return {
-      packingTypes: typeSet.size > 0 ? [...typeSet].join(" + ") : null,
-      boxCount,
-      bicycleCount: unitCycles,
-      totalStickers: unitStickers + skuStickers,
+      packingTypes: unitQueueItems.length > 0 ? plan.packingSummary : null,
+      boxCount: plan.boxCount,
+      bicycleCount: plan.bicycleCount,
+      totalStickers: plan.stickerCount + skuStickers,
     };
   }, [unitQueueItems, skuQueueItems, singleReplacement]);
 

@@ -1,14 +1,14 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { AlertTriangle, Bike, CheckCircle, CheckCircle2, MapPin, Pause, Play, QrCode } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
+import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
-import { assemblyLevelLabel } from "@/lib/assembly-level";
+import { ASSEMBLY_LEVELS, assemblyLevelLabel, type AssemblyLevelValue } from "@/lib/assembly-level";
 import { toISTDateString } from "@/lib/deliveries/slots";
 import { HoldIssueChip, LevelChip, StarChip } from "./chips";
 import { CompleteModal } from "./complete-modal";
@@ -43,42 +43,86 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
       toISTDateString(new Date(t.completedAt!)) === todayIst
   );
 
-  const [scanCode, setScanCode] = useState("");
   const [scanError, setScanError] = useState("");
   const [scanPromptCode, setScanPromptCode] = useState<string | null>(null);
+  const [focusTrigger, setFocusTrigger] = useState(0);
+  const [levelPrompt, setLevelPrompt] = useState<{
+    scannedCode: string;
+    suggestedLevel: AssemblyLevelValue;
+    unitCode: string;
+    productName: string;
+  } | null>(null);
   const [showHold, setShowHold] = useState(false);
   const [showComplete, setShowComplete] = useState(false);
   const [busy, setBusy] = useState(false);
-  const scanInputRef = useRef<HTMLInputElement>(null);
 
-  async function handleBarcodeScan(e: React.FormEvent) {
-    e.preventDefault();
-    const code = scanCode.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
-    if (!code) return;
+  async function handleSelfStart(code: string, level?: AssemblyLevelValue): Promise<boolean> {
+    setBusy(true);
+    const { data, error } = await apiTry<{
+      started?: boolean;
+      needsLevel?: boolean;
+      scannedCode?: string;
+      suggestedLevel?: AssemblyLevelValue;
+      unitCode?: string;
+      productName?: string;
+      unit?: { id: string; unitCode: string; productName: string; sku: string };
+    }>("/api/assembly/tasks/self-start", {
+      method: "POST",
+      json: { scannedCode: code, ...(level ? { level } : {}) },
+    });
+    setBusy(false);
+
+    if (error || !data) {
+      setScanError(error || `Could not start box "${code}".`);
+      return false;
+    }
+
+    if (data.needsLevel && data.unit) {
+      setLevelPrompt({
+        scannedCode: data.scannedCode || code,
+        suggestedLevel: data.suggestedLevel || "A85",
+        unitCode: data.unit.unitCode,
+        productName: data.unit.productName,
+      });
+      return true;
+    }
+
+    setLevelPrompt(null);
+    setScanPromptCode(null);
+    onSuccess(`Started building ${data.unitCode ?? code}${data.productName ? ` · ${data.productName}` : ""}`);
+    onChanged();
+    return true;
+  }
+
+  async function handleBarcodeValue(raw: string): Promise<boolean> {
+    const code = raw.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
+    if (!code) return false;
     setScanError("");
+    setLevelPrompt(null);
+
     if (
       activeTask &&
       (activeTask.unit.unitCode.toUpperCase() === code ||
         (activeTask.unit.frameNumber ?? "").toUpperCase() === code)
     ) {
-      setScanCode("");
       setScanPromptCode(null);
       setShowComplete(true);
-      return;
+      return true;
     }
+
     const matchingPending = pendingTasks.find(
       (t) => t.unit.unitCode.toUpperCase() === code || (t.unit.frameNumber ?? "").toUpperCase() === code
     );
     if (matchingPending) {
-      setScanCode("");
       setScanPromptCode(null);
-      await handleStart(matchingPending.id, code);
-      return;
+      return await handleStart(matchingPending.id, code);
     }
-    setScanError(`No open task matching "${code}" in your queue or Team Pool.`);
+
+    // Independently claim & start any unassigned or urgent box in the mechanic's warehouse
+    return await handleSelfStart(code);
   }
 
-  async function handleStart(taskId: string, scannedCode: string) {
+  async function handleStart(taskId: string, scannedCode: string): Promise<boolean> {
     setBusy(true);
     const { error, status } = await apiTry(`/api/assembly/tasks/${taskId}/start`, {
       method: "POST",
@@ -87,16 +131,17 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
     setBusy(false);
     if (error) {
       log.error("start failed", { taskId, status });
-      alert(error);
-      return;
+      setScanError(error);
+      return false;
     }
     onChanged();
+    return true;
   }
 
   function promptScanToStart(unitCode: string) {
     setScanPromptCode(unitCode);
     setScanError("");
-    scanInputRef.current?.focus();
+    setFocusTrigger((n) => n + 1);
   }
 
   async function handleResume() {
@@ -117,27 +162,78 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
 
   return (
     <div role="tabpanel" className="mx-auto max-w-2xl space-y-4">
-      <form onSubmit={handleBarcodeScan} className="flex gap-2 rounded-xl border border-slate-200 bg-white p-2.5">
-        <div className="relative flex-1">
-          <QrCode className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <Input
-            ref={scanInputRef}
-            value={scanCode}
-            onChange={(e) => setScanCode(e.target.value)}
-            placeholder={
-              scanPromptCode
-                ? `Scan barcode for ${scanPromptCode} to start...`
-                : "Scan box / bike barcode to start or complete..."
-            }
-            className="h-11 pl-9 font-mono text-xs"
-          />
-        </div>
-        <Button type="submit" disabled={busy || !scanCode.trim()} className="h-11 bg-slate-900 px-4 text-xs font-bold text-white hover:bg-slate-800">
-          Scan
-        </Button>
-      </form>
+      <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2">
+        <InlineBarcodeInput
+          placeholder={
+            scanPromptCode
+              ? `Scan barcode for ${scanPromptCode} to start...`
+              : "Scan ANY box / bike barcode to start or complete..."
+          }
+          buttonLabel="Scan"
+          emptySubmitOpensCamera
+          focusTrigger={focusTrigger}
+          loading={busy}
+          onScan={handleBarcodeValue}
+        />
+        {scanPromptCode && (
+          <div className="flex items-center justify-between rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1.5 text-xs text-[#185ad8]">
+            <span>
+              Ready to scan <strong className="font-mono">{scanPromptCode}</strong> (use camera, scanner gun, or type code)
+            </span>
+            <button
+              type="button"
+              onClick={() => setScanPromptCode(null)}
+              className="text-[11px] font-semibold underline cursor-pointer ml-2"
+            >
+              Clear
+            </button>
+          </div>
+        )}
+      </div>
       {scanError && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{scanError}</div>
+      )}
+      {levelPrompt && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-xs font-bold text-slate-900">
+                Choose Box Assembly Condition for <span className="font-mono text-[#185ad8]">{levelPrompt.unitCode}</span>
+              </p>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                {levelPrompt.productName} — pick once to start building (saved for future boxes of this model).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLevelPrompt(null)}
+              className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {ASSEMBLY_LEVELS.map((lvl) => {
+              const isSuggested = lvl.value === levelPrompt.suggestedLevel;
+              return (
+                <button
+                  key={lvl.value}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSelfStart(levelPrompt.scannedCode, lvl.value)}
+                  className={`min-h-[42px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                    isSuggested
+                      ? "border-[#185ad8] bg-[#185ad8] text-white"
+                      : "border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+                  }`}
+                >
+                  <div className="font-bold">{lvl.percent}</div>
+                  <div className="text-[10px] opacity-90">{lvl.description}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       )}
 
       {activeTask ? (
@@ -236,8 +332,8 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
           <div className="mt-2 text-sm font-bold text-slate-800">No Active Build Right Now</div>
           <p className="mt-0.5 text-xs text-slate-500">
             {pendingTasks.length > 0
-              ? "Select a bicycle from your queue below to start assembling."
-              : "No bicycles currently assigned to you."}
+              ? "Scan any urgent box barcode above to start immediately, or pick from your assigned queue below."
+              : "Scan any box barcode above to start building immediately."}
           </p>
         </div>
       )}
