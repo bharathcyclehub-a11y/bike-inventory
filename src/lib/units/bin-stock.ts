@@ -15,8 +15,12 @@ const log = createLogger("units:syncBinStock");
  * touched, inside the caller's transaction.
  */
 export async function syncBinStock(tx: Tx, binIds: Array<string | null | undefined>): Promise<void> {
-  const ids = [...new Set(binIds.filter((b): b is string => typeof b === "string" && b.length > 0))];
+  const ids = [...new Set(binIds.filter((b): b is string => typeof b === "string" && b.length > 0))].sort();
   if (ids.length === 0) return;
+
+  // Serialize concurrent recounts on the same bin(s) in deterministic id order so two phones
+  // placing units into one bin simultaneously never overwrite BinStock with a pre-commit count.
+  await tx.$queryRaw`SELECT id FROM "bins" WHERE id = ANY(${ids}::text[]) ORDER BY id ASC FOR UPDATE`;
 
   const counts = await tx.inventoryUnit.groupBy({
     by: ["binId", "productId"],

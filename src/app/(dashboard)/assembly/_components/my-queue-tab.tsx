@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { unlockScanAudio } from "@/lib/scan-sound";
 import { ASSEMBLY_LEVELS, assemblyLevelLabel, type AssemblyLevelValue } from "@/lib/assembly-level";
 import { toISTDateString } from "@/lib/deliveries/slots";
 import { HoldIssueChip, LevelChip, StarChip } from "./chips";
@@ -106,6 +107,22 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
         (activeTask.unit.frameNumber ?? "").toUpperCase() === code)
     ) {
       setScanPromptCode(null);
+      if ((activeTask.activityType ?? "ASSEMBLY") === "ASSEMBLY") {
+        setBusy(true);
+        const { error, status } = await apiTry(`/api/assembly/tasks/${activeTask.id}/complete`, {
+          method: "POST",
+          json: { scannedCode: code },
+        });
+        setBusy(false);
+        if (error) {
+          log.error("direct complete failed", { taskId: activeTask.id, status });
+          setScanError(error);
+          return false;
+        }
+        onSuccess(`Great job! ${activeTask.unit.unitCode} marked assembled & credited to your workshop earnings.`);
+        onChanged();
+        return true;
+      }
       setShowComplete(true);
       return true;
     }
@@ -317,7 +334,11 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
               )}
 
               <Button
-                onClick={() => setShowComplete(true)}
+                onClick={() => {
+                  unlockScanAudio();
+                  setShowComplete(true);
+                }}
+                disabled={busy}
                 className="h-12 gap-2 bg-[#11633e] text-sm font-bold text-white shadow-sm hover:bg-[#0d4f31]"
               >
                 <CheckCircle className="h-4 w-4" />

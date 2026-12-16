@@ -59,6 +59,16 @@ interface WorkspaceInit {
   permissions?: { canApprove: boolean; canEdit: boolean; canCreate: boolean };
   senderStaff?: SenderStaffOption[];
   availableSourceUnits?: WorkspaceAvailableUnit[];
+  availableSourceUnitsTotal?: number;
+  availableSourceUnitsHasMore?: boolean;
+}
+
+interface SourceUnitsPageResponse {
+  units: WorkspaceAvailableUnit[];
+  total: number;
+  hasMore: boolean;
+  offset: number;
+  limit: number;
 }
 
 interface ProductHit {
@@ -138,9 +148,14 @@ function NewStockTransferInner() {
   const [sendFromId, setSendFromId] = useState("");
   const [sendToId, setSendToId] = useState("");
   const [sourceUnits, setSourceUnits] = useState<WorkspaceAvailableUnit[]>([]);
+  const [sourceUnitsTotal, setSourceUnitsTotal] = useState(0);
+  const [sourceUnitsHasMore, setSourceUnitsHasMore] = useState(false);
   const [sourceUnitsWhId, setSourceUnitsWhId] = useState("");
+  const [sourceUnitsQuery, setSourceUnitsQuery] = useState("");
   const [loadingUnits, setLoadingUnits] = useState(false);
-  const [scannedCodes, setScannedCodes] = useState<string[]>([]);
+  const [loadingMoreUnits, setLoadingMoreUnits] = useState(false);
+  const [scanningLookup, setScanningLookup] = useState(false);
+  const [scannedUnits, setScannedUnits] = useState<WorkspaceAvailableUnit[]>([]);
   const [unitFilter, setUnitFilter] = useState("");
 
   // Mode 2: Assign Transfer state (Managers)
@@ -164,19 +179,50 @@ function NewStockTransferInner() {
   const [error, setError] = useState("");
   const [receipt, setReceipt] = useState<ReceiptState | null>(null);
 
-  async function reloadSourceUnits(warehouseId: string) {
+  async function fetchSourceUnitsPage(
+    warehouseId: string,
+    query: string,
+    offset: number,
+    append: boolean
+  ) {
     if (!warehouseId) return;
-    setLoadingUnits(true);
-    const res = await apiTry<WorkspaceInit>(
-      `/api/transfer-orders/workspace?warehouseId=${encodeURIComponent(warehouseId)}`
-    );
-    if (res.data) {
-      setSourceUnits(res.data.availableSourceUnits ?? []);
-      setSourceUnitsWhId(warehouseId);
-    } else if (res.error) {
-      log.warn("failed to reload source units", { warehouseId, error: res.error });
+    if (append) {
+      setLoadingMoreUnits(true);
+    } else {
+      setLoadingUnits(true);
     }
-    setLoadingUnits(false);
+    const res = await apiTry<SourceUnitsPageResponse>("/api/transfer-orders/workspace", {
+      method: "POST",
+      json: {
+        action: "source-units",
+        warehouseId,
+        query: query.trim() || undefined,
+        offset,
+        limit: 24,
+      },
+    });
+    if (res.data) {
+      setSourceUnits((prev) => {
+        if (!append) return res.data!.units;
+        const seen = new Set(prev.map((u) => u.id));
+        return [...prev, ...res.data!.units.filter((u) => !seen.has(u.id))];
+      });
+      setSourceUnitsTotal(res.data.total);
+      setSourceUnitsHasMore(res.data.hasMore);
+      setSourceUnitsWhId(warehouseId);
+      setSourceUnitsQuery(query.trim());
+    } else if (res.error) {
+      log.warn("failed to load source units", { warehouseId, error: res.error });
+    }
+    if (append) {
+      setLoadingMoreUnits(false);
+    } else {
+      setLoadingUnits(false);
+    }
+  }
+
+  async function reloadSourceUnits(warehouseId: string, query = "") {
+    await fetchSourceUnitsPage(warehouseId, query, 0, false);
   }
 
   // 1. Load workspace context, warehouses, staff, and initial available units
@@ -210,7 +256,12 @@ function NewStockTransferInner() {
         const firstSendTo = d.warehouses.find((w) => w.id !== activeId)?.id ?? "";
         setSendToId(firstSendTo);
         setSourceUnits(d.availableSourceUnits ?? []);
+        setSourceUnitsTotal(
+          d.availableSourceUnitsTotal ?? (d.availableSourceUnits?.length ?? 0)
+        );
+        setSourceUnitsHasMore(Boolean(d.availableSourceUnitsHasMore));
         setSourceUnitsWhId(d.activeWarehouse?.id ?? activeId);
+        setSourceUnitsQuery("");
 
         // Initialize Assign Transfer locations (locked to pinnedWarehouseId when pinned; otherwise prefer GODOWN)
         const godownWh = d.warehouses.find(
@@ -344,6 +395,20 @@ function NewStockTransferInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProductSourceId, productKey]);
 
+  // Debounced live backend search inside Mode 1 (supports newly assembled units & full warehouse inventory)
+  useEffect(() => {
+    if (loadingInit || mode !== "send" || !effectiveSendFromId) return;
+    const trimmed = unitFilter.trim();
+    if (sourceUnitsWhId === effectiveSendFromId && sourceUnitsQuery === trimmed) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void fetchSourceUnitsPage(effectiveSendFromId, unitFilter, 0, false);
+    }, trimmed ? 220 : 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unitFilter, effectiveSendFromId, mode, loadingInit]);
+
   function handleModeChange(nextMode: TransferMode) {
     setMode(nextMode);
     setError("");
@@ -352,64 +417,66 @@ function NewStockTransferInner() {
       effectiveSendFromId &&
       sourceUnitsWhId !== effectiveSendFromId
     ) {
-      void reloadSourceUnits(effectiveSendFromId);
+      void reloadSourceUnits(effectiveSendFromId, unitFilter);
     }
   }
 
-  // Scanned unit objects for Mode 1
-  const scannedUnits = useMemo(
-    () =>
-      scannedCodes
-        .map((code) =>
-          sourceUnits.find(
-            (u) => u.unitCode.toUpperCase() === code.toUpperCase()
-          )
-        )
-        .filter((u): u is WorkspaceAvailableUnit => Boolean(u)),
-    [scannedCodes, sourceUnits]
+  const scannedCodes = useMemo(
+    () => scannedUnits.map((u) => u.unitCode),
+    [scannedUnits]
   );
 
   const unscannedAvailableUnits = useMemo(() => {
-    const q = unitFilter.trim().toUpperCase();
-    return sourceUnits.filter((u) => {
-      const alreadyScanned = scannedCodes.some(
-        (c) => c.toUpperCase() === u.unitCode.toUpperCase()
-      );
-      if (alreadyScanned) return false;
-      if (!q) return true;
-      return (
-        u.unitCode.toUpperCase().includes(q) ||
-        u.productName.toUpperCase().includes(q) ||
-        u.productSku.toUpperCase().includes(q) ||
-        (u.binCode && u.binCode.toUpperCase().includes(q))
-      );
-    });
-  }, [sourceUnits, scannedCodes, unitFilter]);
+    const scannedIds = new Set(scannedUnits.map((u) => u.id));
+    return sourceUnits.filter((u) => !scannedIds.has(u.id));
+  }, [sourceUnits, scannedUnits]);
 
-  function handleDirectScan(raw: string): boolean {
+  async function handleDirectScan(raw: string): Promise<boolean> {
     setError("");
     let clean = raw.trim();
     if (clean.toUpperCase().startsWith("UNIT:")) {
       clean = clean.slice(5).trim();
     }
     if (!clean) return false;
+    if (!effectiveSendFromId) {
+      setError("Choose which location you are sending stock from.");
+      return false;
+    }
 
-    if (scannedCodes.some((c) => c.toUpperCase() === clean.toUpperCase())) {
+    if (scannedUnits.some((u) => u.unitCode.toUpperCase() === clean.toUpperCase())) {
       setError(`Cycle ${clean} is already added.`);
       return false;
     }
 
-    const match = sourceUnits.find(
-      (u) => u.unitCode.toUpperCase() === clean.toUpperCase()
+    setScanningLookup(true);
+    const res = await apiTry<{ ok: boolean; unit: WorkspaceAvailableUnit }>(
+      "/api/transfer-orders/workspace",
+      {
+        method: "POST",
+        json: {
+          action: "lookup-unit",
+          warehouseId: effectiveSendFromId,
+          barcode: clean,
+        },
+      }
     );
-    if (!match) {
+    setScanningLookup(false);
+
+    if (res.error || !res.data?.unit) {
       setError(
-        `Cycle ${clean} is not available in ${selectedSendFromWh?.name ?? "this location"}.`
+        res.error ??
+          `Cycle ${clean} is not available in ${selectedSendFromWh?.name ?? "this location"}.`
       );
       return false;
     }
 
-    setScannedCodes((prev) => [...prev, match.unitCode]);
+    const verifiedUnit = res.data.unit;
+    if (scannedUnits.some((u) => u.id === verifiedUnit.id)) {
+      setError(`Cycle ${verifiedUnit.unitCode} is already added.`);
+      return false;
+    }
+
+    setScannedUnits((prev) => [...prev, verifiedUnit]);
     return true;
   }
 
@@ -686,13 +753,14 @@ function NewStockTransferInner() {
                 options={warehouses}
                 onChange={(nextFrom) => {
                   setSendFromId(nextFrom);
-                  setScannedCodes([]);
+                  setScannedUnits([]);
+                  setUnitFilter("");
                   setError("");
                   if (sendToId === nextFrom) {
                     const alt = warehouses.find((w) => w.id !== nextFrom);
                     setSendToId(alt?.id ?? "");
                   }
-                  void reloadSourceUnits(nextFrom);
+                  void reloadSourceUnits(nextFrom, "");
                 }}
               />
             </div>
@@ -770,7 +838,7 @@ function NewStockTransferInner() {
               label="Scan cycle barcode to send"
               placeholder="Scan sticker (e.g. ECYC-9409-1)"
               buttonLabel="Add"
-              loading={submitting}
+              loading={submitting || scanningLookup}
               autoFocus
               onScan={handleDirectScan}
             />
@@ -823,10 +891,8 @@ function NewStockTransferInner() {
                       type="button"
                       aria-label={`Remove ${u.unitCode}`}
                       onClick={() =>
-                        setScannedCodes((prev) =>
-                          prev.filter(
-                            (c) => c.toUpperCase() !== u.unitCode.toUpperCase()
-                          )
+                        setScannedUnits((prev) =>
+                          prev.filter((item) => item.id !== u.id)
                         )
                       }
                       className="h-9 w-9 rounded-lg inline-flex items-center justify-center text-slate-400 hover:bg-slate-100 hover:text-slate-900 shrink-0 cursor-pointer"
@@ -839,53 +905,57 @@ function NewStockTransferInner() {
             )}
           </section>
 
-          {/* Available in [From Location] Quick-Tap Chip List */}
-          {loadingUnits ? (
-            <div className="rounded-xl border border-slate-200 bg-white p-4 flex items-center justify-center gap-2 text-xs text-slate-500">
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              <span>Loading available cycles...</span>
-            </div>
-          ) : (
-            sourceUnits.length > 0 && (
-              <section className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
-                    Available in {selectedSendFromWh?.name ?? "Source"} (tap or scan)
-                  </span>
-                  <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
-                    {unscannedAvailableUnits.length} ready
-                  </span>
-                </div>
+          {/* Available in [From Location] Quick-Tap Chip List (Paginated & Live Searchable) */}
+          {(sourceUnitsTotal > 0 || sourceUnits.length > 0 || unitFilter.trim().length > 0 || loadingUnits) && (
+            <section className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500">
+                  Available in {selectedSendFromWh?.name ?? "Source"} (tap or scan)
+                </span>
+                <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                  {loadingUnits
+                    ? "Searching..."
+                    : unitFilter.trim()
+                      ? `${sourceUnitsTotal} matching`
+                      : `${sourceUnitsTotal} ready`}
+                </span>
+              </div>
 
-                <div className="relative">
-                  <Search
-                    className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    value={unitFilter}
-                    onChange={(e) => setUnitFilter(e.target.value)}
-                    aria-label="Filter available cycles"
-                    placeholder="Filter sticker, model, or bin..."
-                    className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-200 bg-[#F8FAFC] text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900 focus:bg-white"
-                  />
-                </div>
+              <div className="relative">
+                <Search
+                  className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={unitFilter}
+                  onChange={(e) => setUnitFilter(e.target.value)}
+                  aria-label="Filter available cycles"
+                  placeholder="Search sticker, frame, model, or bin..."
+                  className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-200 bg-[#F8FAFC] text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900 focus:bg-white"
+                />
+              </div>
 
-                {unscannedAvailableUnits.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-1">
-                    {unitFilter.trim()
-                      ? "No matching available cycles."
-                      : "All available cycles have been added above."}
-                  </p>
-                ) : (
+              {loadingUnits ? (
+                <div className="py-3 flex items-center justify-center gap-2 text-xs text-slate-500">
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Loading available cycles...</span>
+                </div>
+              ) : unscannedAvailableUnits.length === 0 ? (
+                <p className="text-xs text-slate-500 py-1">
+                  {unitFilter.trim()
+                    ? "No matching available cycles."
+                    : "All loaded cycles have been added above."}
+                </p>
+              ) : (
+                <div className="space-y-2">
                   <div className="flex flex-wrap gap-1.5">
-                    {unscannedAvailableUnits.slice(0, 12).map((u) => (
+                    {unscannedAvailableUnits.map((u) => (
                       <button
                         key={u.id}
                         type="button"
                         title={u.productName}
-                        onClick={() => handleDirectScan(u.unitCode)}
+                        onClick={() => void handleDirectScan(u.unitCode)}
                         className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] hover:border-slate-900 px-2.5 py-1 text-left cursor-pointer transition-colors"
                       >
                         <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
@@ -899,9 +969,35 @@ function NewStockTransferInner() {
                       </button>
                     ))}
                   </div>
-                )}
-              </section>
-            )
+                  {sourceUnitsHasMore && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreUnits}
+                      onClick={() =>
+                        void fetchSourceUnitsPage(
+                          effectiveSendFromId,
+                          unitFilter,
+                          sourceUnits.length,
+                          true
+                        )
+                      }
+                      className="w-full h-9 rounded-lg border border-slate-200 bg-[#F8FAFC] hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {loadingMoreUnits ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          <span>Loading more...</span>
+                        </>
+                      ) : (
+                        <span>
+                          Show more ({sourceUnits.length} of {sourceUnitsTotal})
+                        </span>
+                      )}
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
           )}
         </div>
       )}

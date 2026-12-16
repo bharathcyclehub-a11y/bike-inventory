@@ -12,22 +12,17 @@ import { modeForKinds, docTypeForLane } from "@/lib/transfers/mode";
 import { nextSequence } from "@/lib/sequence";
 import { trfSeedSql, trfSequenceKey, currentTransferYm, TRF_SEQUENCE_PAD } from "@/lib/transfers/sequence";
 import { moveOutOfWarehouse, writeTransferLedgerRow } from "@/lib/transfers/stock";
+import {
+  SENDABLE_UNIT_STATUSES,
+  lookupTransferableUnitForWarehouse,
+  normalizeTransferBarcode,
+} from "@/lib/transfers/sendable-units";
 import { markUnitsInTransit } from "@/lib/units";
 import { logActivity } from "@/lib/activity-log";
 import { notifyTransferDispatched } from "@/lib/approvals/actions/transfer";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("transfer-orders:direct-send");
-
-const SENDABLE_UNIT_STATUSES = [
-  "RECEIVED",
-  "PUT_AWAY",
-  "ASSIGNED",
-  "IN_ASSEMBLY",
-  "ASSEMBLED",
-  "RESERVED",
-  "RETURNED",
-] as const;
 
 const directSendSchema = z.object({
   fromWarehouseId: z.string().min(1).optional(),
@@ -88,11 +83,10 @@ export async function POST(req: NextRequest) {
       return errorResponse("You can only send stock transfers within your assigned stores.", 403);
     }
 
-    // Normalize unitCodes: strip leading "UNIT:" case-insensitively, trim, deduplicate case-insensitively.
     const cleanCodes: string[] = [];
     const seenUpper = new Set<string>();
     for (const raw of data.unitCodes) {
-      const stripped = raw.trim().replace(/^unit:/i, "").trim();
+      const stripped = normalizeTransferBarcode(raw);
       if (!stripped) continue;
       const upper = stripped.toUpperCase();
       if (!seenUpper.has(upper)) {
@@ -121,8 +115,18 @@ export async function POST(req: NextRequest) {
 
         if (foundUnits.length !== cleanCodes.length) {
           const foundSet = new Set(foundUnits.map((u) => u.unitCode.toUpperCase()));
-          const missingCode = cleanCodes.find((c) => !foundSet.has(c.toUpperCase()));
-          throw new Error(`Scanned barcode "${missingCode}" was not found in ${sourceWh.name}.`);
+          const missingCode = cleanCodes.find((c) => !foundSet.has(c.toUpperCase())) ?? cleanCodes[0];
+          const diag = await lookupTransferableUnitForWarehouse(tx, {
+            warehouseId: sourceWh.id,
+            warehouseName: sourceWh.name,
+            rawCode: missingCode,
+            allowedStoreIds: assignedStores,
+          });
+          throw new Error(
+            diag.ok
+              ? `Scanned barcode "${missingCode}" was not found in ${sourceWh.name}.`
+              : diag.reason
+          );
         }
 
         const sendableSet = new Set<string>(SENDABLE_UNIT_STATUSES);

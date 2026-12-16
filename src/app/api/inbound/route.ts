@@ -1,6 +1,7 @@
 export const dynamic = "force-dynamic";
 
 import { NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse, parseSearchParams } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
@@ -12,64 +13,46 @@ import {
   isInboundQuickFilter,
   type InboundQuickFilter,
 } from "@/lib/inbound/filters";
+import {
+  buildInboundScopeWhere,
+  redactShipmentFinancials,
+  resolveInboundViewerAccess,
+} from "@/lib/inbound/access";
+import { computeShipmentCartonProgress } from "@/lib/inbound/carton-pairs";
+import { compareSerialCodes } from "@/lib/packing";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("inbound");
 
-// GET: List shipments
+const STAFF_FORBIDDEN_FILTERS = new Set<InboundQuickFilter>(["not_approved", "returned"]);
+
+// GET: List shipments (role-scoped + financial-redacted for Warehouse Staff)
 export async function GET(req: NextRequest) {
   try {
-    await requireFeature("inbound", "view");
+    const user = await requireFeature("inbound", "view");
+    const access = await resolveInboundViewerAccess(user);
+    const scopeWhere = buildInboundScopeWhere(access);
+
     const { limit, skip, searchParams } = parseSearchParams(req.url);
     const status = searchParams.get("status") || undefined;
     const search = searchParams.get("search") || undefined;
     const dateFrom = searchParams.get("dateFrom") || undefined;
     const dateTo = searchParams.get("dateTo") || undefined;
-    // The quick-filter chips (plan 2109-inbound-bins-navigation-fixes, R30). When present it
-    // wins over `status`; `status=` keeps working on its own so existing links do not break.
+
     const rawFilter = searchParams.get("filter");
-    const filter = isInboundQuickFilter(rawFilter) ? rawFilter : null;
+    let filter = isInboundQuickFilter(rawFilter) ? rawFilter : null;
     if (rawFilter && !filter && rawFilter !== "all") {
       log.warn("unknown inbound filter ignored", { filter: rawFilter });
     }
-
-    // "arriving_this_week" is a special filter
-    const isArrivingThisWeek = status === "arriving_this_week";
-
-    const now = new Date();
-    const weekEnd = inboundWeekEnd(now);
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const where: any = {};
-
-    if (filter) {
-      Object.assign(where, inboundQuickFilterWhere(filter, now));
-    } else if (isArrivingThisWeek) {
-      where.status = "IN_TRANSIT";
-      where.expectedDeliveryDate = { lte: weekEnd };
-    } else if (status && status !== "ALL") {
-      where.status = status;
+    if (access.isStaffReceiverOnly && filter && STAFF_FORBIDDEN_FILTERS.has(filter)) {
+      filter = "awaiting_arrival";
     }
 
-    if (search) {
-      where.OR = [
-        { billNo: { contains: search, mode: "insensitive" } },
-        { shipmentNo: { contains: search, mode: "insensitive" } },
-        { brand: { name: { contains: search, mode: "insensitive" } } },
-        { vendor: { name: { contains: search, mode: "insensitive" } } },
-        { inventoryUnits: { some: { unitCode: { contains: search, mode: "insensitive" } } } },
-      ];
-    }
-
-    if (dateFrom || dateTo) {
-      where.billDate = {
-        ...(dateFrom && { gte: new Date(dateFrom) }),
-        ...(dateTo && { lte: new Date(dateTo + "T23:59:59.999Z") }),
-      };
-    }
-
-    // Legacy mode: show old INWARD InventoryTransactions not linked to InboundShipments
+    // Legacy mode is historical financial/transaction data — never exposed to Warehouse Staff
     if (status === "LEGACY" && !filter) {
+      if (access.isStaffReceiverOnly) {
+        return successResponse({ shipments: [], total: 0, isLegacy: true, viewerAccess: access });
+      }
       const legacyWhere: Record<string, unknown> = {
         type: "INWARD",
         NOT: { referenceNo: { startsWith: "IB-" } },
@@ -102,12 +85,18 @@ export async function GET(req: NextRequest) {
         prisma.inventoryTransaction.count({ where: legacyWhere }),
       ]);
 
-      // Group by referenceNo to look like shipments
-      const grouped = new Map<string, {
-        id: string; referenceNo: string; brandName: string; createdAt: string;
-        createdBy: string; items: { productName: string; sku: string; quantity: number }[];
-        totalQuantity: number;
-      }>();
+      const grouped = new Map<
+        string,
+        {
+          id: string;
+          referenceNo: string;
+          brandName: string;
+          createdAt: string;
+          createdBy: string;
+          items: { productName: string; sku: string; quantity: number }[];
+          totalQuantity: number;
+        }
+      >();
       for (const txn of legacyTxns) {
         const ref = txn.referenceNo || txn.id;
         if (!grouped.has(ref)) {
@@ -122,90 +111,256 @@ export async function GET(req: NextRequest) {
           });
         }
         const g = grouped.get(ref)!;
-        g.items.push({ productName: txn.product.name, sku: txn.product.sku, quantity: txn.quantity });
+        g.items.push({
+          productName: txn.product.name,
+          sku: txn.product.sku,
+          quantity: txn.quantity,
+        });
         g.totalQuantity += txn.quantity;
       }
 
-      return successResponse({ shipments: Array.from(grouped.values()), total: legacyTotal, isLegacy: true });
+      return successResponse({
+        shipments: Array.from(grouped.values()),
+        total: legacyTotal,
+        isLegacy: true,
+        viewerAccess: access,
+      });
     }
 
-    // ── ONE COUNT PER CHIP, ONE BATCH (R30, Q23a) ──
-    //
-    // Counted over ALL shipments, deliberately not narrowed by the search box or the date
-    // range: a chip reading "Not approved · 4" is the approver's to-do number, and it must not
-    // drop to 0 because someone typed a bill number. Seven `count`s in the same Promise.all as
-    // the list — never one request per chip.
-    const [shipments, total, [chipRow], labelsReadyCount] = await Promise.all([
+    const now = new Date();
+    const weekEnd = inboundWeekEnd(now);
+    const isArrivingThisWeek = status === "arriving_this_week";
+
+    const andClauses: Prisma.InboundShipmentWhereInput[] = [scopeWhere];
+
+    if (filter) {
+      andClauses.push(inboundQuickFilterWhere(filter, now));
+    } else if (isArrivingThisWeek) {
+      andClauses.push({ status: "IN_TRANSIT", expectedDeliveryDate: { lte: weekEnd } });
+    } else if (status && status !== "ALL") {
+      andClauses.push({ status: status as Prisma.InboundShipmentWhereInput["status"] });
+    }
+
+    if (search) {
+      andClauses.push({
+        OR: [
+          { billNo: { contains: search, mode: "insensitive" } },
+          { shipmentNo: { contains: search, mode: "insensitive" } },
+          { brand: { name: { contains: search, mode: "insensitive" } } },
+          { vendor: { name: { contains: search, mode: "insensitive" } } },
+          { lineItems: { some: { productName: { contains: search, mode: "insensitive" } } } },
+          { lineItems: { some: { sku: { contains: search, mode: "insensitive" } } } },
+          { inventoryUnits: { some: { unitCode: { contains: search, mode: "insensitive" } } } },
+        ],
+      });
+    }
+
+    if (dateFrom || dateTo) {
+      andClauses.push({
+        billDate: {
+          ...(dateFrom && { gte: new Date(dateFrom) }),
+          ...(dateTo && { lte: new Date(dateTo + "T23:59:59.999Z") }),
+        },
+      });
+    }
+
+    const where: Prisma.InboundShipmentWhereInput =
+      andClauses.length === 1 ? andClauses[0] : { AND: andClauses };
+
+    const countWithScope = (f: InboundQuickFilter) => {
+      if (access.isStaffReceiverOnly && STAFF_FORBIDDEN_FILTERS.has(f)) {
+        return Promise.resolve(0);
+      }
+      return prisma.inboundShipment.count({
+        where: { AND: [scopeWhere, inboundQuickFilterWhere(f, now)] },
+      });
+    };
+
+    const [
+      rawShipments,
+      total,
+      allCount,
+      notApprovedCount,
+      physicalReceivingCount,
+      awaitingArrivalCount,
+      receivingCount,
+      labelsReadyCount,
+      returnedCount,
+      approvedNotReceivedCount,
+      partialCount,
+      completedCount,
+      thisWeekCount,
+    ] = await Promise.all([
       prisma.inboundShipment.findMany({
         where,
         include: {
           brand: { select: { name: true } },
           vendor: { select: { id: true, name: true } },
+          warehouse: { select: { id: true, code: true, name: true } },
           category: { select: { id: true, name: true } },
           createdBy: { select: { name: true } },
+          approvedBy: { select: { name: true } },
+          deliveredBy: { select: { name: true } },
           lineItems: {
             select: {
               id: true,
+              productId: true,
               productName: true,
               sku: true,
               quantity: true,
+              packingType: true,
+              cyclesPerBox: true,
               isDelivered: true,
               deliveredQty: true,
               isSerialized: true,
               serialNumbers: true,
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  sku: true,
+                  packingType: true,
+                  cyclesPerBox: true,
+                  imageUrls: true,
+                  brand: { select: { name: true } },
+                },
+              },
             },
+            orderBy: { id: "asc" },
           },
           inventoryUnits: {
-            select: { id: true, unitCode: true, status: true },
-            orderBy: { unitCode: "asc" },
+            where: { status: { notIn: ["LOST", "RESET"] } },
+            select: {
+              id: true,
+              unitCode: true,
+              status: true,
+              unitCondition: true,
+              inboundLineItemId: true,
+              productId: true,
+              receivedAt: true,
+              receivedBy: { select: { id: true, name: true } },
+              bin: { select: { id: true, code: true } },
+            },
+          },
+          discrepancies: {
+            select: {
+              id: true,
+              issueNo: true,
+              issueType: true,
+              status: true,
+              discrepancyQty: true,
+            },
           },
           _count: { select: { lineItems: true, preBookings: true, inventoryUnits: true } },
         },
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ approvedAt: "desc" }, { createdAt: "desc" }],
         skip,
         take: limit,
       }),
       prisma.inboundShipment.count({ where }),
-      prisma.$queryRaw<
-        Array<{
-          all: number;
-          not_approved: number;
-          returned: number;
-          approved_not_received: number;
-          partial: number;
-          completed: number;
-          this_week: number;
-        }>
-      >`
-        SELECT
-          COUNT(*)::int AS "all",
-          COUNT(*) FILTER (WHERE "approvedAt" IS NULL AND "rejectedAt" IS NULL AND "status" <> 'DELIVERED')::int AS "not_approved",
-          COUNT(*) FILTER (WHERE "rejectedAt" IS NOT NULL AND "approvedAt" IS NULL)::int AS "returned",
-          COUNT(*) FILTER (WHERE "approvedAt" IS NOT NULL AND "status" = 'IN_TRANSIT')::int AS "approved_not_received",
-          COUNT(*) FILTER (WHERE "status" = 'PARTIALLY_DELIVERED')::int AS "partial",
-          COUNT(*) FILTER (WHERE "status" = 'DELIVERED')::int AS "completed",
-          COUNT(*) FILTER (WHERE "status" = 'IN_TRANSIT' AND "expectedDeliveryDate" <= ${weekEnd})::int AS "this_week"
-        FROM "InboundShipment"
-      `,
-      prisma.inboundShipment.count({ where: inboundQuickFilterWhere("labels_ready", now) }),
+      prisma.inboundShipment.count({ where: scopeWhere }),
+      countWithScope("not_approved"),
+      countWithScope("physical_receiving"),
+      countWithScope("awaiting_arrival"),
+      countWithScope("receiving"),
+      countWithScope("labels_ready"),
+      countWithScope("returned"),
+      countWithScope("approved_not_received"),
+      countWithScope("partial"),
+      countWithScope("completed"),
+      countWithScope("this_week"),
     ]);
 
+    const shipments = rawShipments.map((s) => {
+      const sortedUnits = [...s.inventoryUnits].sort((a, b) =>
+        compareSerialCodes(a.unitCode, b.unitCode)
+      );
+      const progress = computeShipmentCartonProgress(s.lineItems, sortedUnits);
+
+      const receiverMap = new Map<string, { name: string; count: number; lastAt: number }>();
+      const binMap = new Map<string, { code: string; count: number }>();
+      for (const u of sortedUnits) {
+        if (u.status !== "EXPECTED") {
+          const rName = u.receivedBy?.name || "Warehouse Staff";
+          const rKey = u.receivedBy?.id || rName;
+          const prev = receiverMap.get(rKey);
+          const ts = u.receivedAt ? u.receivedAt.getTime() : 0;
+          if (prev) {
+            prev.count += 1;
+            if (ts > prev.lastAt) prev.lastAt = ts;
+          } else {
+            receiverMap.set(rKey, { name: rName, count: 1, lastAt: ts });
+          }
+
+          if (u.bin?.code) {
+            const bPrev = binMap.get(u.bin.code);
+            if (bPrev) bPrev.count += 1;
+            else binMap.set(u.bin.code, { code: u.bin.code, count: 1 });
+          }
+        }
+      }
+
+      const openDiscrepancies = s.discrepancies.filter(
+        (d) => d.status === "OPEN" || d.status === "IN_PROGRESS"
+      );
+      const openShortageCount = openDiscrepancies.filter((d) => d.issueType === "SHORTAGE").length;
+      const openDamageCount = openDiscrepancies.filter((d) => d.issueType === "DAMAGE").length;
+
+      const enriched = {
+        ...s,
+        inventoryUnits: sortedUnits,
+        receivingSummary: {
+          ...progress,
+          progressPct:
+            progress.expectedBicycles > 0
+              ? Math.min(100, Math.round((progress.receivedBicycles / progress.expectedBicycles) * 100))
+              : s.status === "DELIVERED"
+                ? 100
+                : 0,
+          activeReceivers: [...receiverMap.values()].sort((a, b) => b.count - a.count),
+          binsUsed: [...binMap.values()].sort((a, b) => b.count - a.count),
+          openDiscrepancyCount: openDiscrepancies.length,
+          openShortageCount,
+          openDamageCount,
+        },
+      };
+
+      return redactShipmentFinancials(enriched, access);
+    });
+
     const counts: Record<InboundQuickFilter | "all", number> = {
-      all: chipRow?.all ?? 0,
-      not_approved: chipRow?.not_approved ?? 0,
+      all: allCount,
+      not_approved: notApprovedCount,
+      physical_receiving: physicalReceivingCount,
+      awaiting_arrival: awaitingArrivalCount,
+      receiving: receivingCount,
       labels_ready: labelsReadyCount,
-      returned: chipRow?.returned ?? 0,
-      approved_not_received: chipRow?.approved_not_received ?? 0,
-      partial: chipRow?.partial ?? 0,
-      completed: chipRow?.completed ?? 0,
-      this_week: chipRow?.this_week ?? 0,
+      returned: returnedCount,
+      approved_not_received: approvedNotReceivedCount,
+      partial: partialCount,
+      completed: completedCount,
+      this_week: thisWeekCount,
     };
 
-    log.debug("inbound list", { filter, status: status ?? null, total, returned: shipments.length });
-    return successResponse({ shipments, total, counts });
+    return successResponse({
+      shipments,
+      total,
+      counts,
+      viewerAccess: {
+        dashboardRole: access.dashboardRole,
+        isStaffReceiverOnly: access.isStaffReceiverOnly,
+        canApprove: access.canApprove,
+        canIntake: access.canIntake,
+        canReceive: access.canReceive,
+        canPrintLabels: access.canPrintLabels,
+        canSeeFinancials: access.canSeeFinancials,
+      },
+    });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
-    log.error("inbound list failed", { message: error instanceof Error ? error.message : String(error) });
+    log.error("inbound list failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
     return errorResponse(error instanceof Error ? error.message : "Failed", 500);
   }
 }

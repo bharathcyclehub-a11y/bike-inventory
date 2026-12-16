@@ -41,7 +41,11 @@ export async function GET(req: NextRequest) {
     const where: Record<string, unknown> = { isActive: true };
     const assignedStores = scopedStoreIds(scope);
     if (scope.warehouseIds.length > 0) {
-      where.warehouseId = { in: scope.warehouseIds };
+      if (warehouseId) {
+        where.warehouseId = scope.warehouseIds.includes(warehouseId) ? warehouseId : "__none__";
+      } else {
+        where.warehouseId = { in: scope.warehouseIds };
+      }
     } else if (warehouseId) {
       where.warehouseId = warehouseId;
       if (assignedStores.length > 0) {

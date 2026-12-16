@@ -141,7 +141,7 @@ export function scheduleDeliveredSideEffects(
   snapshot: DeliveredSnapshot,
   actor: { id: string; name: string }
 ) {
-  after(async () => {
+  const runSideEffects = async () => {
     try {
       // Whoever can approve inbound shipments, minus the person at the goods desk.
       const recipients = (await usersWithPermission("inbound", "approve")).filter((uid) => uid !== actor.id);
@@ -215,5 +215,12 @@ export function scheduleDeliveredSideEffects(
         error: zohoErr instanceof Error ? zohoErr.message : String(zohoErr),
       });
     }
-  });
+  };
+
+  try {
+    after(runSideEffects);
+  } catch {
+    // Fallback when invoked outside a Next.js HTTP request scope (e.g. CLI concurrency tests)
+    void runSideEffects();
+  }
 }

@@ -918,15 +918,23 @@ export const inboundIssueSchema = z
       "DELIVERY_DELAY",
       "OTHER",
     ]),
+    subCategory: z
+      .enum(["PARTIAL_DELIVERY", "EXTRA_BICYCLE", "UNREADABLE_STICKER"])
+      .optional(),
     issueQty: z.number().int().min(1, "Quantity must be at least 1").optional(),
-    notes: z.string().optional(),
+    affectedSerials: z.array(z.string().min(1).max(120)).max(100).optional(),
+    photoUrls: z.array(z.string().min(1).max(2_500_000)).max(4).optional(),
+    damagedHandling: z.enum(["HOLD_EXPECTED", "RECEIVE_DAMAGED"]).optional(),
+    binId: z.string().max(80).optional(),
+    notes: z.string().max(1500).optional(),
   })
   .refine(
     (d) =>
       (d.issueType !== "SHORTAGE" && d.issueType !== "DAMAGE") ||
-      d.issueQty !== undefined,
+      d.issueQty !== undefined ||
+      (d.affectedSerials && d.affectedSerials.length > 0),
     {
-      message: "Quantity is required for a shortage or damage issue",
+      message: "Quantity or affected serials are required for a shortage or damage issue",
       path: ["issueQty"],
     }
   );

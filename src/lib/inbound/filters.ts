@@ -1,18 +1,15 @@
 import type { Prisma } from "@prisma/client";
 
 /**
- * The `/inbound` quick filters — plan 2109-inbound-bins-navigation-fixes, R30 (Q22a, Q23a).
- *
- * One definition, read by `GET /api/inbound` (the list and the per-chip counts) and by the
- * dashboard's "inbound approvals waiting" card, so a chip and the card that links to it cannot
- * disagree about what "not approved" means.
- *
- * "Not approved" is the test `src/lib/approvals/pending.ts` used before inbound left the
- * `/approvals` screen (R8): raised, not approved, not sent back, not already on the shelf.
+ * The `/inbound` quick filters — shared across `GET /api/inbound`, `GET /api/inbound/stats`,
+ * the dashboard overview card, and Role-Based Inward Queues (Manager vs Warehouse Staff).
  */
 
 export const INBOUND_QUICK_FILTERS = [
   "not_approved",
+  "physical_receiving",
+  "awaiting_arrival",
+  "receiving",
   "labels_ready",
   "returned",
   "approved_not_received",
@@ -41,6 +38,47 @@ export const INBOUND_NOT_APPROVED_WHERE: Prisma.InboundShipmentWhereInput = {
   status: { not: "DELIVERED" },
 };
 
+/** Approved and awaiting physical truck arrival (0 units scanned so far, 0 open discrepancies). */
+export const INBOUND_AWAITING_ARRIVAL_WHERE: Prisma.InboundShipmentWhereInput = {
+  approvedAt: { not: null },
+  status: "IN_TRANSIT",
+  inventoryUnits: {
+    none: {
+      status: { notIn: ["EXPECTED", "LOST", "RESET"] },
+    },
+  },
+  lineItems: {
+    none: { isDelivered: true },
+  },
+  discrepancies: {
+    none: { status: { in: ["OPEN", "IN_PROGRESS"] } },
+  },
+};
+
+/** Approved and actively in physical receiving (at least 1 unit scanned, partial status, or open discrepancy). */
+export const INBOUND_ACTIVE_RECEIVING_WHERE: Prisma.InboundShipmentWhereInput = {
+  approvedAt: { not: null },
+  status: { not: "DELIVERED" },
+  OR: [
+    { status: "PARTIALLY_DELIVERED" },
+    {
+      inventoryUnits: {
+        some: {
+          status: { notIn: ["EXPECTED", "LOST", "RESET"] },
+        },
+      },
+    },
+    { lineItems: { some: { isDelivered: true } } },
+    { discrepancies: { some: { status: { in: ["OPEN", "IN_PROGRESS"] } } } },
+  ],
+};
+
+/** Manager primary queue: all approved shipments awaiting arrival or currently receiving. */
+export const INBOUND_PHYSICAL_RECEIVING_WHERE: Prisma.InboundShipmentWhereInput = {
+  approvedAt: { not: null },
+  status: { in: ["IN_TRANSIT", "PARTIALLY_DELIVERED"] },
+};
+
 export function inboundQuickFilterWhere(
   filter: InboundQuickFilter,
   now: Date = new Date()
@@ -48,8 +86,15 @@ export function inboundQuickFilterWhere(
   switch (filter) {
     case "not_approved":
       return INBOUND_NOT_APPROVED_WHERE;
+    case "physical_receiving":
+      return INBOUND_PHYSICAL_RECEIVING_WHERE;
+    case "awaiting_arrival":
+      return INBOUND_AWAITING_ARRIVAL_WHERE;
+    case "receiving":
+      return INBOUND_ACTIVE_RECEIVING_WHERE;
     case "labels_ready":
       return {
+        approvedAt: { not: null },
         status: { in: ["IN_TRANSIT", "PARTIALLY_DELIVERED"] },
         inventoryUnits: { some: { status: "EXPECTED" } },
       };
@@ -62,7 +107,6 @@ export function inboundQuickFilterWhere(
     case "completed":
       return { status: "DELIVERED" };
     case "this_week":
-      // As the old `status=arriving_this_week`.
       return { status: "IN_TRANSIT", expectedDeliveryDate: { lte: inboundWeekEnd(now) } };
   }
 }

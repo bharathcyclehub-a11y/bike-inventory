@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Camera, CheckCircle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 import { FINAL_QC_CHECKLIST, type FinalQcChecklistPayload } from "@/lib/units/qc-checklist";
@@ -22,6 +23,7 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
   const activity = task.activityType ?? "ASSEMBLY";
   const isFinalQc = activity === "FINAL_QC";
   const isDisplayPrep = activity === "DISPLAY_PREP";
+  const isSimpleAssembly = !isFinalQc && !isDisplayPrep;
   const prodName = task.unit.product.name.toLowerCase();
   const catName = task.unit.product.category.name.toLowerCase();
   const [isEcycle, setIsEcycle] = useState(
@@ -46,8 +48,9 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
   const [errorMsg, setErrorMsg] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Load the warehouse's bins when the modal opens.
+  // Load the warehouse's bins only for workflows that choose a destination bin.
   useEffect(() => {
+    if (isSimpleAssembly) return;
     let cancelled = false;
     (async () => {
       const { data, error } = await apiTry<Bin[]>(`/api/bins?warehouseId=${encodeURIComponent(task.warehouse.id)}`);
@@ -62,7 +65,7 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
     return () => {
       cancelled = true;
     };
-  }, [task.warehouse.id]);
+  }, [isSimpleAssembly, task.warehouse.id]);
 
   function handlePhotoCapture(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -76,20 +79,20 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
     reader.readAsDataURL(file);
   }
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const cleaned = scannedCode.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
+  async function submitCompletion(rawCode: string): Promise<boolean> {
+    if (completing) return false;
+    const cleaned = rawCode.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
     const matchesUnit =
       cleaned.length > 0 &&
       (cleaned === task.unit.unitCode.toUpperCase() ||
         (task.unit.frameNumber ? cleaned === task.unit.frameNumber.trim().toUpperCase() : false));
     if (!matchesUnit) {
       setErrorMsg(`Scan the exact barcode for ${task.unit.unitCode} to confirm completion.`);
-      return;
+      return false;
     }
     if (isFinalQc && qcFailMode && !photoDataUrl.trim() && !evidencePending) {
       setErrorMsg("A defect photo (or Evidence Pending) is required when Final QC fails.");
-      return;
+      return false;
     }
     setCompleting(true);
     setErrorMsg("");
@@ -99,8 +102,8 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
         scannedCode: cleaned,
         photoUrl: photoDataUrl || undefined,
         evidencePending: qcFailMode ? evidencePending : undefined,
-        destinationBinId: destinationBinId || undefined,
-        frameNumber: frameNumber.trim() || undefined,
+        destinationBinId: !isSimpleAssembly ? destinationBinId || undefined : undefined,
+        frameNumber: !isSimpleAssembly ? frameNumber.trim() || undefined : undefined,
         ...(isFinalQc
           ? {
               qcChecklist,
@@ -114,9 +117,15 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
     if (error) {
       log.error("complete failed", { taskId: task.id, status });
       setErrorMsg(error);
-      return;
+      return false;
     }
     onCompleted(task.unit.unitCode);
+    return true;
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    await submitCompletion(scannedCode);
   }
 
   return (
@@ -144,6 +153,37 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
           </p>
         )}
 
+        {isSimpleAssembly ? (
+          <div className="mt-4 space-y-3 text-xs">
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[11px] font-medium text-emerald-900">
+              Scan cycle barcode below to complete and keep in{" "}
+              <span className="font-bold">
+                {task.unit.bin ? `${task.unit.bin.code} (${task.unit.bin.name})` : "Assembly Bin"}
+              </span>
+              .
+            </div>
+            <InlineBarcodeInput
+              autoOpenCamera
+              continuous
+              autoFocus
+              emptySubmitOpensCamera
+              loading={completing}
+              buttonLabel="Complete"
+              placeholder={`Scan ${task.unit.unitCode}...`}
+              onScan={submitCompletion}
+            />
+            {errorMsg && (
+              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-700">
+                {errorMsg}
+              </div>
+            )}
+            <div className="flex justify-end pt-1">
+              <Button size="sm" type="button" variant="outline" onClick={onClose} disabled={completing} className="min-h-[44px]">
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5 text-xs">
           <div>
             <label className="mb-1 block font-semibold text-slate-700">
@@ -327,6 +367,7 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
             </Button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

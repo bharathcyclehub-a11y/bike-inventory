@@ -10,7 +10,7 @@ import { reviewTempStockEntry, userCanReviewTempStock } from "@/lib/stock/temp-e
 const actionSchema = z.object({
   action: z.enum(["approve", "reject", "edit"]),
   binId: z.string().min(1).optional(),
-  quantity: z.number().int().min(1).max(100).optional(),
+  quantity: z.number().int().min(1).max(200).optional(),
   notes: z.string().trim().max(300).optional(),
 });
 

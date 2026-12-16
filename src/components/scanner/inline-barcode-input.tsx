@@ -18,13 +18,15 @@ interface InlineBarcodeInputProps {
   autoFocus?: boolean;
   buttonLabel?: string;
   hideSubmitButton?: boolean;
+  /** When true, mounts with the camera barcode scanner already open. */
+  autoOpenCamera?: boolean;
   /** When true, clicking the submit button while the input is empty opens the camera scanner instead of being disabled. */
   emptySubmitOpensCamera?: boolean;
   /** Incrementing this counter focuses the input (and opens camera if `openCameraOnTrigger` is true). */
   focusTrigger?: number;
   continuous?: boolean;
-  feedback?: "success" | "error" | null;
-  onScan: (barcode: string) => boolean | void | Promise<boolean | void>;
+  feedback?: "success" | "warning" | "error" | null;
+  onScan: (barcode: string) => boolean | "warning" | void | Promise<boolean | "warning" | void>;
 }
 
 /**
@@ -40,6 +42,7 @@ export function InlineBarcodeInput({
   autoFocus = false,
   buttonLabel = "Add",
   hideSubmitButton = false,
+  autoOpenCamera = false,
   emptySubmitOpensCamera = false,
   focusTrigger,
   continuous = false,
@@ -47,9 +50,9 @@ export function InlineBarcodeInput({
   onScan,
 }: InlineBarcodeInputProps) {
   const [value, setValue] = useState("");
-  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraActive, setCameraActive] = useState(autoOpenCamera);
   const [cameraError, setCameraError] = useState("");
-  const [flash, setFlash] = useState<"success" | "error" | null>(null);
+  const [flash, setFlash] = useState<"success" | "warning" | "error" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const lastScanRef = useRef<{ code: string; at: number } | null>(null);
 
@@ -68,6 +71,9 @@ export function InlineBarcodeInput({
       if (outcome === false) {
         setFlash("error");
         playScanSound("error");
+      } else if (outcome === "warning") {
+        setFlash("warning");
+        playScanSound("warning");
       } else {
         setFlash("success");
         playScanSound("success");
@@ -84,9 +90,11 @@ export function InlineBarcodeInput({
   const ringClass =
     activeTone === "success"
       ? "border-[#059669] bg-[#ECFDF5]/50 ring-2 ring-[#A7F3D0]"
-      : activeTone === "error"
-        ? "border-[#BE123C] bg-[#FFF1F2]/50 ring-2 ring-[#FECDD3]"
-        : "border-slate-300 bg-white focus:border-slate-900 focus:ring-1 focus:ring-slate-900";
+      : activeTone === "warning"
+        ? "border-amber-500 bg-amber-50/60 ring-2 ring-amber-200"
+        : activeTone === "error"
+          ? "border-[#BE123C] bg-[#FFF1F2]/50 ring-2 ring-[#FECDD3]"
+          : "border-slate-300 bg-white focus:border-slate-900 focus:ring-1 focus:ring-slate-900";
 
   return (
     <div className="space-y-2">

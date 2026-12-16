@@ -470,6 +470,7 @@ model User {
   createdDiscountTerms VendorDiscountTerm[] @relation("DiscountTermCreatedBy")
 
   // Assembly & Build-line
+  receivedUnits            InventoryUnit[]  @relation("UnitReceivedBy")
   assembledUnits           InventoryUnit[]  @relation("UnitAssembler")
   finalQcUnits             InventoryUnit[]  @relation("UnitFinalQcBy")
   assignedAssemblyTasks    AssemblyTask[]   @relation("AssignedMechanic")
@@ -925,6 +926,8 @@ model InventoryUnit {
   assembledAt        DateTime?      @map("assembled_at")
   assemblyLevel      AssemblyLevel? @map("assembly_level")
   receivedAt         DateTime?      @map("received_at")
+  receivedById       String?        @map("received_by_id")
+  receivedBy         User?          @relation("UnitReceivedBy", fields: [receivedById], references: [id], onDelete: SetNull)
   lastFinalQcAt         DateTime?      @map("last_final_qc_at")
   lastFinalQcById       String?        @map("last_final_qc_by_id")
   lastFinalQcBy         User?          @relation("UnitFinalQcBy", fields: [lastFinalQcById], references: [id], onDelete: SetNull)
@@ -980,6 +983,7 @@ model InventoryUnit {
   // InboundShipment delete -- unindexed that is a sequential scan of every unit ever received.
   @@index([inboundShipmentId])
   @@index([inboundLineItemId])
+  @@index([receivedById])
   // The Awaiting and no-assembly lists filter `nonAssemblable` + `status` ALWAYS and scope to a
   // warehouse only SOMETIMES (api/assembly/tasks/route.ts awaitingBase + listWhere, R8, R42), so
   // the boolean leads and warehouseId trails: the (nonAssemblable, status) prefix serves the
@@ -2192,6 +2196,12 @@ model VendorIssue {
   priority            IssuePriority     @default(MEDIUM)
   billId              String?
   bill                VendorBill?       @relation(fields: [billId], references: [id])
+  inboundShipmentId   String?           @map("inbound_shipment_id")
+  inboundShipment     InboundShipment?  @relation("InboundDiscrepancies", fields: [inboundShipmentId], references: [id], onDelete: SetNull)
+  inboundLineItemId   String?           @map("inbound_line_item_id")
+  inboundLineItem     InboundLineItem?  @relation("InboundLineDiscrepancies", fields: [inboundLineItemId], references: [id], onDelete: SetNull)
+  affectedSerials     String[]          @default([]) @map("affected_serials")
+  discrepancyQty      Int?              @map("discrepancy_qty")
   photoUrls           String[]
   docLink             String? // optional supporting document/spreadsheet link for the brand to verify
   suggestedResolution String?
@@ -2208,6 +2218,8 @@ model VendorIssue {
   @@index([priority])
   @@index([createdAt])
   @@index([issueSource])
+  @@index([inboundShipmentId, status])
+  @@index([inboundLineItemId])
 }
 
 // Append-only follow-up log on an issue — Hamsa/Suma add a timestamped note each time they chase
@@ -2800,6 +2812,7 @@ model InboundShipment {
   lineItems      InboundLineItem[]
   preBookings    PreBooking[]
   inventoryUnits InventoryUnit[]
+  discrepancies  VendorIssue[]     @relation("InboundDiscrepancies")
 
   @@index([status])
   @@index([brandId])
@@ -2859,6 +2872,7 @@ model InboundLineItem {
 
   preBooking PreBooking?     @relation("PreBookingLineItem")
   units      InventoryUnit[] @relation("LineItemUnits")
+  discrepancies VendorIssue[] @relation("InboundLineDiscrepancies")
 
   @@index([shipmentId])
   @@index([productId])

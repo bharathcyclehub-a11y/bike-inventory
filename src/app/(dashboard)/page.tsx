@@ -312,17 +312,23 @@ function InwardsEODReport() {
   );
 }
 
+const NON_LANDING_ROUTES = new Set(["/", "/work", "/desktop"]);
+
 export default function DashboardPage() {
   const router = useRouter();
   const { modules, can, loading: permsLoading } = usePermissions();
 
+  const canViewDashboard = !permsLoading && can("dashboard", "view");
+  const firstRoute = !permsLoading
+    ? modules.find(
+        (m) => m.key !== "work" && m.route && !NON_LANDING_ROUTES.has(m.route)
+      )?.route
+    : undefined;
+
   useEffect(() => {
-    if (permsLoading) return;
-    if (!can("dashboard", "view")) {
-      const firstRoute = modules.find((m) => m.route && m.route !== "/")?.route;
-      if (firstRoute) router.replace(firstRoute);
-    }
-  }, [permsLoading, can, modules, router]);
+    if (permsLoading || canViewDashboard) return;
+    if (firstRoute) router.replace(firstRoute);
+  }, [permsLoading, canViewDashboard, firstRoute, router]);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -340,13 +346,18 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
+    if (permsLoading) return;
+    if (!canViewDashboard) {
+      if (!firstRoute) setLoading(false);
+      return;
+    }
     let cancelled = false;
     (async () => {
       await load();
       if (!cancelled) setLoading(false);
     })();
     return () => { cancelled = true; };
-  }, [load]);
+  }, [permsLoading, canViewDashboard, firstRoute, load]);
 
   async function retry() {
     setLoading(true);

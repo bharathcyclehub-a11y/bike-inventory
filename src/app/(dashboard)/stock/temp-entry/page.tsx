@@ -34,6 +34,10 @@ interface ProductOption {
   sku: string;
   name: string;
   color: string | null;
+  packingType?: "SKD" | "CKD";
+  cyclesPerBox?: 1 | 2;
+  isSpecialPacking?: boolean;
+  packingLabel?: string;
   brand: { name: string } | null;
 }
 
@@ -94,6 +98,7 @@ export default function TempStockEntryPage() {
   // Entry form state
   const [selectedWarehouseId, setSelectedWarehouseId] = useState("");
   const [selectedBinId, setSelectedBinId] = useState("");
+  const [entryUnit, setEntryUnit] = useState<"CYCLES" | "BOXES">("BOXES");
   const [rowQtyMap, setRowQtyMap] = useState<Record<string, string>>({});
   const getRowQty = (id: string) => Math.max(0, Math.min(100, parseInt(rowQtyMap[id] ?? "", 10) || 0));
   const [search, setSearch] = useState("");
@@ -215,6 +220,7 @@ export default function TempStockEntryPage() {
         binId: selectedBinId,
         productId: product.id,
         quantity,
+        entryUnit,
         entryMethod: "TYPED",
       },
     });
@@ -230,7 +236,7 @@ export default function TempStockEntryPage() {
     });
     setMessage({
       type: "ok",
-      text: `Staged (TYPED ×${res.data.quantity}): ${product.name} in ${res.data.bin.code}`,
+      text: `Staged (TYPED ×${res.data.quantity} ${res.data.quantity === 1 ? "cycle" : "cycles"}): ${product.name} in ${res.data.bin.code}`,
     });
     void loadData(true);
   }
@@ -260,6 +266,7 @@ export default function TempStockEntryPage() {
           binId: selectedBinId,
           productId: item.product.id,
           quantity: item.quantity,
+          entryUnit,
           entryMethod: "TYPED",
         },
       });
@@ -628,9 +635,40 @@ export default function TempStockEntryPage() {
 
             {/* Search & Add (no scanner tab needed in Temp Stock) */}
             <div className="space-y-2.5 pt-1 border-t border-slate-100">
-              <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 block">
-                2. Search &amp; Add Products
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 block">
+                  2. Search &amp; Add Products
+                </label>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setEntryUnit("BOXES")}
+                    className={`rounded-md px-2 py-1 transition-colors cursor-pointer ${
+                      entryUnit === "BOXES"
+                        ? "bg-slate-900 text-white"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Boxes (SKD/CKD)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEntryUnit("CYCLES")}
+                    className={`rounded-md px-2 py-1 transition-colors cursor-pointer ${
+                      entryUnit === "CYCLES"
+                        ? "bg-slate-900 text-white"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Loose Cycles
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {entryUnit === "BOXES"
+                  ? "Box count: SKD 1/Box = ×1 cycle · CKD & 2/Box cartons = ×2 cycles per box automatically."
+                  : "Loose cycle count: every number entered adds that exact cycle count."}
+              </p>
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                 <input
@@ -659,9 +697,15 @@ export default function TempStockEntryPage() {
 
               {searchResults.length > 0 && (() => {
                 const selectedRows = searchResults
-                  .map((p) => ({ p, q: getRowQty(p.id) }))
+                  .map((p) => {
+                    const q = getRowQty(p.id);
+                    const cpb = p.cyclesPerBox === 2 ? 2 : 1;
+                    const cycles = entryUnit === "BOXES" ? q * cpb : q;
+                    return { p, q, cycles };
+                  })
                   .filter((x) => x.q > 0);
-                const selectedTotalUnits = selectedRows.reduce((s, x) => s + x.q, 0);
+                const selectedTotalEntered = selectedRows.reduce((s, x) => s + x.q, 0);
+                const selectedTotalCycles = selectedRows.reduce((s, x) => s + x.cycles, 0);
                 return (
                   <div className="space-y-2">
                     {selectedRows.length > 0 && (
@@ -672,7 +716,9 @@ export default function TempStockEntryPage() {
                         className="w-full h-10 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <span>
-                          Add All Entered ({selectedTotalUnits} {selectedTotalUnits === 1 ? "unit" : "units"} · {selectedRows.length} {selectedRows.length === 1 ? "item" : "items"})
+                          {entryUnit === "BOXES" && selectedTotalCycles !== selectedTotalEntered
+                            ? `Add All Entered (${selectedTotalEntered} boxes → ${selectedTotalCycles} cycles · ${selectedRows.length} items)`
+                            : `Add All Entered (${selectedTotalCycles} ${selectedTotalCycles === 1 ? "cycle" : "cycles"} · ${selectedRows.length} ${selectedRows.length === 1 ? "item" : "items"})`}
                         </span>
                       </button>
                     )}
@@ -680,6 +726,8 @@ export default function TempStockEntryPage() {
                       {searchResults.map((p) => {
                         const rawQty = rowQtyMap[p.id] ?? "";
                         const rowQty = getRowQty(p.id);
+                        const cpb = p.cyclesPerBox === 2 ? 2 : 1;
+                        const resolvedCycles = entryUnit === "BOXES" ? (rowQty || 1) * cpb : rowQty || 1;
                         return (
                           <div
                             key={p.id}
@@ -704,7 +752,20 @@ export default function TempStockEntryPage() {
                               }`}
                             />
                             <div className="min-w-0 flex-1">
-                              <p className="text-xs font-semibold text-slate-900 break-words">{p.name}</p>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-xs font-semibold text-slate-900 break-words">{p.name}</p>
+                                {p.packingLabel && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                      cpb === 2
+                                        ? "bg-indigo-100 text-indigo-800"
+                                        : "bg-slate-100 text-slate-600"
+                                    }`}
+                                  >
+                                    {p.packingLabel}
+                                  </span>
+                                )}
+                              </div>
                               <p className="text-[11px] font-mono text-slate-500">
                                 {p.sku}
                                 {p.brand ? ` · ${p.brand.name}` : ""}
@@ -717,7 +778,9 @@ export default function TempStockEntryPage() {
                               onClick={() => void handleTypedAdd(p)}
                               className="shrink-0 h-8 rounded-md bg-slate-900 hover:bg-slate-800 text-white px-2.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
                             >
-                              + Add{rowQty > 0 ? ` ×${rowQty}` : ""}
+                              {entryUnit === "BOXES" && cpb === 2
+                                ? `+ ${rowQty || 1} box (${resolvedCycles}c)`
+                                : `+ Add${rowQty > 0 ? ` ×${rowQty}` : ""}`}
                             </button>
                           </div>
                         );
@@ -1077,6 +1140,17 @@ export default function TempStockEntryPage() {
                                       <span className="font-mono text-xs font-bold text-slate-900 tabular-nums">
                                         ×{e.quantity}
                                       </span>
+                                      {e.product.packingLabel && (
+                                        <span
+                                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                            e.product.cyclesPerBox === 2
+                                              ? "bg-indigo-100 text-indigo-800"
+                                              : "bg-slate-100 text-slate-600"
+                                          }`}
+                                        >
+                                          {e.product.packingLabel}
+                                        </span>
+                                      )}
                                       {e.status !== "PENDING" && (
                                         <span
                                           className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
@@ -1124,10 +1198,10 @@ export default function TempStockEntryPage() {
                                         <input
                                           type="number"
                                           min={1}
-                                          max={100}
+                                          max={200}
                                           value={editQty}
                                           onChange={(ev) =>
-                                            setEditQty(Math.max(1, Math.min(100, Number(ev.target.value) || 1)))
+                                            setEditQty(Math.max(1, Math.min(200, Number(ev.target.value) || 1)))
                                           }
                                           className="h-8 w-14 rounded-lg border border-slate-300 bg-white px-2 text-xs font-mono text-center"
                                         />

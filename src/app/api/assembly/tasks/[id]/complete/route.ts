@@ -9,6 +9,7 @@ import { userCan } from "@/lib/rbac";
 import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
+import { requireWarehouseAssemblyBin } from "@/lib/units/assembly-bin";
 import { placeUnitsInBin } from "@/lib/units/bins";
 import { validateFinalQcChecklist } from "@/lib/units/qc-checklist";
 
@@ -213,20 +214,27 @@ export async function POST(
       }
 
       // 3. Relocate via placeUnitsInBin so BinStock + nonAssemblable stay authoritative
-      if (!isQcFail && destinationBinId && destinationBinId !== task.unit.binId) {
-        await placeUnitsInBin(tx, [task.unitId], destinationBinId);
-        await tx.binMovementLog.create({
-          data: {
-            warehouseId: task.warehouseId,
-            unitId: task.unitId,
-            productId: task.unit.productId,
-            quantity: 1,
-            fromBinId: task.unit.binId,
-            toBinId: destinationBinId,
-            reason: `${task.activityType} completed — moved to bin by ${mechanicName}`,
-            movedById: user.id,
-          },
-        });
+      if (!isQcFail) {
+        const targetBinId =
+          destinationBinId ||
+          (task.activityType === "ASSEMBLY"
+            ? (await requireWarehouseAssemblyBin(tx, task.warehouseId)).id
+            : undefined);
+        if (targetBinId && targetBinId !== task.unit.binId) {
+          await placeUnitsInBin(tx, [task.unitId], targetBinId);
+          await tx.binMovementLog.create({
+            data: {
+              warehouseId: task.warehouseId,
+              unitId: task.unitId,
+              productId: task.unit.productId,
+              quantity: 1,
+              fromBinId: task.unit.binId,
+              toBinId: targetBinId,
+              reason: `${task.activityType} completed — moved to bin by ${mechanicName}`,
+              movedById: user.id,
+            },
+          });
+        }
       }
 
       // 4. Payroll earn-sync: ONLY first full ASSEMBLY writes AssemblyLog

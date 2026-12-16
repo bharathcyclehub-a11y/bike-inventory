@@ -39,6 +39,11 @@ export const NOTIFICATION_EVENTS = {
     description: "An inbound shipment was marked DELIVERED",
     defaults: { push: true },
   },
+  "inbound.discrepancy": {
+    label: "Inbound receiving shortage or damage",
+    description: "Warehouse staff reported a shortage, damaged carton, or physical discrepancy during inward receiving",
+    defaults: { push: true },
+  },
   "zoho.pull_started": {
     label: "Zoho pull started",
     description: "Someone started a bills or invoices pull from Zoho Books or Zakya",

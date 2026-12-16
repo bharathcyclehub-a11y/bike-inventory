@@ -6,9 +6,13 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan, usersWithPermission } from "@/lib/rbac";
-import { listWarehouses } from "@/lib/warehouses";
+import { listWarehouses, warehouseById } from "@/lib/warehouses";
 import { getUserSiteScope, isSiteScoped, scopedStoreIds } from "@/lib/site-scope";
 import { getWarehouseQtyMap } from "@/lib/stock-location";
+import {
+  listPaginatedTransferableUnits,
+  lookupTransferableUnitForWarehouse,
+} from "@/lib/transfers/sendable-units";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("transfer-orders:workspace");
@@ -218,25 +222,12 @@ export async function GET(req: NextRequest) {
           })
         : Promise.resolve([]),
       effectiveWarehouseId
-        ? prisma.inventoryUnit.findMany({
-            where: {
-              warehouseId: effectiveWarehouseId,
-              status: {
-                in: ["RECEIVED", "PUT_AWAY", "ASSIGNED", "IN_ASSEMBLY", "ASSEMBLED", "RESERVED", "RETURNED"],
-              },
-              reservedForDeliveryId: null,
-            },
-            orderBy: [{ unitCode: "asc" }],
-            take: 300,
-            select: {
-              id: true,
-              unitCode: true,
-              productId: true,
-              product: { select: { name: true, sku: true } },
-              bin: { select: { code: true } },
-            },
+        ? listPaginatedTransferableUnits(prisma, {
+            warehouseId: effectiveWarehouseId,
+            limit: 24,
+            offset: 0,
           })
-        : Promise.resolve([]),
+        : Promise.resolve({ units: [], total: 0, hasMore: false, limit: 24, offset: 0 }),
     ]);
 
     const senderStaff = rawSenderStaff.map((u) => ({
@@ -246,15 +237,6 @@ export async function GET(req: NextRequest) {
       // Kept for older clients: first assignment, or null when unassigned/multi.
       warehouseId: u.warehouseAssignments.length === 1 ? u.warehouseAssignments[0].warehouseId : null,
       roleLabel: u.role.name,
-    }));
-
-    const availableSourceUnits = rawSourceUnits.map((u) => ({
-      id: u.id,
-      unitCode: u.unitCode,
-      productId: u.productId,
-      productName: u.product.name,
-      productSku: u.product.sku,
-      binCode: u.bin?.code ?? null,
     }));
 
     return successResponse({
@@ -273,7 +255,9 @@ export async function GET(req: NextRequest) {
       managerOpen,
       managerAlerts,
       senderStaff,
-      availableSourceUnits,
+      availableSourceUnits: rawSourceUnits.units,
+      availableSourceUnitsTotal: rawSourceUnits.total,
+      availableSourceUnitsHasMore: rawSourceUnits.hasMore,
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
@@ -283,32 +267,113 @@ export async function GET(req: NextRequest) {
   }
 }
 
-const availabilitySchema = z.object({
-  action: z.literal("availability"),
-  fromWarehouseId: z.string().min(1),
-  productIds: z.array(z.string().min(1)).max(50),
-});
+const workspaceActionSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("availability"),
+    fromWarehouseId: z.string().min(1),
+    productIds: z.array(z.string().min(1)).max(50),
+  }),
+  z.object({
+    action: z.literal("source-units"),
+    warehouseId: z.string().min(1),
+    query: z.string().max(120).optional(),
+    offset: z.number().int().min(0).max(50000).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }),
+  z.object({
+    action: z.literal("lookup-unit"),
+    warehouseId: z.string().min(1),
+    barcode: z.string().trim().min(1, "Scan or enter a cycle barcode"),
+  }),
+]);
+
+async function resolveAuthorizedSourceWarehouse(
+  user: Awaited<ReturnType<typeof requireFeature>>,
+  warehouseId: string,
+  requireSendPermission: boolean
+) {
+  if (requireSendPermission) {
+    const [canEdit, canCreate] = await Promise.all([
+      userCan(user.id, "transfers", "edit"),
+      userCan(user.id, "transfers", "create"),
+    ]);
+    if (!canEdit && !canCreate) {
+      throw new AuthError("You do not have permission to send stock transfers", 403);
+    }
+  }
+  const sourceWh = await warehouseById(warehouseId);
+  if (!sourceWh) {
+    return { ok: false as const, status: 400, error: "The selected location is not an active warehouse." };
+  }
+  const scope = getUserSiteScope(user);
+  const assignedStores = scopedStoreIds(scope);
+  if (user.warehouseIds.length > 0 && !user.warehouseIds.includes(sourceWh.id)) {
+    return {
+      ok: false as const,
+      status: 403,
+      error: "You can only access stock from your assigned warehouses.",
+    };
+  }
+  if (assignedStores.length > 0 && !assignedStores.includes(sourceWh.storeId)) {
+    return {
+      ok: false as const,
+      status: 403,
+      error: "You can only access stock within your assigned stores.",
+    };
+  }
+  return { ok: true as const, sourceWh, assignedStores };
+}
 
 /**
- * POST /api/transfer-orders/workspace  { action: "availability", fromWarehouseId, productIds }
+ * POST /api/transfer-orders/workspace
  *
- * How many of each product the chosen "Bring From" location holds — shown on the Request Stock
- * screen as "12 available at BCC Warehouse". Advice only: a request may ask for more, and the
- * sender sends what they actually have (the rest stays open).
+ * Actions:
+ * - `availability`: warehouse qty counts for "Bring From" product picker
+ * - `source-units`: paginated & searchable live transferable units for a source warehouse
+ * - `lookup-unit`: validate a single scanned barcode directly against the database
  */
 export async function POST(req: NextRequest) {
   try {
-    await requireFeature("transfers", "view");
-    const body = availabilitySchema.parse(await req.json());
-    const qty = await getWarehouseQtyMap(body.productIds, body.fromWarehouseId);
-    return successResponse(Object.fromEntries(body.productIds.map((id) => [id, qty.get(id) ?? 0])));
+    const user = await requireFeature("transfers", "view");
+    const body = workspaceActionSchema.parse(await req.json());
+
+    if (body.action === "availability") {
+      const qty = await getWarehouseQtyMap(body.productIds, body.fromWarehouseId);
+      return successResponse(Object.fromEntries(body.productIds.map((id) => [id, qty.get(id) ?? 0])));
+    }
+
+    if (body.action === "source-units") {
+      const access = await resolveAuthorizedSourceWarehouse(user, body.warehouseId, false);
+      if (!access.ok) return errorResponse(access.error, access.status);
+      const page = await listPaginatedTransferableUnits(prisma, {
+        warehouseId: access.sourceWh.id,
+        query: body.query,
+        offset: body.offset,
+        limit: body.limit,
+      });
+      return successResponse(page);
+    }
+
+    const access = await resolveAuthorizedSourceWarehouse(user, body.warehouseId, true);
+    if (!access.ok) return errorResponse(access.error, access.status);
+
+    const lookup = await lookupTransferableUnitForWarehouse(prisma, {
+      warehouseId: access.sourceWh.id,
+      warehouseName: access.sourceWh.name,
+      rawCode: body.barcode,
+      allowedStoreIds: access.assignedStores,
+    });
+    if (!lookup.ok) {
+      return errorResponse(lookup.reason, lookup.httpStatus);
+    }
+    return successResponse({ ok: true, unit: lookup.unit });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     if (error instanceof z.ZodError) {
       return errorResponse(error.issues[0]?.message ?? "Invalid request", 400);
     }
-    const message = error instanceof Error ? error.message : "Failed to check availability";
-    log.error("transfer availability failed", { message });
+    const message = error instanceof Error ? error.message : "Failed transfer workspace request";
+    log.error("transfer workspace POST failed", { message });
     return errorResponse(message, 400);
   }
 }

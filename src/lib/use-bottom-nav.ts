@@ -57,6 +57,7 @@ export function useBottomNav(): { tabs: BottomNavTab[]; loading: boolean; hasNav
     const resolved: BottomNavTab[] = [];
 
     for (const href of navTabs) {
+      if (href === "/work") continue;
       const granted = modules.find((m) => m.route === href);
       if (!granted) continue; // pinned, then the grant went away — skip it silently
       resolved.push({

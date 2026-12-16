@@ -7,19 +7,21 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireAuth, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { reviewTempStockEntry, userCanReviewTempStock } from "@/lib/stock/temp-entry";
+import { resolveProductPacking } from "@/lib/packing";
 import { canAccessWarehouse, getUserSiteScope, scopedStoreIds, type SiteScopeSource } from "@/lib/site-scope";
 
 const createSchema = z.object({
   binId: z.string().min(1),
   productId: z.string().min(1).optional(),
   barcode: z.string().trim().optional(),
-  quantity: z.number().int().min(1).max(100).default(1),
+  quantity: z.number().int().min(1).max(200).default(1),
+  entryUnit: z.enum(["CYCLES", "BOXES"]).default("CYCLES"),
   entryMethod: z.enum(["SCANNED", "TYPED"]),
   notes: z.string().trim().max(300).optional(),
 });
 
 const bulkReviewSchema = z.object({
-  ids: z.array(z.string().min(1)).min(1).max(100),
+  ids: z.array(z.string().min(1)).min(1).max(500),
   action: z.enum(["approve", "reject"]),
 });
 
@@ -94,13 +96,32 @@ export async function GET(req: NextRequest) {
           sku: true,
           name: true,
           color: true,
+          packingType: true,
+          cyclesPerBox: true,
           brand: { select: { name: true } },
           category: { select: { name: true } },
         },
         take: 40,
         orderBy: { name: "asc" },
       });
-      return successResponse({ products });
+      return successResponse({
+        products: products.map((p) => {
+          const packing = resolveProductPacking({
+            packingType: p.packingType,
+            cyclesPerBox: p.cyclesPerBox,
+            name: p.name,
+            sku: p.sku,
+            brandName: p.brand?.name ?? null,
+          });
+          return {
+            ...p,
+            packingType: packing.packingType,
+            cyclesPerBox: packing.cyclesPerBox,
+            isSpecialPacking: packing.isSpecialPacking,
+            packingLabel: packing.shortLabel,
+          };
+        }),
+      });
     }
 
     const requestedWarehouseId = req.nextUrl.searchParams.get("warehouseId")?.trim() || null;
@@ -132,6 +153,8 @@ export async function GET(req: NextRequest) {
               sku: true,
               name: true,
               color: true,
+              packingType: true,
+              cyclesPerBox: true,
               brand: { select: { name: true } },
             },
           },
@@ -144,10 +167,26 @@ export async function GET(req: NextRequest) {
     ]);
 
     // Return exact persisted approvedUnitIds so printing never pulls unrelated units from the same bin.
-    const enrichedEntries = entries.map((e) => ({
-      ...e,
-      unitIds: e.status === "APPROVED" ? e.approvedUnitIds : [],
-    }));
+    const enrichedEntries = entries.map((e) => {
+      const packing = resolveProductPacking({
+        packingType: e.product.packingType,
+        cyclesPerBox: e.product.cyclesPerBox,
+        name: e.product.name,
+        sku: e.product.sku,
+        brandName: e.product.brand?.name ?? null,
+      });
+      return {
+        ...e,
+        product: {
+          ...e.product,
+          packingType: packing.packingType,
+          cyclesPerBox: packing.cyclesPerBox,
+          isSpecialPacking: packing.isSpecialPacking,
+          packingLabel: packing.shortLabel,
+        },
+        unitIds: e.status === "APPROVED" ? e.approvedUnitIds : [],
+      };
+    });
 
     const canApprove = canEditTemp || canEditStock || canApproveAudit;
     return successResponse({
@@ -244,7 +283,21 @@ export async function POST(req: NextRequest) {
       if (!activeProd) productId = null;
     }
 
-    if (!productId) {
+    const targetProduct = productId
+      ? await prisma.product.findFirst({
+          where: { id: productId, status: "ACTIVE" },
+          select: {
+            id: true,
+            sku: true,
+            name: true,
+            packingType: true,
+            cyclesPerBox: true,
+            brand: { select: { name: true } },
+          },
+        })
+      : null;
+
+    if (!targetProduct) {
       return errorResponse(
         scannedCode
           ? `Barcode "${scannedCode}" did not match any product in catalog. Use Search to pick it.`
@@ -253,15 +306,33 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const packing = resolveProductPacking({
+      packingType: targetProduct.packingType,
+      cyclesPerBox: targetProduct.cyclesPerBox,
+      name: targetProduct.name,
+      sku: targetProduct.sku,
+      brandName: targetProduct.brand?.name ?? null,
+    });
+    const finalQuantity =
+      input.entryUnit === "BOXES" ? input.quantity * packing.cyclesPerBox : input.quantity;
+    if (finalQuantity > 400) {
+      return errorResponse("Quantity exceeds per-entry limit (400 cycles)", 400);
+    }
+    const autoBoxNote =
+      input.entryUnit === "BOXES" && packing.cyclesPerBox > 1
+        ? `${input.quantity} box${input.quantity === 1 ? "" : "es"} (${packing.shortLabel})`
+        : "";
+    const mergedNotes = [autoBoxNote, input.notes].filter(Boolean).join(" · ") || null;
+
     const created = await prisma.tempStockEntry.create({
       data: {
         warehouseId: bin.warehouseId,
         binId: bin.id,
-        productId,
-        quantity: input.quantity,
+        productId: targetProduct.id,
+        quantity: finalQuantity,
         entryMethod: input.entryMethod,
         scannedCode,
-        notes: input.notes || null,
+        notes: mergedNotes,
         enteredById: user.id,
       },
       include: {
@@ -272,6 +343,8 @@ export async function POST(req: NextRequest) {
             sku: true,
             name: true,
             color: true,
+            packingType: true,
+            cyclesPerBox: true,
             brand: { select: { name: true } },
           },
         },
@@ -279,7 +352,19 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    return successResponse(created, 201);
+    return successResponse(
+      {
+        ...created,
+        product: {
+          ...created.product,
+          packingType: packing.packingType,
+          cyclesPerBox: packing.cyclesPerBox,
+          isSpecialPacking: packing.isSpecialPacking,
+          packingLabel: packing.shortLabel,
+        },
+      },
+      201
+    );
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed to save temp entry", 400);
@@ -326,7 +411,7 @@ export async function PATCH(req: NextRequest) {
           createdUnitIds,
         };
       },
-      { timeout: 60_000, maxWait: 10_000 }
+      { timeout: 120_000, maxWait: 10_000 }
     );
 
     return successResponse(result);

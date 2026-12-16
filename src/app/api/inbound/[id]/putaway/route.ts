@@ -5,6 +5,11 @@ import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import {
+  assertViewerCanAccessShipment,
+  redactShipmentFinancials,
+  resolveInboundViewerAccess,
+} from "@/lib/inbound/access";
 import { loadHomeBinRules, pickHomeBin } from "@/lib/bins/rule-match";
 import { BinMoveRefused, placeUnitsInBin } from "@/lib/units";
 import { assertRuleBin, RuleBinLocked } from "@/lib/inbound/rule-bin";
@@ -18,14 +23,20 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireFeature("inbound", "view");
+    const user = await requireFeature("inbound", "view");
+    const access = await resolveInboundViewerAccess(user);
     const { id } = await params;
 
     const shipment = await prisma.inboundShipment.findUnique({
       where: { id },
       include: {
         brand: { select: { id: true, name: true } },
+        warehouse: { select: { id: true, storeId: true } },
         category: { select: { id: true, name: true } },
+        inventoryUnits: {
+          select: { warehouse: { select: { id: true, storeId: true } } },
+          take: 5,
+        },
         lineItems: {
           include: {
             product: {
@@ -48,6 +59,16 @@ export async function GET(
     });
 
     if (!shipment) return errorResponse("Shipment not found", 404);
+
+    const accessCheck = assertViewerCanAccessShipment(access, {
+      approvedAt: shipment.approvedAt,
+      warehouseId: shipment.warehouseId,
+      warehouse: shipment.warehouse,
+      fallbackUnitWarehouses: shipment.inventoryUnits.map((u) => u.warehouse),
+    });
+    if (!accessCheck.allowed) {
+      return errorResponse(accessCheck.message, accessCheck.status);
+    }
 
     const { searchParams } = new URL(req.url);
     const queryWarehouseId = searchParams.get("warehouseId");
@@ -104,18 +125,33 @@ export async function GET(
       orderBy: { unitCode: "asc" },
     });
 
-    return successResponse({
-      shipment: {
-        id: shipment.id,
-        shipmentNo: shipment.shipmentNo,
-        brand: shipment.brand,
-        category: shipment.category,
-        putawayAt: shipment.putawayAt,
-      },
-      items: itemsWithSuggestions,
-      units,
-      warehouseId: queryWarehouseId ?? null,
-    });
+    const sanitizedItems = access.canSeeFinancials
+      ? itemsWithSuggestions
+      : itemsWithSuggestions.map((it) => ({
+          ...it,
+          rate: null,
+          amount: null,
+          gstPercent: null,
+          gstAmount: null,
+        }));
+
+    return successResponse(
+      redactShipmentFinancials(
+        {
+          shipment: {
+            id: shipment.id,
+            shipmentNo: shipment.shipmentNo,
+            brand: shipment.brand,
+            category: shipment.category,
+            putawayAt: shipment.putawayAt,
+          },
+          items: sanitizedItems,
+          units,
+          warehouseId: queryWarehouseId ?? shipment.warehouseId ?? null,
+        },
+        access
+      )
+    );
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     log.error("put-away details fetch failed", {
@@ -133,6 +169,7 @@ export async function POST(
   const { id } = await params;
   try {
     const user = await requireFeature("inbound", "approve");
+    const access = await resolveInboundViewerAccess(user);
     const scope = getUserSiteScope(user);
     const body = await req.json();
     const { items, round = 1, warehouseId } = body;
@@ -143,9 +180,31 @@ export async function POST(
 
     const shipment = await prisma.inboundShipment.findUnique({
       where: { id },
-      select: { id: true, shipmentNo: true, brandId: true, categoryId: true },
+      select: {
+        id: true,
+        shipmentNo: true,
+        brandId: true,
+        categoryId: true,
+        approvedAt: true,
+        warehouseId: true,
+        warehouse: { select: { id: true, storeId: true } },
+        inventoryUnits: {
+          select: { warehouse: { select: { id: true, storeId: true } } },
+          take: 5,
+        },
+      },
     });
     if (!shipment) return errorResponse("Shipment not found", 404);
+
+    const accessCheck = assertViewerCanAccessShipment(access, {
+      approvedAt: shipment.approvedAt,
+      warehouseId: shipment.warehouseId,
+      warehouse: shipment.warehouse,
+      fallbackUnitWarehouses: shipment.inventoryUnits.map((u) => u.warehouse),
+    });
+    if (!accessCheck.allowed) {
+      return errorResponse(accessCheck.message, accessCheck.status);
+    }
 
     let updatedCount = 0;
     let unitsPutAway = 0;

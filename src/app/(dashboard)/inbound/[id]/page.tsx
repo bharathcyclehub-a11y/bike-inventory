@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, use, useMemo, useRef } from "react";
+import { useState, useEffect, use, useMemo, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -29,7 +29,6 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { ActionConfirmation } from "@/components/ui/action-confirmation";
-import { InlineBarcodeInput } from "@/components/scanner/inline-barcode-input";
 import { UnitLabelSheet } from "@/components/units/unit-label-sheet";
 import { usePermissions } from "@/lib/use-permissions";
 import { useWarehouses } from "@/hooks/use-sites";
@@ -43,6 +42,11 @@ import {
 } from "@/lib/packing";
 import { formatDateTime } from "@/lib/utils";
 import { InboundReceiveSheet } from "./_components/inbound-receive-sheet";
+import {
+  LiveReceivingWorkspace,
+  type ReceivingTelemetry,
+} from "./_components/live-receiving-workspace";
+import { ManagerReceivingMonitor } from "./_components/manager-receiving-monitor";
 
 const log = createLogger("inward:detail");
 
@@ -54,6 +58,7 @@ interface LineItem {
     id: string;
     name: string;
     sku: string;
+    imageUrls?: string[];
     packingType?: PackingAssemblyType | null;
     cyclesPerBox?: number | null;
     brand?: { id: string; name: string } | null;
@@ -61,8 +66,8 @@ interface LineItem {
   } | null;
   sku: string | null;
   quantity: number;
-  rate: number;
-  amount: number;
+  rate: number | null;
+  amount: number | null;
   hsn: string | null;
   isSerialized: boolean;
   serialNumbers: string[];
@@ -86,11 +91,15 @@ interface ShipmentUnit {
   id: string;
   unitCode: string;
   status: string;
+  unitCondition?: string;
+  conditionNote?: string | null;
+  receivedAt?: string | null;
+  receivedBy?: { id: string; name: string } | null;
   binId: string | null;
   bin: { id: string; code: string; name: string } | null;
   inboundLineItemId: string | null;
   productId: string;
-  product: { id: string; name: string; sku: string };
+  product: { id: string; name: string; sku: string; imageUrls?: string[] };
   nonAssemblable: boolean;
 }
 
@@ -99,6 +108,7 @@ interface Bin {
   code: string;
   name: string;
   location: string;
+  warehouseId?: string;
 }
 
 interface PutawayItemInfo {
@@ -110,11 +120,28 @@ interface PutawayItemInfo {
 interface ShipmentApprovalPolicy {
   canApprove: boolean;
   canReject: boolean;
-  restrictionCode: "NO_PERMISSION" | "SELF_APPROVAL" | "CROSS_WAREHOUSE" | "ALREADY_APPROVED" | "RETURNED" | null;
+  restrictionCode:
+    | "NO_PERMISSION"
+    | "SELF_APPROVAL"
+    | "CROSS_WAREHOUSE"
+    | "ALREADY_APPROVED"
+    | "RETURNED"
+    | null;
   restrictionReason: string | null;
   receivingWarehouse: { id: string; name: string; code: string; storeId: string } | null;
   createdBy: { id: string; name: string; roleName: string | null };
   eligibleApprovers: Array<{ id: string; name: string; roleName: string }>;
+}
+
+interface ViewerAccess {
+  dashboardRole: "MANAGER" | "STAFF";
+  isStaffReceiverOnly: boolean;
+  canApprove: boolean;
+  canIntake: boolean;
+  canReceive: boolean;
+  canDelete: boolean;
+  canPrintLabels: boolean;
+  canSeeFinancials: boolean;
 }
 
 interface Shipment {
@@ -126,8 +153,9 @@ interface Shipment {
   billDate: string;
   expectedDeliveryDate: string;
   status: string;
-  totalAmount: number;
+  totalAmount: number | null;
   totalItems: number;
+  financialsRedacted?: boolean;
   approvedAt: string | null;
   approvedBy: { name: string; role?: { name: string } | null } | null;
   rejectedAt: string | null;
@@ -145,6 +173,7 @@ interface Shipment {
   vehiclePhotoUrl: string | null;
   brand: { name: string };
   vendor: { id: string; name: string } | null;
+  warehouseId?: string | null;
   warehouse?: { id: string; name: string; code: string; storeId: string } | null;
   createdBy: { name: string; role?: { name: string } | null };
   deliveredBy: { name: string } | null;
@@ -153,18 +182,34 @@ interface Shipment {
   createdAt: string;
   lineItems: LineItem[];
   inventoryUnits?: ShipmentUnit[];
-  preBookings: { id: string; customerName: string; customerPhone: string | null; status: string; productName: string }[];
+  preBookings: {
+    id: string;
+    customerName: string;
+    customerPhone: string | null;
+    status: string;
+    productName: string;
+  }[];
   vendorBillId: string | null;
   vendorBill: { vendorId: string } | null;
   approvalPolicy?: ShipmentApprovalPolicy;
+  viewerAccess?: ViewerAccess;
+  receivingTelemetry?: ReceivingTelemetry;
 }
 
 function formatINR(n: number) {
-  return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(n);
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    maximumFractionDigits: 0,
+  }).format(n);
 }
 
 function formatDate(d: string) {
-  return new Date(d).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+  return new Date(d).toLocaleDateString("en-IN", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }
 
 export default function InwardDetailPage({
@@ -179,11 +224,11 @@ export default function InwardDetailPage({
   const backHref = sp?.returnTo && sp.returnTo.startsWith("/inbound") ? sp.returnTo : "/inbound";
   const router = useRouter();
   const { canCreate, canEdit, canApprove, canDelete, canView } = usePermissions();
-  const canIntake = canCreate("inbound");
-  const canApproveInward = canApprove("inbound");
-  const canDeliver = canEdit("inbound");
-  const canDeleteInward = canDelete("inbound");
-  const canPrintLabels = canCreate("barcode") || canView("inbound");
+  const canIntakePerm = canCreate("inbound");
+  const canApprovePerm = canApprove("inbound");
+  const canDeliverPerm = canEdit("inbound");
+  const canDeletePerm = canDelete("inbound");
+  const canPrintPerm = canCreate("barcode") || canView("inbound");
   const canUpdateProductMaster = canEdit("stock") || canEdit("product_catalog");
 
   const [shipment, setShipment] = useState<Shipment | null>(null);
@@ -194,9 +239,8 @@ export default function InwardDetailPage({
   const [actionLoading, setActionLoading] = useState(false);
   const [itemLoading, setItemLoading] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
-  const [scanBanner, setScanBanner] = useState<{ type: "success" | "error"; text: string } | null>(null);
-  const [scanBusy, setScanBusy] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [scannerFocusTrigger, setScannerFocusTrigger] = useState(0);
   const [labelsModalTarget, setLabelsModalTarget] = useState<{
     inboundShipmentId?: string;
     unitIds?: string[];
@@ -210,12 +254,16 @@ export default function InwardDetailPage({
   const rejectDialogRef = useRef<HTMLDialogElement>(null);
   const issueDialogRef = useRef<HTMLDialogElement>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const packingDialogRef = useRef<HTMLDialogElement>(null);
   const approvingRef = useRef(false);
   const receivingSectionRef = useRef<HTMLDivElement>(null);
   const [correctionBillNo, setCorrectionBillNo] = useState("");
   const [correctionNotes, setCorrectionNotes] = useState("");
 
-  const [successMsg, setSuccessMsg] = useState<{ shipmentNo: string; deliveredCount: number } | null>(null);
+  const [successMsg, setSuccessMsg] = useState<{
+    shipmentNo: string;
+    deliveredCount: number;
+  } | null>(null);
   const [confirmation, setConfirmation] = useState<{
     type: "success" | "error" | "warning";
     title: string;
@@ -244,28 +292,48 @@ export default function InwardDetailPage({
   const [putawayItems, setPutawayItems] = useState<Record<string, PutawayItemInfo>>({});
   const [scanFallbackBinId, setScanFallbackBinId] = useState("");
   const { warehouses } = useWarehouses();
-  const receiveLocation = (warehouses.find((w) => w.kind === "GODOWN") ?? warehouses[0])?.id ?? "";
+  const receiveLocation =
+    shipment?.warehouse?.id ||
+    (warehouses.find((w) => w.kind === "GODOWN") ?? warehouses[0])?.id ||
+    "";
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [shipRes, binRes, putawayRes] = await Promise.all([
-        apiTry<Shipment>(`/api/inbound/${id}`),
-        apiTry<Bin[]>("/api/bins"),
-        apiTry<{ items: Array<{ id: string } & PutawayItemInfo> }>(`/api/inbound/${id}/putaway`),
+      const shipRes = await apiTry<Shipment>(`/api/inbound/${id}`);
+      if (cancelled) return;
+      if (shipRes.error || !shipRes.data) {
+        log.error("could not load inward shipment", {
+          shipmentId: id,
+          message: shipRes.error,
+        });
+        setActionError(shipRes.error || "Shipment not found");
+        setLoading(false);
+        return;
+      }
+
+      const loadedShipment = shipRes.data;
+      setShipment(loadedShipment);
+      setCorrectionBillNo(loadedShipment.billNo || "");
+      setCorrectionNotes(loadedShipment.notes || "");
+
+      const whParam = loadedShipment.warehouse?.id
+        ? `?warehouseId=${encodeURIComponent(loadedShipment.warehouse.id)}`
+        : "";
+
+      const [binRes, putawayRes] = await Promise.all([
+        apiTry<Bin[]>(`/api/bins${whParam}`),
+        apiTry<{ items: Array<{ id: string } & PutawayItemInfo> }>(
+          `/api/inbound/${id}/putaway${whParam}`
+        ),
       ]);
       if (cancelled) return;
-      if (shipRes.error) {
-        log.error("could not load inward shipment", { shipmentId: id, message: shipRes.error });
-        setActionError(shipRes.error);
-      } else if (shipRes.data) {
-        setShipment(shipRes.data);
-        setCorrectionBillNo(shipRes.data.billNo || "");
-        setCorrectionNotes(shipRes.data.notes || "");
-      }
+
       if (binRes.data) {
         setBins(binRes.data);
-        if (binRes.data.length > 0) setScanFallbackBinId((prev) => prev || binRes.data![0].id);
+        if (binRes.data.length > 0) {
+          setScanFallbackBinId((prev) => prev || binRes.data![0].id);
+        }
       }
       if (putawayRes.data?.items) {
         const initialBins: Record<string, string> = {};
@@ -288,16 +356,43 @@ export default function InwardDetailPage({
     };
   }, [id]);
 
-  const refreshShipment = async () => {
-    const { data, error } = await apiTry<Shipment>(`/api/inbound/${id}`);
-    if (error) {
-      setActionError(error);
-    } else if (data) {
-      setShipment(data);
-      setCorrectionBillNo(data.billNo || "");
-      setCorrectionNotes(data.notes || "");
-    }
-  };
+  const refreshShipment = useCallback(
+    async (silent = false) => {
+      const { data, error } = await apiTry<Shipment>(`/api/inbound/${id}`);
+      if (error) {
+        if (!silent) setActionError(error);
+      } else if (data) {
+        setShipment(data);
+        if (!silent) {
+          setCorrectionBillNo(data.billNo || "");
+          setCorrectionNotes(data.notes || "");
+        }
+      }
+    },
+    [id]
+  );
+
+  // Automatic 2.5s multi-device live synchronization while shipment is approved and receiving
+  useEffect(() => {
+    if (!shipment?.approvedAt || shipment.status === "DELIVERED") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshShipment(true);
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [shipment?.approvedAt, shipment?.status, refreshShipment]);
+
+  const va = shipment?.viewerAccess;
+  const isStaffMode = va ? va.dashboardRole === "STAFF" : !canApprovePerm && !canIntakePerm;
+  const canSeeFinancials = va
+    ? va.canSeeFinancials && !shipment?.financialsRedacted
+    : !shipment?.financialsRedacted && (canApprovePerm || canIntakePerm);
+  const canIntake = va ? va.canIntake : canIntakePerm;
+  const canApproveInward = va ? va.canApprove : canApprovePerm;
+  const canDeliver = va ? va.canReceive : canDeliverPerm;
+  const canDeleteInward = va ? va.canDelete : canDeletePerm;
+  const canPrintLabels = va ? va.canPrintLabels : canPrintPerm;
 
   const isRuleLocked = (lineItemId: string) =>
     Boolean(putawayItems[lineItemId]?.ruleLocked && putawayItems[lineItemId]?.suggestedBin?.id);
@@ -335,6 +430,12 @@ export default function InwardDetailPage({
     if (showDeleteConfirm && dlg && !dlg.open) dlg.showModal();
     else if (!showDeleteConfirm && dlg?.open) dlg.close();
   }, [showDeleteConfirm]);
+
+  useEffect(() => {
+    const dlg = packingDialogRef.current;
+    if (packingModalLine && dlg && !dlg.open) dlg.showModal();
+    else if (!packingModalLine && dlg?.open) dlg.close();
+  }, [packingModalLine]);
 
   const handleApprove = async () => {
     if (approvingRef.current) return;
@@ -424,11 +525,8 @@ export default function InwardDetailPage({
     const container = receivingSectionRef.current;
     if (container) {
       container.scrollIntoView({ behavior: "smooth", block: "start" });
-      const input = container.querySelector<HTMLInputElement>("input[type='text'], input:not([type='hidden'])");
-      if (input) {
-        setTimeout(() => input.focus(), 180);
-      }
     }
+    setScannerFocusTrigger((t) => t + 1);
   };
 
   async function handleConfirmPacking() {
@@ -471,60 +569,6 @@ export default function InwardDetailPage({
     await refreshShipment();
   };
 
-  const handleScanSerial = async (rawCode: string): Promise<boolean> => {
-    const code = rawCode.trim();
-    if (!code || !shipment) return false;
-    setScanBusy(true);
-    setScanBanner(null);
-
-    const matchedUnit = units.find((u) => u.unitCode.toUpperCase() === code.toUpperCase());
-    const targetLineId = matchedUnit?.inboundLineItemId ?? null;
-    const resolvedBinId = targetLineId ? binForLine(targetLineId) : scanFallbackBinId || bins[0]?.id || "";
-
-    if (!resolvedBinId) {
-      setScanBusy(false);
-      setScanBanner({ type: "error", text: "Choose a destination bin before scanning." });
-      return false;
-    }
-
-    const { data, error } = await apiTry<{
-      scanned?: boolean;
-      alreadyScanned?: boolean;
-      unitCode?: string;
-      binCode?: string;
-      shipmentDelivered?: boolean;
-    }>(`/api/inbound/${id}`, {
-      method: "PUT",
-      json: { scanSerialCode: code, binId: resolvedBinId },
-      timeoutMs: 30_000,
-    });
-
-    setScanBusy(false);
-
-    if (error || !data) {
-      setScanBanner({ type: "error", text: error || "Scan failed" });
-      return false;
-    }
-
-    if (data.alreadyScanned) {
-      setScanBanner({
-        type: "success",
-        text: `${data.unitCode || code} was already scanned${data.binCode ? ` (${data.binCode})` : ""}.`,
-      });
-    } else {
-      setScanBanner({
-        type: "success",
-        text: `${data.unitCode || code} → ${data.binCode || "Bin"} ✓`,
-      });
-    }
-
-    await refreshShipment();
-    if (data.shipmentDelivered) {
-      setSuccessMsg({ shipmentNo: shipment.shipmentNo, deliveredCount: shipment.lineItems.length });
-    }
-    return true;
-  };
-
   const handleMarkItemDelivered = async (li: LineItem) => {
     const binId = binForLine(li.id);
     if (!binId) {
@@ -545,21 +589,30 @@ export default function InwardDetailPage({
       return;
     }
     setItemLoading(li.id);
-    const { data, error } = await apiTry<{ updated: boolean; alreadyReceived: boolean; shipmentDelivered: boolean }>(
-      `/api/inbound/${id}`,
-      {
-        method: "PUT",
-        json: { lineItemId: li.id, deliveredQty: li.quantity, warehouseId: receiveLocation, binId },
-        timeoutMs: 30_000,
-      }
-    );
+    const { data, error } = await apiTry<{
+      updated: boolean;
+      alreadyReceived: boolean;
+      shipmentDelivered: boolean;
+    }>(`/api/inbound/${id}`, {
+      method: "PUT",
+      json: {
+        lineItemId: li.id,
+        deliveredQty: li.quantity,
+        warehouseId: receiveLocation,
+        binId,
+      },
+      timeoutMs: 30_000,
+    });
     if (error) {
       setActionError(error);
     } else {
       setActionError("");
       await refreshShipment();
       if (data?.shipmentDelivered) {
-        setSuccessMsg({ shipmentNo: shipment?.shipmentNo || "", deliveredCount: shipment?.lineItems.length || 0 });
+        setSuccessMsg({
+          shipmentNo: shipment?.shipmentNo || "",
+          deliveredCount: shipment?.lineItems.length || 0,
+        });
       }
     }
     setItemLoading(null);
@@ -580,7 +633,9 @@ export default function InwardDetailPage({
   const handleDelete = async () => {
     setShowDeleteConfirm(false);
     setActionLoading(true);
-    const { data, error } = await apiTry<{ deleted: boolean }>(`/api/inbound/${id}`, { method: "DELETE" });
+    const { data, error } = await apiTry<{ deleted: boolean }>(`/api/inbound/${id}`, {
+      method: "DELETE",
+    });
     setActionLoading(false);
     if (data) {
       router.push(backHref);
@@ -616,16 +671,17 @@ export default function InwardDetailPage({
       setIssueNotes("");
       setIssueQty(1);
       setIssueModal(null);
+      await refreshShipment();
       setConfirmation({
         type: "warning",
-        title: "Issue Reported",
+        title: "Discrepancy Reported",
         referenceId: data.issueNo,
         items: [
           { label: "Product", value: issueModal.lineItem.productName },
           { label: "Issue Type", value: issueType },
           { label: "Shipment", value: shipment.shipmentNo },
         ],
-        details: "Visible on Vendor Issues",
+        details: "Warehouse Manager has been notified.",
       });
     }
     setIssueSaving(false);
@@ -636,7 +692,9 @@ export default function InwardDetailPage({
   if (!shipment) {
     return (
       <div className="p-6 text-center space-y-3">
-        <p className="text-sm font-semibold text-slate-700">{actionError || "Inward shipment not found"}</p>
+        <p className="text-sm font-semibold text-slate-700">
+          {actionError || "Inward shipment not found"}
+        </p>
         <Link href={backHref} className="text-xs font-semibold text-[#185ad8] hover:underline">
           ← Back to Inward
         </Link>
@@ -644,22 +702,77 @@ export default function InwardDetailPage({
     );
   }
 
-  const statusLabel = !isApproved && !isReturned && shipment.status !== "DELIVERED"
-    ? "Pending Approval"
-    : isReturned
-      ? "Sent Back"
-      : shipment.status === "PARTIALLY_DELIVERED"
-        ? "Partial"
-        : getStatusLabel(shipment.status);
+  const statusLabel =
+    !isApproved && !isReturned && shipment.status !== "DELIVERED"
+      ? "Pending Approval"
+      : isReturned
+        ? "Sent Back"
+        : shipment.status === "PARTIALLY_DELIVERED"
+          ? "Receiving"
+          : shipment.status === "DELIVERED"
+            ? "Completed"
+            : isApproved
+              ? "Awaiting Arrival"
+              : getStatusLabel(shipment.status);
 
   const pushOk = shipment.zohoPushStatus === "PUSHED" || Boolean(shipment.zohoBillId);
-  const pushFailed = shipment.zohoPushStatus === "FAILED" || shipment.zohoPushStatus === "NOT_CONNECTED";
+  const pushFailed =
+    shipment.zohoPushStatus === "FAILED" || shipment.zohoPushStatus === "NOT_CONNECTED";
   const vendorDisplay = shipment.vendor?.name || shipment.brand.name;
 
   const receivedLinesCount = shipment.lineItems.filter((li) => li.isDelivered).length;
   const pendingLinesCount = shipment.lineItems.length - receivedLinesCount;
   const scanProgressPct =
-    expectedUnitsCount > 0 ? Math.min(100, Math.round((scannedUnitsCount / expectedUnitsCount) * 100)) : 0;
+    expectedUnitsCount > 0
+      ? Math.min(100, Math.round((scannedUnitsCount / expectedUnitsCount) * 100))
+      : 0;
+
+  const telemetry: ReceivingTelemetry = shipment.receivingTelemetry ?? {
+    expectedBicycles: expectedUnitsCount,
+    receivedBicycles: scannedUnitsCount,
+    damagedBicycles: 0,
+    pendingBicycles: Math.max(0, expectedUnitsCount - scannedUnitsCount),
+    expectedBoxes: expectedUnitsCount,
+    receivedBoxes: scannedUnitsCount,
+    pendingBoxes: Math.max(0, expectedUnitsCount - scannedUnitsCount),
+    progressPct: scanProgressPct,
+    packingLabels: [],
+    cartonsByLine: {},
+    staffBreakdown: [],
+    binBreakdown: [],
+    recentScans: [],
+    discrepancies: [],
+    openDiscrepancyCount: 0,
+    openShortageCount: 0,
+    openDamageCount: 0,
+    firstReceivedAt: null,
+    lastReceivedAt: null,
+    completedAt: shipment.deliveredAt,
+  };
+
+  // Single locked rule bin when all lines on the shipment share one HomeBinRule lock
+  const singleLockedRuleBin = (() => {
+    if (shipment.lineItems.length !== 1) return null;
+    const onlyLine = shipment.lineItems[0];
+    const info = putawayItems[onlyLine.id];
+    if (info?.ruleLocked && info.suggestedBin) {
+      return {
+        id: info.suggestedBin.id,
+        code: info.suggestedBin.code,
+        name: info.suggestedBin.name,
+        label: info.matchedRule?.label,
+      };
+    }
+    return null;
+  })();
+
+  const pendingSerialList = units
+    .filter((u) => u.status === "EXPECTED")
+    .map((u) => u.unitCode);
+
+  const nonSerializedLines = shipment.lineItems.filter(
+    (li) => !li.isSerialized && !units.some((u) => u.inboundLineItemId === li.id)
+  );
 
   const filteredLineItems = shipment.lineItems.filter((li) => {
     if (lineFilter === "pending" && li.isDelivered) return false;
@@ -672,11 +785,161 @@ export default function InwardDetailPage({
     if (displayTitle.includes(q) || rawTitle.includes(q) || sku.includes(q)) return true;
     return units.some(
       (u) =>
-        (u.inboundLineItemId === li.id || (!u.inboundLineItemId && u.productId === li.product?.id)) &&
+        (u.inboundLineItemId === li.id ||
+          (!u.inboundLineItemId && u.productId === li.product?.id)) &&
         u.unitCode.toLowerCase().includes(q)
     );
   });
 
+  // ─── WAREHOUSE STAFF DEDICATED MOBILE-FIRST (390×844) PHYSICAL RECEIVING SCREEN ────────
+  if (isStaffMode) {
+    return (
+      <div className="max-w-xl mx-auto space-y-3 pb-28 sm:pb-16">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Link
+              href={backHref}
+              aria-label="Back to Inward"
+              className="h-10 w-10 -ml-1.5 rounded-xl flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
+            >
+              <ArrowLeft className="h-5 w-5" aria-hidden="true" />
+            </Link>
+            <div className="min-w-0">
+              <h1 className="text-base font-bold font-mono tracking-tight text-slate-900 truncate">
+                {shipment.shipmentNo}
+              </h1>
+              <p className="text-[11px] font-semibold text-slate-500 truncate">{vendorDisplay}</p>
+            </div>
+          </div>
+
+          <span
+            className={`inline-flex items-center h-6 rounded-full border px-2.5 text-[11px] font-semibold shrink-0 ${
+              shipment.status === "DELIVERED"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-blue-200 bg-blue-50 text-[#185ad8]"
+            }`}
+          >
+            {statusLabel}
+          </span>
+        </div>
+
+        {actionError && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{actionError}</span>
+          </div>
+        )}
+
+        {expectedUnitsCount > 0 && (
+          <LiveReceivingWorkspace
+            shipmentId={shipment.id}
+            shipmentNo={shipment.shipmentNo}
+            shipmentStatus={shipment.status}
+            warehouseName={shipment.warehouse?.name ?? null}
+            vendorDisplay={vendorDisplay}
+            lines={shipment.lineItems}
+            units={units}
+            bins={bins}
+            telemetry={telemetry}
+            lockedBin={singleLockedRuleBin}
+            canPrintLabels={canPrintLabels}
+            focusTrigger={scannerFocusTrigger}
+            onPrintAll={() =>
+              setLabelsModalTarget({
+                inboundShipmentId: shipment.id,
+                heading: `${shipment.shipmentNo} · ${vendorDisplay}`,
+              })
+            }
+            onPrintSingleUnit={(unitId, unitCode) =>
+              setLabelsModalTarget({
+                unitIds: [unitId],
+                heading: `Reprint · ${unitCode}`,
+              })
+            }
+            onRefresh={() => refreshShipment(true)}
+          />
+        )}
+
+        {/* Non-serialized spare lines (if any) — zero financial fields shown */}
+        {nonSerializedLines.length > 0 && (
+          <div className="space-y-2.5">
+            {nonSerializedLines.map((li) => {
+              const chosenBinId = binForLine(li.id);
+              const locked = isRuleLocked(li.id);
+              const info = putawayItems[li.id];
+              return (
+                <Card key={li.id} className="rounded-2xl border-slate-200 shadow-none bg-white">
+                  <CardContent className="p-3.5 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-bold text-slate-900">
+                          {li.product?.name || li.productName}
+                        </p>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          <span className="font-mono">{li.sku || "Spare"}</span> · Qty {li.quantity}
+                        </p>
+                      </div>
+                      {li.isDelivered && (
+                        <Badge variant="success" className="text-[11px]">
+                          Received ×{li.deliveredQty ?? li.quantity} ✓
+                        </Badge>
+                      )}
+                    </div>
+
+                    {!li.isDelivered && canDeliver && (
+                      <>
+                        {locked && info?.suggestedBin ? (
+                          <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-800">
+                            Home Bin: <strong className="font-mono">{info.suggestedBin.code}</strong>
+                          </div>
+                        ) : (
+                          <select
+                            aria-label={`Bin for ${li.productName}`}
+                            value={chosenBinId}
+                            onChange={(e) => setBinForLine(li.id, e.target.value)}
+                            className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-mono text-slate-900"
+                          >
+                            <option value="">Select destination bin *</option>
+                            {bins.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.code}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={itemLoading === li.id || !chosenBinId}
+                          onClick={() => void handleMarkItemDelivered(li)}
+                          className="w-full min-h-[44px] rounded-xl bg-[#185ad8] hover:bg-[#1047b3] text-white text-sm font-semibold"
+                        >
+                          {itemLoading === li.id
+                            ? "Receiving…"
+                            : `Receive Qty ×${li.quantity} →`}
+                        </Button>
+                      </>
+                    )}
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        )}
+
+        {labelsModalTarget && (
+          <UnitLabelSheet
+            inboundShipmentId={labelsModalTarget.inboundShipmentId}
+            unitIds={labelsModalTarget.unitIds}
+            heading={labelsModalTarget.heading}
+            onClose={() => setLabelsModalTarget(null)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  // ─── WAREHOUSE MANAGER / ADMIN / ACCOUNTS VIEW ─────────────────────────────────────────
   return (
     <div className="max-w-xl lg:max-w-5xl mx-auto space-y-3.5 pb-28 sm:pb-20">
       {/* Compact Stitch Top Bar */}
@@ -721,16 +984,26 @@ export default function InwardDetailPage({
         <div className="p-3.5 sm:p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-sm sm:text-base font-bold text-slate-900 truncate">{vendorDisplay}</p>
+              <p className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                {vendorDisplay}
+              </p>
               <p className="text-xs text-slate-500 mt-0.5 truncate">
-                <span className="font-mono font-medium text-slate-700">Bill #{shipment.billNo}</span>
-                {" · "}
+                {canSeeFinancials && (
+                  <>
+                    <span className="font-mono font-medium text-slate-700">
+                      Bill #{shipment.billNo}
+                    </span>
+                    {" · "}
+                  </>
+                )}
                 {shipment.lineItems.length} line{shipment.lineItems.length === 1 ? "" : "s"}
                 {expectedUnitsCount > 0 ? ` · ${expectedUnitsCount} cycles` : ""}
               </p>
               {(() => {
                 const serializedLines = shipment.lineItems.filter(
-                  (li) => li.isSerialized || (shipment.inventoryUnits ?? []).some((u) => u.inboundLineItemId === li.id)
+                  (li) =>
+                    li.isSerialized ||
+                    (shipment.inventoryUnits ?? []).some((u) => u.inboundLineItemId === li.id)
                 );
                 if (serializedLines.length === 0) return null;
                 let totalBoxes = 0;
@@ -765,16 +1038,21 @@ export default function InwardDetailPage({
                       {[...typeSet].join(" + ")}
                     </span>
                     <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-800 tabular-nums">
-                      {totalBoxes} Box{totalBoxes === 1 ? "" : "es"} · {totalBicycles} Bicycle{totalBicycles === 1 ? "" : "s"} · {totalLabels} Labels
+                      {totalBoxes} Box{totalBoxes === 1 ? "" : "es"} · {totalBicycles} Bicycle
+                      {totalBicycles === 1 ? "" : "s"} · {totalLabels} Labels
                     </span>
                   </div>
                 );
               })()}
             </div>
-            <div className="text-right shrink-0 tabular-nums">
-              <p className="text-sm sm:text-base font-bold text-slate-900">{formatINR(shipment.totalAmount)}</p>
-              <p className="text-[11px] text-slate-500 mt-0.5">{formatDate(shipment.billDate)}</p>
-            </div>
+            {canSeeFinancials && shipment.totalAmount !== null && (
+              <div className="text-right shrink-0 tabular-nums">
+                <p className="text-sm sm:text-base font-bold text-slate-900">
+                  {formatINR(shipment.totalAmount)}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">{formatDate(shipment.billDate)}</p>
+              </div>
+            )}
           </div>
 
           {expectedUnitsCount > 0 && (
@@ -783,11 +1061,13 @@ export default function InwardDetailPage({
                 <span className="font-medium text-slate-600">
                   {scannedUnitsCount === 0
                     ? isApproved
-                      ? "Ready to scan arrival stickers"
+                      ? "Ready for warehouse staff arrival scanning"
                       : "Stickers pre-generated · awaiting approval"
                     : `${scannedUnitsCount} of ${expectedUnitsCount} cycles scanned into bins`}
                 </span>
-                <span className="font-mono font-bold text-slate-800 tabular-nums">{scanProgressPct}%</span>
+                <span className="font-mono font-bold text-slate-800 tabular-nums">
+                  {scanProgressPct}%
+                </span>
               </div>
               <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
                 <div
@@ -801,18 +1081,24 @@ export default function InwardDetailPage({
 
         <div className="px-3.5 sm:px-4 py-2.5 bg-slate-50/70 flex items-center justify-between gap-2 flex-wrap text-xs">
           <div className="flex items-center gap-2 flex-wrap">
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                pushOk
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+            {canSeeFinancials && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                  pushOk
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : pushFailed
+                      ? "border-red-200 bg-red-50 text-red-700"
+                      : "border-slate-200 bg-white text-slate-700"
+                }`}
+              >
+                {pushOk
+                  ? "Zoho Synced ✓"
                   : pushFailed
-                    ? "border-red-200 bg-red-50 text-red-700"
-                    : "border-slate-200 bg-white text-slate-700"
-              }`}
-            >
-              {pushOk ? "Zoho Synced ✓" : pushFailed ? "Zoho Push Failed" : `Zoho: ${shipment.zohoPushStatus || "Local"}`}
-            </span>
-            {shipment.billPdfUrl && (
+                    ? "Zoho Push Failed"
+                    : `Zoho: ${shipment.zohoPushStatus || "Local"}`}
+              </span>
+            )}
+            {canSeeFinancials && shipment.billPdfUrl && (
               <a
                 href={shipment.billPdfUrl}
                 target="_blank"
@@ -840,7 +1126,7 @@ export default function InwardDetailPage({
                 Print Stickers ({expectedUnitsCount})
               </button>
             )}
-            {canIntake && !pushOk && (
+            {canSeeFinancials && canIntake && !pushOk && (
               <button
                 type="button"
                 disabled={pushBusy}
@@ -866,7 +1152,7 @@ export default function InwardDetailPage({
         </div>
       )}
 
-      {/* Sent Back / Reject Resubmit Banner (Creator / Manager) */}
+      {/* Sent Back / Reject Resubmit Banner */}
       {isReturned && (
         <div className="rounded-2xl border border-red-200 bg-red-50/90 p-3.5 sm:p-4 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
@@ -875,7 +1161,9 @@ export default function InwardDetailPage({
                 Sent Back for Correction
                 {shipment.rejectedBy?.name ? ` by ${shipment.rejectedBy.name}` : ""}
               </p>
-              <p className="text-xs text-red-800">{shipment.rejectionNote || "Fix the invoice details and resubmit."}</p>
+              <p className="text-xs text-red-800">
+                {shipment.rejectionNote || "Fix the invoice details and resubmit."}
+              </p>
             </div>
             {(canIntake || canDeliver) && (
               <Button
@@ -892,7 +1180,9 @@ export default function InwardDetailPage({
           {(canIntake || canDeliver) && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-red-200/70">
               <div>
-                <label className="block text-[11px] font-semibold text-red-900 mb-1">Bill / Invoice No</label>
+                <label className="block text-[11px] font-semibold text-red-900 mb-1">
+                  Bill / Invoice No
+                </label>
                 <input
                   type="text"
                   value={correctionBillNo}
@@ -901,7 +1191,9 @@ export default function InwardDetailPage({
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-red-900 mb-1">Correction Note</label>
+                <label className="block text-[11px] font-semibold text-red-900 mb-1">
+                  Correction Note
+                </label>
                 <input
                   type="text"
                   value={correctionNotes}
@@ -916,77 +1208,82 @@ export default function InwardDetailPage({
       )}
 
       {/* Approval Gate Card */}
-      {!isApproved && !isReturned && shipment.status !== "DELIVERED" && (() => {
-        const policy = shipment.approvalPolicy;
-        const viewerAuthorized = policy ? policy.canApprove : canApproveInward;
-        const creatorRoleLabel = policy?.createdBy?.roleName || shipment.createdBy.role?.name || null;
-        const receivingWhName = policy?.receivingWarehouse?.name || shipment.warehouse?.name || null;
-        const approverSummary =
-          policy && policy.eligibleApprovers.length > 0
-            ? policy.eligibleApprovers.map((a) => `${a.name} (${a.roleName})`).join(", ")
-            : receivingWhName
-              ? `Warehouse Manager (${receivingWhName}) or Administrator`
-              : "Authorized Warehouse Manager or Administrator";
+      {!isApproved &&
+        !isReturned &&
+        shipment.status !== "DELIVERED" &&
+        (() => {
+          const policy = shipment.approvalPolicy;
+          const viewerAuthorized = policy ? policy.canApprove : canApproveInward;
+          const creatorRoleLabel =
+            policy?.createdBy?.roleName || shipment.createdBy.role?.name || null;
+          const receivingWhName =
+            policy?.receivingWarehouse?.name || shipment.warehouse?.name || null;
+          const approverSummary =
+            policy && policy.eligibleApprovers.length > 0
+              ? policy.eligibleApprovers.map((a) => `${a.name} (${a.roleName})`).join(", ")
+              : receivingWhName
+                ? `Warehouse Manager (${receivingWhName}) or Administrator`
+                : "Authorized Warehouse Manager or Administrator";
 
-        return (
-          <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <span className="h-8 w-8 rounded-lg bg-amber-100 border border-amber-200 text-amber-800 inline-flex items-center justify-center shrink-0 mt-0.5">
-                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-              </span>
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-sm font-bold text-slate-900">Pending Warehouse Approval</h2>
-                  {receivingWhName && (
-                    <span className="inline-flex items-center rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-800">
-                      {receivingWhName}
-                    </span>
+          return (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <span className="h-8 w-8 rounded-lg bg-amber-100 border border-amber-200 text-amber-800 inline-flex items-center justify-center shrink-0 mt-0.5">
+                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-bold text-slate-900">Pending Warehouse Approval</h2>
+                    {receivingWhName && (
+                      <span className="inline-flex items-center rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-800">
+                        {receivingWhName}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-700">
+                    Entered by{" "}
+                    <strong className="font-semibold text-slate-900">
+                      {shipment.createdBy.name}
+                      {creatorRoleLabel ? ` (${creatorRoleLabel})` : ""}
+                    </strong>
+                    {" · "}Can be approved by:{" "}
+                    <strong className="font-semibold text-slate-900">{approverSummary}</strong>
+                  </p>
+                  {!viewerAuthorized && policy?.restrictionReason && (
+                    <p className="text-xs font-medium text-amber-900 bg-amber-100/80 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      {policy.restrictionReason}
+                    </p>
                   )}
                 </div>
-                <p className="text-xs text-slate-700">
-                  Entered by{" "}
-                  <strong className="font-semibold text-slate-900">
-                    {shipment.createdBy.name}
-                    {creatorRoleLabel ? ` (${creatorRoleLabel})` : ""}
-                  </strong>
-                  {" · "}Can be approved by:{" "}
-                  <strong className="font-semibold text-slate-900">{approverSummary}</strong>
-                </p>
-                {!viewerAuthorized && policy?.restrictionReason && (
-                  <p className="text-xs font-medium text-amber-900 bg-amber-100/80 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                    {policy.restrictionReason}
-                  </p>
-                )}
               </div>
+              {viewerAuthorized && (
+                <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleApprove()}
+                    disabled={approveLoading}
+                    className="min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    {approveLoading ? "Approving…" : "Approve"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowReject(true);
+                      setRejectNote("");
+                    }}
+                    disabled={approveLoading}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Send Back
+                  </button>
+                </div>
+              )}
             </div>
-            {viewerAuthorized && (
-              <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void handleApprove()}
-                  disabled={approveLoading}
-                  className="min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  {approveLoading ? "Approving…" : "Approve"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowReject(true);
-                    setRejectNote("");
-                  }}
-                  disabled={approveLoading}
-                  className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-ring"
-                >
-                  <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  Send Back
-                </button>
-              </div>
-            )}
-          </div>
-        );
-      })()}
+          );
+        })()}
 
       {/* Approved & Ready for Receiving Action Card */}
       {isApproved && shipment.status !== "DELIVERED" && (
@@ -998,15 +1295,21 @@ export default function InwardDetailPage({
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-900">
                 Approved for Receiving
-                {(shipment.approvalPolicy?.receivingWarehouse?.name || shipment.warehouse?.name)
-                  ? ` · ${shipment.approvalPolicy?.receivingWarehouse?.name || shipment.warehouse?.name}`
+                {shipment.approvalPolicy?.receivingWarehouse?.name || shipment.warehouse?.name
+                  ? ` · ${
+                      shipment.approvalPolicy?.receivingWarehouse?.name || shipment.warehouse?.name
+                    }`
                   : ""}
               </h2>
               <p className="text-xs text-slate-600">
-                Entered by <strong className="font-semibold text-slate-800">{shipment.createdBy.name}</strong>
+                Entered by{" "}
+                <strong className="font-semibold text-slate-800">{shipment.createdBy.name}</strong>
                 {shipment.approvedBy?.name ? (
                   <>
-                    {" · "}Approved by <strong className="font-semibold text-emerald-900">{shipment.approvedBy.name}</strong>
+                    {" · "}Approved by{" "}
+                    <strong className="font-semibold text-emerald-900">
+                      {shipment.approvedBy.name}
+                    </strong>
                     {shipment.approvedAt ? ` (${formatDateTime(shipment.approvedAt)})` : ""}
                   </>
                 ) : null}
@@ -1028,61 +1331,46 @@ export default function InwardDetailPage({
 
       {/* Main Content Stack */}
       <div ref={receivingSectionRef} className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
-        <div className="lg:col-span-8 space-y-3">
-          {/* Physical Arrival Barcode Scanner Bar (Receiver / Approved only) */}
-          {canDeliver && isApproved && shipment.status !== "DELIVERED" && expectedUnitsCount > 0 && (
-            <Card className="rounded-2xl border-blue-200 bg-blue-50/30 shadow-none">
-              <CardContent className="p-3.5 sm:p-4 space-y-2.5">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <label className="text-xs font-bold uppercase tracking-[0.04em] text-slate-800">
-                    Scan Arrival Barcode Sticker
-                  </label>
-                  {bins.length > 0 && (
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <span className="text-slate-500">Default Bin:</span>
-                      <select
-                        value={scanFallbackBinId}
-                        onChange={(e) => setScanFallbackBinId(e.target.value)}
-                        className="h-8 rounded-lg border border-slate-300 bg-white px-2 text-xs font-mono text-slate-800"
-                      >
-                        {bins.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.code}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-
-                <InlineBarcodeInput
-                  placeholder={`Scan sticker e.g. ${units.find((u) => u.status === "EXPECTED")?.unitCode || "C16-10060-1"}`}
-                  buttonLabel="Scan In"
-                  loading={scanBusy}
-                  feedback={scanBanner?.type ?? null}
-                  onScan={handleScanSerial}
-                />
-
-                {scanBanner && (
-                  <div
-                    className={`rounded-lg border px-3 py-2 text-xs font-semibold ${
-                      scanBanner.type === "success"
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                        : "border-red-200 bg-red-50 text-red-700"
-                    }`}
-                  >
-                    {scanBanner.text}
-                  </div>
-                )}
-              </CardContent>
-            </Card>
+        <div className="lg:col-span-7 space-y-3">
+          {/* Live Physical Receiving Workspace (Shared Multi-User Scanner + Carton Pairs + Discrepancies) */}
+          {canDeliver && isApproved && expectedUnitsCount > 0 && (
+            <LiveReceivingWorkspace
+              shipmentId={shipment.id}
+              shipmentNo={shipment.shipmentNo}
+              shipmentStatus={shipment.status}
+              warehouseName={shipment.warehouse?.name ?? null}
+              vendorDisplay={vendorDisplay}
+              lines={shipment.lineItems}
+              units={units}
+              bins={bins}
+              telemetry={telemetry}
+              lockedBin={singleLockedRuleBin}
+              canPrintLabels={canPrintLabels}
+              focusTrigger={scannerFocusTrigger}
+              onPrintAll={() =>
+                setLabelsModalTarget({
+                  inboundShipmentId: shipment.id,
+                  heading: `${shipment.shipmentNo} · ${vendorDisplay}`,
+                })
+              }
+              onPrintSingleUnit={(unitId, unitCode) =>
+                setLabelsModalTarget({
+                  unitIds: [unitId],
+                  heading: `Reprint · ${unitCode}`,
+                })
+              }
+              onRefresh={() => refreshShipment(true)}
+            />
           )}
 
           {/* Line Items & Serialized Unit Checklists */}
           <section aria-labelledby="inward-lines-heading" className="space-y-2.5">
             <div className="rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-3 space-y-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <h2 id="inward-lines-heading" className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 px-1">
+                <h2
+                  id="inward-lines-heading"
+                  className="text-xs font-bold uppercase tracking-[0.04em] text-slate-700 px-1"
+                >
                   Items ({shipment.lineItems.length})
                 </h2>
 
@@ -1150,319 +1438,328 @@ export default function InwardDetailPage({
               <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-6 text-center text-xs text-slate-500">
                 No items match your current filter.
               </div>
-            ) : filteredLineItems.map((li) => {
-              const info = putawayItems[li.id];
-              const locked = isRuleLocked(li.id);
-              const lineUnits = units.filter(
-                (u) => u.inboundLineItemId === li.id || (!u.inboundLineItemId && u.productId === li.product?.id)
-              );
-              const lineScanned = lineUnits.filter((u) => u.status !== "EXPECTED").length;
-              const isSerializedCycle = li.isSerialized || lineUnits.length > 0;
-              const chosenBinId = binForLine(li.id);
-              const cleanProductName = li.product?.name || li.productName;
-              const showRawInvoiceSubtitle =
-                Boolean(li.product?.name) &&
-                li.product!.name.trim().toLowerCase() !== li.productName.trim().toLowerCase();
-              const skuDisplay = li.sku || li.product?.sku || "No SKU";
-              const isExpanded = Boolean(expandedSerialLines[li.id]) || lineSearch.trim().length > 0;
-              const visibleUnits = isExpanded || lineUnits.length <= 4 ? lineUnits : lineUnits.slice(0, 4);
-              const hiddenUnitsCount = lineUnits.length - visibleUnits.length;
+            ) : (
+              filteredLineItems.map((li) => {
+                const info = putawayItems[li.id];
+                const locked = isRuleLocked(li.id);
+                const lineUnits = units.filter(
+                  (u) =>
+                    u.inboundLineItemId === li.id ||
+                    (!u.inboundLineItemId && u.productId === li.product?.id)
+                );
+                const lineScanned = lineUnits.filter((u) => u.status !== "EXPECTED").length;
+                const isSerializedCycle = li.isSerialized || lineUnits.length > 0;
+                const chosenBinId = binForLine(li.id);
+                const cleanProductName = li.product?.name || li.productName;
+                const showRawInvoiceSubtitle =
+                  Boolean(li.product?.name) &&
+                  li.product!.name.trim().toLowerCase() !== li.productName.trim().toLowerCase();
+                const skuDisplay = li.sku || li.product?.sku || "No SKU";
+                const isExpanded =
+                  Boolean(expandedSerialLines[li.id]) || lineSearch.trim().length > 0;
+                const visibleUnits =
+                  isExpanded || lineUnits.length <= 4 ? lineUnits : lineUnits.slice(0, 4);
+                const hiddenUnitsCount = lineUnits.length - visibleUnits.length;
 
-              const lineComplete =
-                li.isDelivered ||
-                (isSerializedCycle && lineScanned > 0 && lineScanned === (lineUnits.length || li.quantity));
+                const lineComplete =
+                  li.isDelivered ||
+                  (isSerializedCycle &&
+                    lineScanned > 0 &&
+                    lineScanned === (lineUnits.length || li.quantity));
 
-              return (
-                <Card
-                  key={li.id}
-                  className={`rounded-2xl border-slate-200 border-l-4 shadow-none bg-white ${
-                    lineComplete
-                      ? "border-l-emerald-500"
-                      : isSerializedCycle
-                        ? "border-l-[#185ad8]"
-                        : "border-l-slate-300"
-                  }`}
-                >
-                  <CardContent className="p-4 space-y-3">
-                    <div className="flex items-start justify-between gap-2.5">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[15px] sm:text-sm font-bold text-slate-900 leading-snug break-words text-pretty">
-                          {cleanProductName}
-                        </p>
-                        {showRawInvoiceSubtitle && (
-                          <p className="text-xs text-slate-400 truncate mt-0.5" title={li.productName}>
-                            Bill: {li.productName}
+                return (
+                  <Card
+                    key={li.id}
+                    className={`rounded-2xl border-slate-200 border-l-4 shadow-none bg-white ${
+                      lineComplete
+                        ? "border-l-emerald-500"
+                        : isSerializedCycle
+                          ? "border-l-[#185ad8]"
+                          : "border-l-slate-300"
+                    }`}
+                  >
+                    <CardContent className="p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-2.5">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[15px] sm:text-sm font-bold text-slate-900 leading-snug break-words text-pretty">
+                            {cleanProductName}
                           </p>
-                        )}
-                        <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
-                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-700">
-                            {skuDisplay}
-                          </span>
-                          <span className="font-semibold text-slate-800">Qty {li.quantity}</span>
-                          {isSerializedCycle && (() => {
-                            const resolved = resolveProductPacking(
-                              {
-                                packingType: li.product?.packingType,
-                                cyclesPerBox: li.product?.cyclesPerBox,
-                                name: li.product?.name ?? li.productName,
-                                sku: li.product?.sku ?? li.sku,
-                                brandName: li.product?.brand?.name,
-                              },
-                              { packingType: li.packingType, cyclesPerBox: li.cyclesPerBox }
-                            );
-                            const summary = computePackingSummary({
-                              bicycleCount: li.quantity,
-                              packingType: resolved.packingType,
-                              cyclesPerBox: resolved.cyclesPerBox,
-                              isSpecialPacking: resolved.isSpecialPacking,
-                            });
-                            const isOverridden = Boolean(li.packingType || li.cyclesPerBox);
-                            return (
-                              <>
-                                <span
-                                  className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-bold ${
-                                    resolved.packingType === "CKD"
-                                      ? "border-indigo-200 bg-indigo-50 text-indigo-800"
-                                      : resolved.isSpecialPacking
-                                        ? "border-amber-200 bg-amber-50 text-amber-800"
-                                        : "border-slate-200 bg-slate-50 text-slate-800"
-                                  }`}
-                                >
-                                  {summary.shortLabel}
-                                </span>
-                                <span className="inline-flex items-center h-6 rounded-full border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 tabular-nums">
-                                  {summary.boxCount} Box{summary.boxCount === 1 ? "" : "es"} · {summary.bicycleCount} Cycle{summary.bicycleCount === 1 ? "" : "s"} · {summary.labelCount} Labels
-                                </span>
-                                {isOverridden && (
-                                  <span className="inline-flex items-center h-6 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-800">
-                                    Confirmed{li.packingConfirmedByName ? ` by ${li.packingConfirmedByName}` : ""}
-                                  </span>
-                                )}
-                                {canApproveInward && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setPackingModalLine(li);
-                                      setPackingFormType(resolved.packingType);
-                                      setPackingFormCpb(resolved.cyclesPerBox);
-                                      setPackingFormNote(li.packingOverrideNote ?? "");
-                                      setPackingUpdateMaster(false);
-                                      setPackingError("");
-                                    }}
-                                    className="text-[11px] font-semibold text-[#185ad8] hover:underline cursor-pointer"
-                                  >
-                                    {isOverridden ? "Edit packing" : "Confirm packing"}
-                                  </button>
-                                )}
-                              </>
-                            );
-                          })()}
-                          {isSerializedCycle ? (
-                            <span
-                              className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-semibold tabular-nums ${
-                                lineScanned > 0 && lineScanned === (lineUnits.length || li.quantity)
-                                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                                  : "border-blue-200 bg-blue-50 text-[#185ad8]"
-                              }`}
+                          {showRawInvoiceSubtitle && (
+                            <p
+                              className="text-xs text-slate-400 truncate mt-0.5"
+                              title={li.productName}
                             >
-                              {lineScanned}/{lineUnits.length || li.quantity} scanned
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center h-6 rounded-full bg-slate-100 px-2.5 text-xs font-medium text-slate-600">
-                              Qty only
-                            </span>
+                              Bill: {li.productName}
+                            </p>
                           )}
+                          <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-700">
+                              {skuDisplay}
+                            </span>
+                            <span className="font-semibold text-slate-800">Qty {li.quantity}</span>
+                            {isSerializedCycle &&
+                              (() => {
+                                const resolved = resolveProductPacking(
+                                  {
+                                    packingType: li.product?.packingType,
+                                    cyclesPerBox: li.product?.cyclesPerBox,
+                                    name: li.product?.name ?? li.productName,
+                                    sku: li.product?.sku ?? li.sku,
+                                    brandName: li.product?.brand?.name,
+                                  },
+                                  { packingType: li.packingType, cyclesPerBox: li.cyclesPerBox }
+                                );
+                                const summary = computePackingSummary({
+                                  bicycleCount: li.quantity,
+                                  packingType: resolved.packingType,
+                                  cyclesPerBox: resolved.cyclesPerBox,
+                                  isSpecialPacking: resolved.isSpecialPacking,
+                                });
+                                const isOverridden = Boolean(li.packingType || li.cyclesPerBox);
+                                return (
+                                  <>
+                                    <span
+                                      className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-bold ${
+                                        resolved.packingType === "CKD"
+                                          ? "border-indigo-200 bg-indigo-50 text-indigo-800"
+                                          : resolved.isSpecialPacking
+                                            ? "border-amber-200 bg-amber-50 text-amber-800"
+                                            : "border-slate-200 bg-slate-50 text-slate-800"
+                                      }`}
+                                    >
+                                      {summary.shortLabel}
+                                    </span>
+                                    <span className="inline-flex items-center h-6 rounded-full border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 tabular-nums">
+                                      {summary.boxCount} Box{summary.boxCount === 1 ? "" : "es"} ·{" "}
+                                      {summary.bicycleCount} Cycle
+                                      {summary.bicycleCount === 1 ? "" : "s"} ·{" "}
+                                      {summary.labelCount} Labels
+                                    </span>
+                                    {isOverridden && (
+                                      <span className="inline-flex items-center h-6 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-800">
+                                        Confirmed
+                                        {li.packingConfirmedByName
+                                          ? ` by ${li.packingConfirmedByName}`
+                                          : ""}
+                                      </span>
+                                    )}
+                                    {canApproveInward && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setPackingModalLine(li);
+                                          setPackingFormType(resolved.packingType);
+                                          setPackingFormCpb(resolved.cyclesPerBox);
+                                          setPackingFormNote(li.packingOverrideNote ?? "");
+                                          setPackingUpdateMaster(false);
+                                          setPackingError("");
+                                        }}
+                                        className="text-[11px] font-semibold text-[#185ad8] hover:underline cursor-pointer"
+                                      >
+                                        {isOverridden ? "Edit packing" : "Confirm packing"}
+                                      </button>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            {isSerializedCycle ? (
+                              <span
+                                className={`inline-flex items-center h-6 rounded-full border px-2.5 text-xs font-semibold tabular-nums ${
+                                  lineScanned > 0 &&
+                                  lineScanned === (lineUnits.length || li.quantity)
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    : "border-blue-200 bg-blue-50 text-[#185ad8]"
+                                }`}
+                              >
+                                {lineScanned}/{lineUnits.length || li.quantity} scanned
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center h-6 rounded-full bg-slate-100 px-2.5 text-xs font-medium text-slate-600">
+                                Qty only
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {lineUnits.length > 0 && canPrintLabels && (
+                            <button
+                              type="button"
+                              title={`Print ${lineUnits.length} cycle sticker${
+                                lineUnits.length === 1 ? "" : "s"
+                              } for ${cleanProductName}`}
+                              aria-label={`Print stickers for ${cleanProductName}`}
+                              onClick={() =>
+                                setLabelsModalTarget({
+                                  unitIds: lineUnits.map((u) => u.id),
+                                  heading: `${skuDisplay} · ${cleanProductName}`,
+                                })
+                              }
+                              className="min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer focus-ring"
+                            >
+                              <Printer
+                                className="h-4 w-4 sm:h-3.5 sm:w-3.5 text-slate-600"
+                                aria-hidden="true"
+                              />
+                              <span>Print</span>
+                            </button>
+                          )}
+
+                          {li.isDelivered ? (
+                            <Badge variant="success" className="shrink-0 text-[11px]">
+                              Received ×{li.deliveredQty ?? li.quantity} ✓
+                            </Badge>
+                          ) : canDeliver && isApproved ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIssueModal({ lineItem: li });
+                                setIssueType("SHORTAGE");
+                                setIssueQty(1);
+                                setIssueNotes("");
+                                setIssueError("");
+                              }}
+                              className="shrink-0 text-[11px] font-semibold text-amber-700 hover:text-amber-900 underline cursor-pointer"
+                            >
+                              Issue
+                            </button>
+                          ) : null}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {lineUnits.length > 0 && canPrintLabels && (
-                          <button
-                            type="button"
-                            title={`Print ${lineUnits.length} cycle sticker${lineUnits.length === 1 ? "" : "s"} for ${cleanProductName}`}
-                            aria-label={`Print stickers for ${cleanProductName}`}
-                            onClick={() =>
-                              setLabelsModalTarget({
-                                unitIds: lineUnits.map((u) => u.id),
-                                heading: `${skuDisplay} · ${cleanProductName}`,
-                              })
-                            }
-                            className="min-h-[38px] sm:min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer focus-ring"
-                          >
-                            <Printer className="h-4 w-4 sm:h-3.5 sm:w-3.5 text-slate-600" aria-hidden="true" />
-                            <span>Print</span>
-                          </button>
+                      {/* Home Bin Rule / Picker for non-serialized lines */}
+                      {!isSerializedCycle &&
+                        !li.isDelivered &&
+                        (locked || info?.suggestedBin || (canDeliver && isApproved)) && (
+                          <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-xs">
+                            {locked && info?.suggestedBin ? (
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
+                                  <Lock className="h-3.5 w-3.5 text-[#185ad8]" />
+                                  Home Bin:{" "}
+                                  <strong className="font-mono">{info.suggestedBin.code}</strong>
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  {info.matchedRule?.label || "Locked rule"}
+                                </span>
+                              </div>
+                            ) : canDeliver && isApproved ? (
+                              <div className="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
+                                <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                                  <MapPin className="h-3.5 w-3.5 text-slate-400" />
+                                  {info?.suggestedBin
+                                    ? `Suggested: ${info.suggestedBin.code}`
+                                    : "Putaway Bin"}
+                                </span>
+                                <select
+                                  aria-label={`Bin for ${cleanProductName}`}
+                                  value={chosenBinId}
+                                  onChange={(e) => setBinForLine(li.id, e.target.value)}
+                                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-slate-300 bg-white px-3 text-sm sm:text-xs font-mono text-slate-900"
+                                >
+                                  <option value="">Select destination bin *</option>
+                                  {bins.map((b) => (
+                                    <option key={b.id} value={b.id}>
+                                      {b.code}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            ) : null}
+                          </div>
                         )}
 
-                        {li.isDelivered ? (
-                          <Badge variant="success" className="shrink-0 text-[11px]">
-                            Received ×{li.deliveredQty ?? li.quantity} ✓
-                          </Badge>
-                        ) : canDeliver && isApproved ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIssueModal({ lineItem: li });
-                              setIssueType("SHORTAGE");
-                              setIssueQty(1);
-                              setIssueNotes("");
-                              setIssueError("");
-                            }}
-                            className="shrink-0 text-[11px] font-semibold text-amber-700 hover:text-amber-900 underline"
-                          >
-                            Issue
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-
-                    {/* Home Bin Rule / Picker — shown only when locked rule exists OR receiving is unlocked */}
-                    {!li.isDelivered && (locked || info?.suggestedBin || (canDeliver && isApproved)) && (
-                      <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-xs">
-                        {locked && info?.suggestedBin ? (
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
-                              <Lock className="h-3.5 w-3.5 text-[#185ad8]" />
-                              Home Bin: <strong className="font-mono">{info.suggestedBin.code}</strong>
-                            </span>
-                            <span className="text-[11px] text-slate-500">{info.matchedRule?.label || "Locked rule"}</span>
-                          </div>
-                        ) : canDeliver && isApproved ? (
-                          <div className="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
-                            <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
-                              <MapPin className="h-3.5 w-3.5 text-slate-400" />
-                              {info?.suggestedBin ? `Suggested: ${info.suggestedBin.code}` : "Putaway Bin"}
-                            </span>
-                            <select
-                              aria-label={`Bin for ${cleanProductName}`}
-                              value={chosenBinId}
-                              onChange={(e) => setBinForLine(li.id, e.target.value)}
-                              className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-slate-300 bg-white px-3 text-sm sm:text-xs font-mono text-slate-900"
-                            >
-                              <option value="">Select destination bin *</option>
-                              {bins.map((b) => (
-                                <option key={b.id} value={b.id}>
-                                  {b.code}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        ) : info?.suggestedBin ? (
-                          <span className="inline-flex items-center gap-1 text-slate-600">
-                            <MapPin className="h-3.5 w-3.5 text-slate-400" />
-                            Suggested Bin: <strong className="font-mono text-slate-800">{info.suggestedBin.code}</strong>
-                          </span>
-                        ) : null}
-                      </div>
-                    )}
-
-                    {/* Compact Serialized Unit List / Chips */}
-                    {lineUnits.length > 0 && (
-                      <div className="space-y-1.5">
-                        {canDeliver && isApproved ? (
+                      {/* Compact Serialized Unit Attribution Chips */}
+                      {lineUnits.length > 0 && (
+                        <div className="space-y-1.5">
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                             {visibleUnits.map((u) => {
                               const scanned = u.status !== "EXPECTED";
+                              const damaged =
+                                u.status === "DAMAGED" || u.unitCondition === "DAMAGED";
                               return (
                                 <div
                                   key={u.id}
                                   className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-                                    scanned
-                                      ? "border-emerald-200 bg-emerald-50/70"
-                                      : "border-slate-200 bg-slate-50/40"
+                                    damaged
+                                      ? "border-red-200 bg-red-50/70"
+                                      : scanned
+                                        ? "border-emerald-200 bg-emerald-50/70"
+                                        : "border-slate-200 bg-slate-50/40"
                                   }`}
                                 >
                                   <div className="flex items-center gap-1.5 min-w-0">
                                     <QrCode
                                       className={`h-3.5 w-3.5 shrink-0 ${
-                                        scanned ? "text-emerald-600" : "text-slate-400"
+                                        damaged
+                                          ? "text-red-600"
+                                          : scanned
+                                            ? "text-emerald-600"
+                                            : "text-slate-400"
                                       }`}
                                     />
-                                    <span className="font-mono font-bold text-slate-900 truncate">
-                                      {u.unitCode}
-                                    </span>
+                                    <div className="min-w-0">
+                                      <span className="font-mono font-bold text-slate-900 block truncate">
+                                        {u.unitCode}
+                                      </span>
+                                      {scanned && u.receivedBy?.name && (
+                                        <span className="text-[10px] text-slate-500 block truncate">
+                                          by {u.receivedBy.name}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
                                   {scanned ? (
-                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white shrink-0">
-                                      {u.bin?.code || li.bin?.code || "Binned"} ✓
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white shrink-0 ${
+                                        damaged ? "bg-red-600" : "bg-emerald-600"
+                                      }`}
+                                    >
+                                      {damaged
+                                        ? `Damaged${u.bin?.code ? ` · ${u.bin.code}` : ""}`
+                                        : `${u.bin?.code || li.bin?.code || "Binned"} ✓`}
                                     </span>
                                   ) : (
-                                    <button
-                                      type="button"
-                                      disabled={scanBusy}
-                                      onClick={() => void handleScanSerial(u.unitCode)}
-                                      className="min-h-[38px] sm:min-h-[28px] rounded-lg sm:rounded-md border border-slate-300 bg-white px-3 sm:px-2 text-xs sm:text-[11px] font-semibold text-slate-800 hover:border-[#185ad8] hover:text-[#185ad8] shrink-0 cursor-pointer"
-                                    >
-                                      Scan
-                                    </button>
+                                    <span className="text-[10px] font-semibold text-slate-400 shrink-0">
+                                      Pending
+                                    </span>
                                   )}
                                 </div>
                               );
                             })}
                           </div>
-                        ) : (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {visibleUnits.map((u) => {
-                              const scanned = u.status !== "EXPECTED";
-                              return (
-                                <span
-                                  key={u.id}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                                    scanned
-                                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                                      : "border-slate-200 bg-slate-50 text-slate-700"
-                                  }`}
-                                >
-                                  {u.unitCode}
-                                  {scanned && <CheckCircle2 className="h-3 w-3 text-emerald-600" aria-hidden="true" />}
-                                </span>
-                              );
-                            })}
-                          </div>
-                        )}
 
-                        {lineUnits.length > 4 && lineSearch.trim().length === 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedSerialLines((prev) => ({
-                                ...prev,
-                                [li.id]: !prev[li.id],
-                              }))
-                            }
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#185ad8] hover:underline cursor-pointer"
-                          >
-                            {isExpanded ? (
-                              <>
-                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                                Show fewer serials
-                              </>
-                            ) : (
-                              <>
-                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                                Show +{hiddenUnitsCount} more serial{hiddenUnitsCount === 1 ? "" : "s"}
-                              </>
-                            )}
-                          </button>
-                        )}
-                      </div>
-                    )}
+                          {lineUnits.length > 4 && lineSearch.trim().length === 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSerialLines((prev) => ({
+                                  ...prev,
+                                  [li.id]: !prev[li.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#185ad8] hover:underline cursor-pointer"
+                            >
+                              {isExpanded ? (
+                                <>
+                                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Show fewer serials
+                                </>
+                              ) : (
+                                <>
+                                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Show +{hiddenUnitsCount} more serial
+                                  {hiddenUnitsCount === 1 ? "" : "s"}
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      )}
 
-                    {/* Line Action Button (for Spares qty-only OR guided receive of remaining cycle line) */}
-                    {canDeliver && isApproved && !li.isDelivered && (
-                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                        {isSerializedCycle ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={itemLoading === li.id || !chosenBinId}
-                            onClick={() => setActiveGuided(li)}
-                            className="w-full sm:w-auto min-h-[44px] rounded-xl text-sm sm:text-xs font-semibold"
-                          >
-                            Batch Receive Remaining ({li.quantity - lineScanned}) →
-                          </Button>
-                        ) : (
+                      {/* Line Action Button for non-serialized Spares */}
+                      {canDeliver && isApproved && !li.isDelivered && !isSerializedCycle && (
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                           <Button
                             type="button"
                             size="sm"
@@ -1478,37 +1775,48 @@ export default function InwardDetailPage({
                               `Receive Qty ×${li.quantity} →`
                             )}
                           </Button>
-                        )}
-                      </div>
-                    )}
+                        </div>
+                      )}
 
-                    {/* Pre-booked customer alert inside line item */}
-                    {li.preBookedCustomerName && (
-                      <div className="rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                        <span className="text-blue-950 font-medium">
-                          Pre-Booked: <strong>{li.preBookedCustomerName}</strong>{" "}
-                          {li.preBookedCustomerPhone ? `(${li.preBookedCustomerPhone})` : ""}
-                        </span>
-                        {li.preBookedCustomerPhone && (
-                          <button
-                            type="button"
-                            onClick={() => void handleWhatsApp(li)}
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white shrink-0"
-                          >
-                            <Phone className="h-3 w-3" /> WhatsApp
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              );
-            })}
+                      {/* Pre-booked customer alert inside line item */}
+                      {li.preBookedCustomerName && (
+                        <div className="rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                          <span className="text-blue-950 font-medium">
+                            Pre-Booked: <strong>{li.preBookedCustomerName}</strong>{" "}
+                            {li.preBookedCustomerPhone ? `(${li.preBookedCustomerPhone})` : ""}
+                          </span>
+                          {li.preBookedCustomerPhone && (
+                            <button
+                              type="button"
+                              onClick={() => void handleWhatsApp(li)}
+                              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white shrink-0"
+                            >
+                              <Phone className="h-3 w-3" /> WhatsApp
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                );
+              })
+            )}
           </section>
         </div>
 
-        {/* RIGHT 4 COLS: Compact Structured Sign-Off Table */}
-        <div className="lg:col-span-4 space-y-3">
+        {/* RIGHT 5 COLS: Manager Live Receiving Monitor + Sign-Off Table */}
+        <div className="lg:col-span-5 space-y-3">
+          {isApproved && (
+            <ManagerReceivingMonitor
+              shipmentId={shipment.id}
+              shipmentStatus={shipment.status}
+              telemetry={telemetry}
+              pendingSerials={pendingSerialList}
+              canResolveDiscrepancies={canApproveInward}
+              onResolved={() => refreshShipment(true)}
+            />
+          )}
+
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
             <div className="px-3.5 py-2.5 border-b border-slate-100">
               <h2 className="text-xs font-semibold text-slate-700">Activity &amp; Sign-Off</h2>
@@ -1518,7 +1826,9 @@ export default function InwardDetailPage({
                 <span className="text-slate-500">Entered</span>
                 <div className="text-right tabular-nums">
                   <span className="font-medium text-slate-900">{shipment.createdBy.name}</span>
-                  <span className="block text-[11px] text-slate-400">{formatDateTime(shipment.createdAt)}</span>
+                  <span className="block text-[11px] text-slate-400">
+                    {formatDateTime(shipment.createdAt)}
+                  </span>
                 </div>
               </div>
               <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
@@ -1527,7 +1837,9 @@ export default function InwardDetailPage({
                   <div className="text-right tabular-nums">
                     <span className="font-medium text-slate-900">{shipment.approvedBy.name}</span>
                     {shipment.approvedAt && (
-                      <span className="block text-[11px] text-slate-400">{formatDateTime(shipment.approvedAt)}</span>
+                      <span className="block text-[11px] text-slate-400">
+                        {formatDateTime(shipment.approvedAt)}
+                      </span>
                     )}
                   </div>
                 ) : (
@@ -1536,22 +1848,26 @@ export default function InwardDetailPage({
               </div>
               {shipment.deliveredBy && (
                 <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <span className="text-slate-500">Received</span>
+                  <span className="text-slate-500">Completed</span>
                   <div className="text-right tabular-nums">
                     <span className="font-medium text-slate-900">{shipment.deliveredBy.name}</span>
                     {shipment.deliveredAt && (
-                      <span className="block text-[11px] text-slate-400">{formatDateTime(shipment.deliveredAt)}</span>
+                      <span className="block text-[11px] text-slate-400">
+                        {formatDateTime(shipment.deliveredAt)}
+                      </span>
                     )}
                   </div>
                 </div>
               )}
-              {pushOk && shipment.zohoPushedAt && (
+              {canSeeFinancials && pushOk && shipment.zohoPushedAt && (
                 <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
                   <span className="text-slate-500">Zoho Synced</span>
-                  <span className="text-[11px] text-slate-500 tabular-nums">{formatDateTime(shipment.zohoPushedAt)}</span>
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    {formatDateTime(shipment.zohoPushedAt)}
+                  </span>
                 </div>
               )}
-              {shipment.zohoPushError && !pushOk && (
+              {canSeeFinancials && shipment.zohoPushError && !pushOk && (
                 <div className="px-3.5 py-2.5 text-red-700 text-[11px]">
                   Zoho error: {shipment.zohoPushError}
                 </div>
@@ -1572,13 +1888,22 @@ export default function InwardDetailPage({
         </div>
       </div>
 
-      {/* Modals */}
-      {packingModalLine && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-3">
-            <h2 className="text-base font-bold text-slate-900">Confirm Actual Inward Packing</h2>
+      {/* Native `<dialog>` for Packing Override Confirmation (Modern Web Guidance) */}
+      <dialog
+        ref={packingDialogRef}
+        aria-labelledby="confirm-packing-title"
+        onClose={() => setPackingModalLine(null)}
+        className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-xl [overscroll-behavior:contain] backdrop:bg-slate-950/50 backdrop:[overflow:hidden] backdrop:[overscroll-behavior:contain]"
+      >
+        {packingModalLine && (
+          <div className="space-y-3">
+            <h1 id="confirm-packing-title" className="text-base font-bold text-slate-900">
+              Confirm Actual Inward Packing
+            </h1>
             <p className="text-xs text-slate-600">
-              {packingModalLine.product?.name ?? packingModalLine.productName} · Qty {packingModalLine.quantity} piece{packingModalLine.quantity === 1 ? "" : "s"} (invoice quantity &amp; serials stay unchanged).
+              {packingModalLine.product?.name ?? packingModalLine.productName} · Qty{" "}
+              {packingModalLine.quantity} piece{packingModalLine.quantity === 1 ? "" : "s"} (invoice
+              quantity &amp; serials stay unchanged).
             </p>
             {packingError && (
               <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
@@ -1614,7 +1939,9 @@ export default function InwardDetailPage({
               </div>
             </div>
             <div>
-              <label className="text-[11px] font-semibold text-slate-600">Confirmation Note (optional)</label>
+              <label className="text-[11px] font-semibold text-slate-600">
+                Confirmation Note (optional)
+              </label>
               <input
                 type="text"
                 value={packingFormNote}
@@ -1639,7 +1966,7 @@ export default function InwardDetailPage({
                 type="button"
                 onClick={() => setPackingModalLine(null)}
                 disabled={packingSaving}
-                className="min-h-[38px] px-3 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                className="min-h-[38px] px-3 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 Cancel
               </button>
@@ -1647,14 +1974,14 @@ export default function InwardDetailPage({
                 type="button"
                 onClick={() => void handleConfirmPacking()}
                 disabled={packingSaving}
-                className="min-h-[38px] px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold disabled:opacity-50"
+                className="min-h-[38px] px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
                 {packingSaving ? "Saving…" : "Confirm Packing"}
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </dialog>
 
       {labelsModalTarget && (
         <UnitLabelSheet
@@ -1677,7 +2004,7 @@ export default function InwardDetailPage({
               Send Back Inward Shipment
             </h1>
             <p className="text-xs text-slate-600">
-              Tell the manager what needs to be fixed on bill {shipment.billNo}:
+              Tell the creator what needs to be fixed on bill {shipment.billNo}:
             </p>
             <textarea
               value={rejectNote}
@@ -1687,7 +2014,12 @@ export default function InwardDetailPage({
               className="w-full rounded-lg border border-slate-300 p-2.5 text-xs focus:outline-none focus:border-slate-900"
             />
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={() => setShowReject(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setShowReject(false)}
+              >
                 Cancel
               </Button>
               <Button
@@ -1748,7 +2080,9 @@ export default function InwardDetailPage({
               </div>
             )}
             <div>
-              <label className="text-xs font-medium text-slate-700 mb-1 block">Notes (optional)</label>
+              <label className="text-xs font-medium text-slate-700 mb-1 block">
+                Notes (optional)
+              </label>
               <textarea
                 value={issueNotes}
                 onChange={(e) => setIssueNotes(e.target.value)}
@@ -1757,10 +2091,20 @@ export default function InwardDetailPage({
               />
             </div>
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={() => setIssueModal(null)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setIssueModal(null)}
+              >
                 Cancel
               </Button>
-              <Button type="button" size="sm" disabled={issueSaving} onClick={() => void handleReportIssue()}>
+              <Button
+                type="button"
+                size="sm"
+                disabled={issueSaving}
+                onClick={() => void handleReportIssue()}
+              >
                 {issueSaving ? "Submitting…" : "Submit Issue"}
               </Button>
             </div>
@@ -1780,13 +2124,24 @@ export default function InwardDetailPage({
               Delete Inward Shipment?
             </h1>
             <p className="text-xs text-slate-600">
-              This will delete {shipment.shipmentNo} and remove its pre-generated/received stock (only allowed if no units were sold or transferred).
+              This will delete {shipment.shipmentNo} and remove its pre-generated/received stock
+              (only allowed if no units were sold or transferred).
             </p>
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={() => setShowDeleteConfirm(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setShowDeleteConfirm(false)}
+              >
                 Cancel
               </Button>
-              <Button type="button" variant="destructive" size="sm" onClick={() => void handleDelete()}>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => void handleDelete()}
+              >
                 Delete
               </Button>
             </div>
@@ -1837,7 +2192,7 @@ export default function InwardDetailPage({
           referenceId={successMsg.shipmentNo}
           items={[
             { label: "Lines Received", value: `${successMsg.deliveredCount} items` },
-            { label: "Bill", value: shipment.billNo },
+            ...(canSeeFinancials ? [{ label: "Bill", value: shipment.billNo }] : []),
           ]}
           details="All items received, binned, and stock updated."
           onClose={() => setSuccessMsg(null)}

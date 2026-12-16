@@ -32,6 +32,16 @@ export interface PackingSummary {
   shortLabel: string;
 }
 
+const SERIAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/**
+ * Natural numeric comparator for serial numbers so `ECYC-9173-2` sorts before `ECYC-9173-10`.
+ * Shared across label printing, carton pairing, and inward serial range displays.
+ */
+export function compareSerialCodes(a: string, b: string): number {
+  return SERIAL_COLLATOR.compare(a, b);
+}
+
 /**
  * Normalizes a raw packing type string into SKD or CKD.
  */

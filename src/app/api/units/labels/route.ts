@@ -13,7 +13,12 @@ import { createLogger } from "@/lib/logger";
 import { getCycleLabelSettings } from "@/lib/settings/cycle-labels";
 import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { formatCycleStickerTitle } from "@/lib/units/cycle-label-title";
-import { computeMixedPackingPlan, detectPackingConfigIssues, resolveProductPacking } from "@/lib/packing";
+import {
+  compareSerialCodes,
+  computeMixedPackingPlan,
+  detectPackingConfigIssues,
+  resolveProductPacking,
+} from "@/lib/packing";
 
 const log = createLogger("units:labels");
 
@@ -177,7 +182,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const [units, labelSettings] = await Promise.all([
+    const [rawUnits, labelSettings] = await Promise.all([
       prisma.inventoryUnit.findMany({
         where,
         select: {
@@ -212,6 +217,8 @@ export async function GET(req: NextRequest) {
       }),
       getCycleLabelSettings(),
     ]);
+
+    const units = [...rawUnits].sort((a, b) => compareSerialCodes(a.unitCode, b.unitCode));
 
     const fallbackQrText = labelSettings.qrTargetUrl?.trim() || "https://bharathcyclehub.store";
     const origin = req.nextUrl.origin;

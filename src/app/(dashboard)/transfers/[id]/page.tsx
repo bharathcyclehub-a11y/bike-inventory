@@ -131,7 +131,9 @@ export default function TransferDetailPage({
   const [showMissingBox, setShowMissingBox] = useState(false);
 
   const refresh = useCallback(async () => {
-    const { data, error } = await apiTry<TransferDetail>(`/api/transfer-orders/${id}`);
+    const { data, error } = await apiTry<TransferDetail>(`/api/transfer-orders/${id}`, {
+      cacheTtlMs: 0,
+    });
     if (error || !data) {
       log.error("could not load transfer", { id, message: error });
       setLoadError(error ?? "Transfer not found");
@@ -212,20 +214,77 @@ export default function TransferDetailPage({
     : totalOrdered;
   const remainingAfterSend = Math.max(0, totalOrdered - totalSendingCount);
 
-  function handleScanOutward(raw: string): boolean {
+  async function handleScanOutward(raw: string): Promise<boolean> {
     if (!order) return false;
     setActionError(null);
     let clean = raw.trim();
     if (clean.toUpperCase().startsWith("UNIT:")) clean = clean.slice(5).trim();
+    if (!clean) return false;
 
     if (outwardCodes.some((c) => c.toUpperCase() === clean.toUpperCase())) {
       setActionError(`Cycle ${clean} is already scanned.`);
       return false;
     }
 
-    const unit = order.availableSourceUnits.find(
+    let unit = order.availableSourceUnits.find(
       (u) => u.unitCode.toUpperCase() === clean.toUpperCase()
     );
+
+    if (!unit && order.fromWarehouse?.id) {
+      const lookup = await apiTry<{
+        ok: boolean;
+        unit: {
+          id: string;
+          unitCode: string;
+          productId: string;
+          productName: string;
+          productSku: string;
+          binCode: string | null;
+        };
+      }>("/api/transfer-orders/workspace", {
+        method: "POST",
+        json: {
+          action: "lookup-unit",
+          warehouseId: order.fromWarehouse.id,
+          barcode: clean,
+        },
+      });
+      if (lookup.error || !lookup.data?.unit) {
+        setActionError(
+          lookup.error ??
+            `Cycle "${clean}" is not available in ${order.fromWarehouse?.name ?? "this location"}.`
+        );
+        return false;
+      }
+      const liveUnit = lookup.data.unit;
+      unit = {
+        id: liveUnit.id,
+        unitCode: liveUnit.unitCode,
+        productId: liveUnit.productId,
+        status: "ASSEMBLED",
+        assembledAt: null,
+        nonAssemblable: false,
+        reservedForDeliveryId: null,
+        bin: liveUnit.binCode ? { id: liveUnit.binCode, code: liveUnit.binCode } : null,
+        product: { name: liveUnit.productName, sku: liveUnit.productSku },
+      };
+      const matchesOrderLine = order.items.some((i) => i.productId === unit!.productId);
+      if (!matchesOrderLine) {
+        setActionError(`Cycle ${unit.unitCode} (${unit.product.sku}) is not on request ${order.orderNo}.`);
+        return false;
+      }
+      setOrder((prev) =>
+        prev
+          ? {
+              ...prev,
+              availableSourceUnits: prev.availableSourceUnits.some((u) => u.id === unit!.id)
+                ? prev.availableSourceUnits
+                : [unit!, ...prev.availableSourceUnits],
+            }
+          : prev
+      );
+    }
+
     if (!unit) {
       setActionError(
         `Cycle "${clean}" is not an available cycle for this transfer in ${order.fromWarehouse?.name ?? "this location"}.`

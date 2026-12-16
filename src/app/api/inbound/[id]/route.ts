@@ -20,6 +20,20 @@ import { isProductBicycleCycle } from "@/lib/inward/serials";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { getInboundApprovalPolicyView } from "@/lib/approvals/actions/inbound";
 import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import {
+  assertViewerCanAccessShipment,
+  redactShipmentFinancials,
+  resolveInboundViewerAccess,
+} from "@/lib/inbound/access";
+import {
+  buildLineCartonGroups,
+  computeShipmentCartonProgress,
+} from "@/lib/inbound/carton-pairs";
+import {
+  executeInboundPhysicalScan,
+  ReceiveScanError,
+} from "@/lib/inbound/receive-scan";
+import { compareSerialCodes } from "@/lib/packing";
 import { logActivity } from "@/lib/activity-log";
 import { finaliseDelivered, scheduleDeliveredSideEffects } from "@/lib/inbound/complete-shipment";
 import { createLogger } from "@/lib/logger";
@@ -33,6 +47,7 @@ export async function GET(
 ) {
   try {
     const user = await requireFeature("inbound", "view");
+    const access = await resolveInboundViewerAccess(user);
     const { id } = await params;
 
     const shipment = await prisma.inboundShipment.findUnique({
@@ -56,6 +71,7 @@ export async function GET(
                 id: true,
                 name: true,
                 sku: true,
+                imageUrls: true,
                 packingType: true,
                 cyclesPerBox: true,
                 brandId: true,
@@ -75,14 +91,25 @@ export async function GET(
             id: true,
             unitCode: true,
             status: true,
+            unitCondition: true,
+            conditionNote: true,
+            receivedAt: true,
+            receivedById: true,
+            receivedBy: { select: { id: true, name: true } },
+            warehouse: { select: { id: true, storeId: true } },
             binId: true,
             bin: { select: { id: true, code: true, name: true } },
             inboundLineItemId: true,
             productId: true,
-            product: { select: { id: true, name: true, sku: true } },
+            product: { select: { id: true, name: true, sku: true, imageUrls: true } },
             nonAssemblable: true,
           },
-          orderBy: { unitCode: "asc" },
+        },
+        discrepancies: {
+          include: {
+            createdBy: { select: { id: true, name: true } },
+          },
+          orderBy: { createdAt: "desc" },
         },
         vendorBill: { select: { vendorId: true } },
         preBookings: {
@@ -93,20 +120,198 @@ export async function GET(
 
     if (!shipment) return errorResponse("Not found", 404);
 
-    const approvalPolicy = await getInboundApprovalPolicyView({
-      shipmentId: shipment.id,
-      viewerId: user.id,
-      createdById: shipment.createdById,
-      createdByName: shipment.createdBy.name,
-      createdByRoleName: shipment.createdBy.role?.name ?? null,
+    const accessCheck = assertViewerCanAccessShipment(access, {
       approvedAt: shipment.approvedAt,
-      rejectedAt: shipment.rejectedAt,
+      warehouseId: shipment.warehouseId,
+      warehouse: shipment.warehouse,
+      fallbackUnitWarehouses: shipment.inventoryUnits.map((u) => u.warehouse),
     });
+    if (!accessCheck.allowed) {
+      return errorResponse(accessCheck.message, accessCheck.status);
+    }
 
-    return successResponse({
-      ...shipment,
-      approvalPolicy,
-    });
+    const sortedUnits = [...shipment.inventoryUnits].sort((a, b) =>
+      compareSerialCodes(a.unitCode, b.unitCode)
+    );
+
+    const cartonProgress = computeShipmentCartonProgress(shipment.lineItems, sortedUnits);
+    const cartonsByLine: Record<string, ReturnType<typeof buildLineCartonGroups>> = {};
+    for (const li of shipment.lineItems) {
+      cartonsByLine[li.id] = buildLineCartonGroups(li, sortedUnits);
+    }
+
+    const nowMs = Date.now();
+    const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+    const staffMap = new Map<
+      string,
+      {
+        userId: string | null;
+        name: string;
+        receivedCount: number;
+        damagedCount: number;
+        lastReceivedAt: string | null;
+        lastReceivedMs: number;
+        isActiveNow: boolean;
+      }
+    >();
+    const binMap = new Map<
+      string,
+      { binId: string; binCode: string; binName: string; count: number; damagedCount: number }
+    >();
+
+    let firstReceivedMs: number | null = null;
+    let lastReceivedMs: number | null = null;
+
+    const receivedUnitsList = sortedUnits.filter((u) => u.status !== "EXPECTED");
+    for (const u of receivedUnitsList) {
+      const staffKey = u.receivedBy?.id || u.receivedBy?.name || "__unknown";
+      const staffName = u.receivedBy?.name || "Warehouse Staff";
+      const ts = u.receivedAt ? u.receivedAt.getTime() : 0;
+      const isDamaged = u.status === "DAMAGED" || u.unitCondition === "DAMAGED";
+
+      if (ts > 0) {
+        if (firstReceivedMs === null || ts < firstReceivedMs) firstReceivedMs = ts;
+        if (lastReceivedMs === null || ts > lastReceivedMs) lastReceivedMs = ts;
+      }
+
+      const prevStaff = staffMap.get(staffKey);
+      if (prevStaff) {
+        prevStaff.receivedCount += 1;
+        if (isDamaged) prevStaff.damagedCount += 1;
+        if (ts >= prevStaff.lastReceivedMs) {
+          prevStaff.lastReceivedMs = ts;
+          prevStaff.lastReceivedAt = ts > 0 ? new Date(ts).toISOString() : prevStaff.lastReceivedAt;
+        }
+        prevStaff.isActiveNow =
+          shipment.status !== "DELIVERED" && ts > 0 && nowMs - prevStaff.lastReceivedMs <= ACTIVE_WINDOW_MS;
+      } else {
+        staffMap.set(staffKey, {
+          userId: u.receivedBy?.id ?? null,
+          name: staffName,
+          receivedCount: 1,
+          damagedCount: isDamaged ? 1 : 0,
+          lastReceivedAt: ts > 0 ? new Date(ts).toISOString() : null,
+          lastReceivedMs: ts,
+          isActiveNow:
+            shipment.status !== "DELIVERED" && ts > 0 && nowMs - ts <= ACTIVE_WINDOW_MS,
+        });
+      }
+
+      if (u.bin) {
+        const prevBin = binMap.get(u.bin.id);
+        if (prevBin) {
+          prevBin.count += 1;
+          if (isDamaged) prevBin.damagedCount += 1;
+        } else {
+          binMap.set(u.bin.id, {
+            binId: u.bin.id,
+            binCode: u.bin.code,
+            binName: u.bin.name,
+            count: 1,
+            damagedCount: isDamaged ? 1 : 0,
+          });
+        }
+      }
+    }
+
+    const recentScans = [...receivedUnitsList]
+      .sort((a, b) => {
+        const ta = a.receivedAt ? a.receivedAt.getTime() : 0;
+        const tb = b.receivedAt ? b.receivedAt.getTime() : 0;
+        return tb - ta;
+      })
+      .slice(0, 30)
+      .map((u) => ({
+        id: u.id,
+        unitCode: u.unitCode,
+        status: u.status,
+        unitCondition: u.unitCondition,
+        productName: u.product.name,
+        sku: u.product.sku,
+        binCode: u.bin?.code ?? null,
+        binName: u.bin?.name ?? null,
+        receivedByName: u.receivedBy?.name ?? "Warehouse Staff",
+        receivedAt: u.receivedAt ? u.receivedAt.toISOString() : null,
+      }));
+
+    const openDiscrepancies = shipment.discrepancies.filter(
+      (d) => d.status === "OPEN" || d.status === "IN_PROGRESS"
+    );
+
+    const approvalPolicy = access.isStaffReceiverOnly
+      ? undefined
+      : await getInboundApprovalPolicyView({
+          shipmentId: shipment.id,
+          viewerId: user.id,
+          createdById: shipment.createdById,
+          createdByName: shipment.createdBy.name,
+          createdByRoleName: shipment.createdBy.role?.name ?? null,
+          approvedAt: shipment.approvedAt,
+          rejectedAt: shipment.rejectedAt,
+        });
+
+    const payload = redactShipmentFinancials(
+      {
+        ...shipment,
+        inventoryUnits: sortedUnits,
+        approvalPolicy,
+        viewerAccess: {
+          dashboardRole: access.dashboardRole,
+          isStaffReceiverOnly: access.isStaffReceiverOnly,
+          canApprove: access.canApprove,
+          canIntake: access.canIntake,
+          canReceive: access.canReceive,
+          canDelete: access.canDelete,
+          canPrintLabels: access.canPrintLabels,
+          canSeeFinancials: access.canSeeFinancials,
+        },
+        receivingTelemetry: {
+          ...cartonProgress,
+          progressPct:
+            cartonProgress.expectedBicycles > 0
+              ? Math.min(
+                  100,
+                  Math.round(
+                    (cartonProgress.receivedBicycles / cartonProgress.expectedBicycles) * 100
+                  )
+                )
+              : shipment.status === "DELIVERED"
+                ? 100
+                : 0,
+          cartonsByLine,
+          staffBreakdown: [...staffMap.values()].sort(
+            (a, b) => b.receivedCount - a.receivedCount || b.lastReceivedMs - a.lastReceivedMs
+          ),
+          binBreakdown: [...binMap.values()].sort((a, b) => b.count - a.count),
+          recentScans,
+          discrepancies: shipment.discrepancies.map((d) => ({
+            id: d.id,
+            issueNo: d.issueNo,
+            issueType: d.issueType,
+            status: d.status,
+            priority: d.priority,
+            description: d.description,
+            discrepancyQty: d.discrepancyQty,
+            affectedSerials: d.affectedSerials,
+            photoUrls: d.photoUrls,
+            inboundLineItemId: d.inboundLineItemId,
+            createdByName: d.createdBy.name,
+            createdAt: d.createdAt.toISOString(),
+            resolvedAt: d.resolvedAt ? d.resolvedAt.toISOString() : null,
+            resolution: d.resolution,
+          })),
+          openDiscrepancyCount: openDiscrepancies.length,
+          openShortageCount: openDiscrepancies.filter((d) => d.issueType === "SHORTAGE").length,
+          openDamageCount: openDiscrepancies.filter((d) => d.issueType === "DAMAGE").length,
+          firstReceivedAt: firstReceivedMs ? new Date(firstReceivedMs).toISOString() : null,
+          lastReceivedAt: lastReceivedMs ? new Date(lastReceivedMs).toISOString() : null,
+          completedAt: shipment.deliveredAt ? shipment.deliveredAt.toISOString() : null,
+        },
+      },
+      access
+    );
+
+    return successResponse(payload);
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed", 500);
@@ -120,11 +325,31 @@ export async function PUT(
 ) {
   try {
     const user = await requireFeature("inbound", "edit");
+    const access = await resolveInboundViewerAccess(user);
     const { id } = await params;
     const body = await req.json();
 
-    const existing = await prisma.inboundShipment.findUnique({ where: { id } });
+    const existing = await prisma.inboundShipment.findUnique({
+      where: { id },
+      include: {
+        warehouse: { select: { id: true, storeId: true } },
+        inventoryUnits: {
+          select: { warehouse: { select: { id: true, storeId: true } } },
+          take: 5,
+        },
+      },
+    });
     if (!existing) return errorResponse("Not found", 404);
+
+    const accessCheck = assertViewerCanAccessShipment(access, {
+      approvedAt: existing.approvedAt,
+      warehouseId: existing.warehouseId,
+      warehouse: existing.warehouse,
+      fallbackUnitWarehouses: existing.inventoryUnits.map((u) => u.warehouse),
+    });
+    if (!accessCheck.allowed) {
+      return errorResponse(accessCheck.message, accessCheck.status);
+    }
 
     // ─── AUTHORIZED INWARD PACKING OVERRIDE (THIS SHIPMENT ONLY, UNLESS MASTER OPTED) ────
     if (typeof body.confirmPackingLineId === "string" && body.confirmPackingLineId.trim()) {
@@ -244,256 +469,37 @@ export async function PUT(
 
     // ─── SCAN ONE PRE-GENERATED BARCODE (`{CAT}-{SKU}-{N}`) ON PHYSICAL ARRIVAL ───────────
     if (typeof body.scanSerialCode === "string" && body.scanSerialCode.trim()) {
-      const rawCode = body.scanSerialCode.trim();
-      const binId = typeof body.binId === "string" && body.binId.trim() ? body.binId.trim() : null;
-
-      if (existing.status === "DELIVERED") {
-        return errorResponse("This shipment is already fully received", 400);
-      }
-      if (!existing.approvedAt) {
-        return errorResponse("This shipment has not been approved yet — supervisor approval required first.", 403);
-      }
-
-      const unit = await prisma.inventoryUnit.findFirst({
-        where: {
-          inboundShipmentId: id,
-          unitCode: { equals: rawCode, mode: "insensitive" },
-        },
-        include: {
-          product: { select: { id: true, name: true, sku: true, currentStock: true } },
-          bin: { select: { id: true, code: true, name: true } },
-        },
-      });
-      if (!unit) {
-        return errorResponse(
-          `Barcode "${rawCode}" does not belong to shipment ${existing.shipmentNo}.`,
-          404
-        );
-      }
-      if (unit.status !== "EXPECTED") {
-        return successResponse({
-          alreadyScanned: true,
-          unitCode: unit.unitCode,
-          binCode: unit.bin?.code ?? null,
-          shipmentDelivered: false,
+      try {
+        const result = await executeInboundPhysicalScan({
+          shipmentId: id,
+          user,
+          rawCode: body.scanSerialCode,
+          binId: typeof body.binId === "string" ? body.binId : null,
+          confirmCartonSerials: Array.isArray(body.confirmCartonSerials)
+            ? body.confirmCartonSerials
+            : null,
+          allowSingleFromCarton: body.allowSingleFromCarton === true,
+          clientScanId: typeof body.clientScanId === "string" ? body.clientScanId : null,
         });
-      }
-
-      const lineItem =
-        (unit.inboundLineItemId
-          ? await prisma.inboundLineItem.findUnique({
-              where: { id: unit.inboundLineItemId },
-              include: {
-                shipment: { include: { brand: { select: { name: true } } } },
-                preBooking: true,
-              },
-            })
-          : await prisma.inboundLineItem.findFirst({
-              where: { shipmentId: id, productId: unit.productId },
-              include: {
-                shipment: { include: { brand: { select: { name: true } } } },
-                preBooking: true,
-              },
-            }));
-
-      if (!lineItem) {
-        return errorResponse("Line item for that barcode could not be resolved.", 404);
-      }
-      if (lineItem.sku === "NON_STOCK") {
-        return errorResponse("Non-stock Store Purchase Equipment items do not enter warehouse stock or bins.", 400);
-      }
-      if (!binId) {
-        return errorResponse("Choose the destination bin before scanning.", 400);
-      }
-
-      const targetBin = await prisma.bin.findUnique({
-        where: { id: binId },
-        select: {
-          id: true,
-          code: true,
-          isActive: true,
-          nonAssemblable: true,
-          warehouse: { select: { id: true, name: true, storeId: true, isActive: true } },
-        },
-      });
-      if (!targetBin || !targetBin.isActive) {
-        return errorResponse("That bin does not exist or is not active — pick another", 400);
-      }
-      if (!targetBin.warehouse.isActive) {
-        return errorResponse(`${targetBin.warehouse.name} is not active — pick a bin in an active warehouse`, 400);
-      }
-      if (!canAccessWarehouse(getUserSiteScope(user), targetBin.warehouse)) {
-        return errorResponse(
-          `Cross-warehouse scan blocked: bin ${targetBin.code} belongs to ${targetBin.warehouse.name}, outside your assigned warehouse.`,
-          403
-        );
-      }
-
-      let ruleBinCode: string | null = null;
-      const scanOutcome = await prisma.$transaction(
-        async (tx) => {
-          // Idempotent claim: only EXPECTED -> active transitions increment stock once
-          const claim = await tx.inventoryUnit.updateMany({
-            where: { id: unit.id, status: "EXPECTED" },
-            data: {
-              status: "RECEIVED",
-              warehouseId: targetBin.warehouse.id,
-              receivedAt: unit.receivedAt ?? new Date(),
+        return successResponse({
+          ...result,
+          unitCode: result.unitCodes[0] ?? body.scanSerialCode.trim(),
+          binCode: result.bin?.code ?? null,
+        });
+      } catch (scanErr) {
+        if (scanErr instanceof ReceiveScanError) {
+          return Response.json(
+            {
+              success: false,
+              error: scanErr.message,
+              errorCode: scanErr.errorCode,
+              ...(scanErr.meta ? { meta: scanErr.meta } : {}),
             },
-          });
-          if (claim.count === 0) {
-            return { scanned: false, alreadyScanned: true, lineCompleted: false, shipmentDelivered: false, snapshot: null };
-          }
-
-          const ruleMatch = await assertRuleBin(tx, {
-            productId: unit.productId,
-            warehouseId: targetBin.warehouse.id,
-            shipmentBrandId: lineItem.shipment.brandId,
-            shipmentCategoryId: lineItem.shipment.categoryId,
-            lineItemId: lineItem.id,
-            binId: targetBin.id,
-          });
-          if (ruleMatch) ruleBinCode = ruleMatch.bin.code;
-
-          const currentProduct = await tx.product.findUnique({
-            where: { id: unit.productId },
-            select: { currentStock: true, sku: true },
-          });
-          const previousStock = currentProduct?.currentStock ?? 0;
-          const newStock = await adjustWarehouseQty(tx, unit.productId, targetBin.warehouse.id, 1);
-          await tx.product.update({ where: { id: unit.productId }, data: { binId: targetBin.id } });
-
-          const inward = await tx.inventoryTransaction.create({
-            data: {
-              type: "INWARD",
-              productId: unit.productId,
-              quantity: 1,
-              previousStock,
-              newStock,
-              referenceNo: lineItem.shipment.shipmentNo,
-              notes: `[INWARD SCAN] ${unit.unitCode} | Bill: ${lineItem.shipment.billNo} | ${lineItem.productName} → Bin: ${targetBin.code}`,
-              userId: user.id,
-            },
-            select: { id: true },
-          });
-
-          await placeUnitsInBin(tx, [unit.id], targetBin.id);
-          await tx.inventoryUnit.update({
-            where: { id: unit.id },
-            data: { sourceTransactionId: inward.id },
-          });
-
-          await tx.binMovementLog.create({
-            data: {
-              warehouseId: targetBin.warehouse.id,
-              unitId: unit.id,
-              productId: unit.productId,
-              quantity: 1,
-              fromBinId: null,
-              toBinId: targetBin.id,
-              reason: ruleMatch
-                ? `Inward scan — home bin rule (${ruleMatch.label})`
-                : `Inward arrival scan (${unit.unitCode})`,
-              movedById: user.id,
-            },
-          });
-
-          const scannedCount = await tx.inventoryUnit.count({
-            where: {
-              inboundLineItemId: lineItem.id,
-              status: { notIn: ["EXPECTED", "LOST", "RESET"] },
-            },
-          });
-          const lineCompleted = scannedCount >= lineItem.quantity;
-
-          await tx.inboundLineItem.update({
-            where: { id: lineItem.id },
-            data: {
-              binId: targetBin.id,
-              deliveredQty: Math.min(scannedCount, lineItem.quantity),
-              isDelivered: lineCompleted,
-            },
-          });
-
-          if (lineCompleted && lineItem.preBookedCustomerName) {
-            const existingDelivery = await tx.delivery.findFirst({
-              where: { invoiceNo: lineItem.preBookedInvoiceNo || `PB-${lineItem.id}` },
-            });
-            if (!existingDelivery) {
-              const receiving = await tx.warehouse.findUnique({
-                where: { id: targetBin.warehouse.id },
-                select: { storeId: true },
-              });
-              const floor = receiving ? await primaryFloorWarehouse(tx, receiving.storeId) : null;
-              await tx.delivery.create({
-                data: {
-                  invoiceNo: lineItem.preBookedInvoiceNo || `PB-${lineItem.id}`,
-                  invoiceDate: new Date(),
-                  invoiceAmount: 0,
-                  customerName: lineItem.preBookedCustomerName,
-                  customerPhone: lineItem.preBookedCustomerPhone || null,
-                  warehouseId: floor?.id ?? null,
-                  storeId: floor?.storeId ?? null,
-                  status: "PENDING",
-                  prebookNotes: `Pre-booked item arrived: ${lineItem.productName} x${lineItem.quantity} | ${lineItem.shipment.brand.name} | ${lineItem.shipment.shipmentNo}`,
-                  lineItems: [{ name: lineItem.productName, sku: currentProduct?.sku || lineItem.sku || "", quantity: lineItem.quantity }],
-                  verifiedById: user.id,
-                },
-              });
-            }
-            if (lineItem.preBooking) {
-              await tx.preBooking.update({
-                where: { id: lineItem.preBooking.id },
-                data: { status: "FULFILLED", fulfilledAt: new Date() },
-              });
-            }
-          }
-
-          await logActivity(tx, {
-            module: "inbound",
-            action: "received",
-            entityType: "InboundShipment",
-            entityId: id,
-            entityRef: existing.shipmentNo,
-            details: `Scanned ${unit.unitCode} (${lineItem.productName}) → ${targetBin.code}`,
-            userId: user.id,
-            userName: user.name,
-          });
-
-          const remaining = await tx.inboundLineItem.count({
-            where: { shipmentId: id, isDelivered: false },
-          });
-
-          if (remaining === 0) {
-            const snapshot = await finaliseDelivered(tx, id, user.id, user.name, existing.status);
-            return { scanned: true, alreadyScanned: false, lineCompleted, shipmentDelivered: Boolean(snapshot), snapshot };
-          }
-
-          if (existing.status === "IN_TRANSIT") {
-            await tx.inboundShipment.update({
-              where: { id },
-              data: { status: "PARTIALLY_DELIVERED" },
-            });
-          }
-
-          return { scanned: true, alreadyScanned: false, lineCompleted, shipmentDelivered: false, snapshot: null };
-        },
-        { timeout: 30_000 }
-      );
-
-      if (scanOutcome.snapshot) {
-        scheduleDeliveredSideEffects(scanOutcome.snapshot, { id: user.id, name: user.name });
+            { status: scanErr.status }
+          );
+        }
+        throw scanErr;
       }
-
-      return successResponse({
-        scanned: scanOutcome.scanned,
-        alreadyScanned: scanOutcome.alreadyScanned,
-        unitCode: unit.unitCode,
-        binCode: targetBin.code,
-        ruleBinCode,
-        lineCompleted: scanOutcome.lineCompleted,
-        shipmentDelivered: scanOutcome.shipmentDelivered,
-      });
     }
 
     // ─── SET THE SHIPMENT CATEGORY (R3) ───────────────────────────────────────────────────
@@ -741,6 +747,7 @@ export async function PUT(
                   warehouseId: warehouse.id,
                   sourceTransactionId: inward.id,
                   receivedAt: new Date(),
+                  receivedById: user.id,
                 },
               });
               await placeUnitsInBin(tx, targetUnitIds, binId);
@@ -851,11 +858,23 @@ export async function PUT(
         //
         // Asked here, inside the transaction, off the row the claim just wrote — so the
         // count cannot race with another line being received at the same moment.
-        const remaining = await tx.inboundLineItem.count({
-          where: { shipmentId: id, isDelivered: false },
-        });
+        const [remaining, remainingExpectedUnits, openShortages] = await Promise.all([
+          tx.inboundLineItem.count({
+            where: { shipmentId: id, sku: { not: "NON_STOCK" }, isDelivered: false },
+          }),
+          tx.inventoryUnit.count({
+            where: { inboundShipmentId: id, status: "EXPECTED" },
+          }),
+          tx.vendorIssue.count({
+            where: {
+              inboundShipmentId: id,
+              issueType: "SHORTAGE",
+              status: { in: ["OPEN", "IN_PROGRESS"] },
+            },
+          }),
+        ]);
 
-        if (remaining === 0) {
+        if (remaining === 0 && remainingExpectedUnits === 0 && openShortages === 0) {
           const snapshot = await finaliseDelivered(tx, id, user.id, user.name, existing.status);
           return { updated: true, alreadyReceived: false, shipmentDelivered: Boolean(snapshot), snapshot };
         }
@@ -885,7 +904,7 @@ export async function PUT(
         return { updated: true, alreadyReceived: false, shipmentDelivered: false, snapshot: null };
         // One code allocation per item (row-locked counter): a 40-cycle line is 80+ statements,
         // past Prisma's 5 s default.
-      }, { timeout: 30_000 });
+      }, { maxWait: 25_000, timeout: 30_000 });
 
       // AFTER the transaction resolved, never inside it. `after()` fires even when the
       // response throws, so registering the Zoho push inside would bill a shipment that then
