@@ -319,10 +319,13 @@ export default function DashboardPage() {
   const { modules, can, loading: permsLoading } = usePermissions();
 
   const canViewDashboard = !permsLoading && can("dashboard", "view");
+  const canViewAccounts = !permsLoading && can("accounts", "view");
   const firstRoute = !permsLoading
-    ? modules.find(
-        (m) => m.key !== "work" && m.route && !NON_LANDING_ROUTES.has(m.route)
-      )?.route
+    ? canViewAccounts
+      ? "/accounts"
+      : modules.find(
+          (m) => m.key !== "work" && m.route && !NON_LANDING_ROUTES.has(m.route)
+        )?.route
     : undefined;
 
   useEffect(() => {

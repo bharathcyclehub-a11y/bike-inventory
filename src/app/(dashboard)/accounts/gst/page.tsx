@@ -22,6 +22,7 @@ import { ErrorBanner } from "@/components/ui/error-banner";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { exportToExcel, exportToPDF, type ExportColumn } from "@/lib/export";
 import { apiTry } from "@/lib/api-client";
+import { usePermissions } from "@/lib/use-permissions";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("accounts:gst");
@@ -252,6 +253,28 @@ const GST_EXPORT_COLUMNS: ExportColumn[] = [
 type MainGstView = "gst_dashboard" | "recon_comparison" | "slab_summary" | "filing_arns";
 
 export default function GstReconciliationHubPage() {
+  const { canView, loading: permsLoading } = usePermissions();
+  if (permsLoading) {
+    return (
+      <div className="py-4">
+        <SkeletonList count={5} type="card" />
+      </div>
+    );
+  }
+  if (!canView("gst_reconciliation")) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-sm font-semibold text-red-600">Access Denied</p>
+        <p className="text-xs text-slate-500 mt-1">
+          You do not have permission to view GST Reconciliation &amp; Statutory Filings.
+        </p>
+      </div>
+    );
+  }
+  return <GstReconciliationHubScreen />;
+}
+
+function GstReconciliationHubScreen() {
   const [period, setPeriod] = useState("2026-11");
   const [entityFilter, setEntityFilter] = useState<"ALL" | "HUB" | "CENTRE">("ALL");
   const [mainView, setMainView] = useState<MainGstView>("gst_dashboard");

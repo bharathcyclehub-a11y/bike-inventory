@@ -332,21 +332,31 @@ export async function POST(req: NextRequest) {
               _count: { select: { payments: true } },
             },
           });
-          // Auto-cleanup orphaned VendorBills (no shipment + no payments) so they can be re-fetched
-          const orphanedBillIds = existingBills
-            .filter((b) => !b.inboundShipment && b._count.payments === 0)
-            .map((b) => b.id);
-          if (orphanedBillIds.length > 0) {
-            await prisma.vendorBill.deleteMany({ where: { id: { in: orphanedBillIds } } });
-          }
-          // Only block bills that still have a shipment or payments; match by Zoho bill ID first, then billNo.
-          const activeExisting = existingBills.filter((b) => b.inboundShipment || b._count.payments > 0);
+          // NON-DESTRUCTIVE INCREMENTAL PULL (Stage 0 P0.3):
+          // NEVER delete existing VendorBill rows during synchronization. Match existing bills
+          // by stable external Zoho bill_id first, then by normalized billNo, preserving all
+          // existing InboundShipment and VendorPayment relationships.
           const existingByZohoId = new Map(
-            activeExisting.filter((b) => b.zohoBillId).map((b) => [b.zohoBillId!, b])
+            existingBills.filter((b) => b.zohoBillId).map((b) => [b.zohoBillId!, b])
           );
-          const existingByBillNo = new Map(activeExisting.map((b) => [b.billNo, b]));
+          const normKey = (s: string | null | undefined) =>
+            String(s || "").trim().toUpperCase().replace(/\s+/g, "");
+          const existingByBillNo = new Map(
+            existingBills.map((b) => [normKey(b.billNo), b])
+          );
           const findExistingBill = (b: IntegrationBill) =>
-            existingByZohoId.get(b.bill_id) ?? existingByBillNo.get(b.bill_number);
+            existingByZohoId.get(b.bill_id) ?? existingByBillNo.get(normKey(b.bill_number));
+
+          // Backfill missing zohoBillId on pre-existing local bills non-destructively
+          for (const b of bills) {
+            const found = findExistingBill(b);
+            if (found && !found.zohoBillId && b.bill_id) {
+              await prisma.vendorBill.update({
+                where: { id: found.id },
+                data: { zohoBillId: b.bill_id },
+              });
+            }
+          }
 
           const newBills = bills.filter((b) => !findExistingBill(b));
 

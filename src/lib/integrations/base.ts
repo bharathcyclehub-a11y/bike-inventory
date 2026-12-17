@@ -83,28 +83,51 @@ function formatRateLimitMessage(label: string, bucket: string, remainingSec: num
 export const ZOHO_INTRA_TAX_MAP: Record<number, string> = {
   0: "1593656000000022480", // GST0 [0%]
   5: "1593656000000022486", // GST5 [5%]
+  12: process.env.ZOHO_INTRA_TAX_12_ID || "1593656000000022492", // GST12 [12%]
   18: "1593656000000022498", // GST18 [18%]
+  28: process.env.ZOHO_INTRA_TAX_28_ID || "1593656000000022504", // GST28 [28%]
 };
 
 export const ZOHO_INTER_TAX_MAP: Record<number, string> = {
   0: "1593656000000022390", // IGST0 [0%]
   3: "1593656000005409166", // IGST [3%]
   5: "1593656000000022392", // IGST5 [5%]
+  12: process.env.ZOHO_INTER_TAX_12_ID || "1593656000000022394", // IGST12 [12%]
   18: "1593656000000022396", // IGST18 [18%]
+  28: process.env.ZOHO_INTER_TAX_28_ID || "1593656000000022398", // IGST28 [28%]
 };
 
 export function resolveZohoTaxIdsForPercent(gstPercent?: number | null): {
   intraTaxId: string;
   interTaxId: string;
+  ambiguousOrUnmapped: boolean;
+  resolvedPercent: number;
 } {
-  const pct = Number.isFinite(gstPercent) ? Number(gstPercent) : 5;
-  const intraTaxId =
-    ZOHO_INTRA_TAX_MAP[pct] ||
-    (pct === 0 ? ZOHO_INTRA_TAX_MAP[0] : ZOHO_INTRA_TAX_MAP[5]);
-  const interTaxId =
-    ZOHO_INTER_TAX_MAP[pct] ||
-    (pct === 0 ? ZOHO_INTER_TAX_MAP[0] : ZOHO_INTER_TAX_MAP[5]);
-  return { intraTaxId, interTaxId };
+  if (gstPercent === undefined || gstPercent === null || !Number.isFinite(Number(gstPercent))) {
+    return {
+      intraTaxId: ZOHO_INTRA_TAX_MAP[0],
+      interTaxId: ZOHO_INTER_TAX_MAP[0],
+      ambiguousOrUnmapped: true,
+      resolvedPercent: 0,
+    };
+  }
+  const pct = Math.round(Number(gstPercent));
+  const intra = ZOHO_INTRA_TAX_MAP[pct];
+  const inter = ZOHO_INTER_TAX_MAP[pct];
+  if (!intra || !inter) {
+    return {
+      intraTaxId: intra || ZOHO_INTRA_TAX_MAP[0],
+      interTaxId: inter || ZOHO_INTER_TAX_MAP[0],
+      ambiguousOrUnmapped: true,
+      resolvedPercent: pct,
+    };
+  }
+  return {
+    intraTaxId: intra,
+    interTaxId: inter,
+    ambiguousOrUnmapped: false,
+    resolvedPercent: pct,
+  };
 }
 
 // ─── Shared response shapes ──────────────────────────────────────────────────

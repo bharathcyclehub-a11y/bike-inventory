@@ -2,92 +2,136 @@ export const dynamic = "force-dynamic";
 
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
-import type { BillStatus, POStatus, InvoiceStatus } from "@prisma/client";
+import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
+import type { POStatus, InvoiceStatus } from "@prisma/client";
+import {
+  computeEffectiveBillBalance,
+  computeIstDaysOverdue,
+  computePayablesSnapshot,
+} from "@/lib/accounts/payables-engine";
+import { computeVendorReconciliationMatrix } from "@/lib/accounts/vendor-reconciliation";
 
 export async function GET() {
   try {
-    // `accounts`, not `bills`. This endpoint feeds the /accounts hub, which now has its own
-    // module — gating it on another module's grant meant the hub could not be given to
-    // anyone without also handing them Bills & Payments.
-    await requireFeature("accounts", "view");
-    const now = new Date();
-    const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    await requireAnyFeature([
+      { module: "accounts", action: "view" },
+      { module: "payables", action: "view" },
+      { module: "bills", action: "view" },
+    ]);
 
-    const billPendingStatuses: BillStatus[] = ["PENDING", "PARTIALLY_PAID"];
+    const now = new Date();
     const poPendingStatuses: POStatus[] = ["DRAFT", "PENDING_APPROVAL", "APPROVED"];
     const invoicePendingStatuses: InvoiceStatus[] = ["PENDING", "PARTIALLY_PAID", "OVERDUE"];
 
     const [
+      snapshot,
       totalVendors,
       activeVendors,
-      pendingBills,
-      overdueBills,
-      totalPayable,
-      totalPaid30d,
-      totalExpenses30d,
       pendingPOs,
       recentPayments,
-      overdueBillsList,
+      candidateUnpaidBills,
       pendingReceivables,
       totalReceivable,
+      reconMatrix,
     ] = await Promise.all([
+      computePayablesSnapshot(prisma, { now }),
       prisma.vendor.count(),
       prisma.vendor.count({ where: { isActive: true } }),
-      prisma.vendorBill.count({ where: { status: { in: billPendingStatuses } } }),
-      prisma.vendorBill.count({ where: { dueDate: { lt: now }, status: { in: billPendingStatuses } } }),
-      prisma.vendorBill.aggregate({
-        where: { status: { in: billPendingStatuses } },
-        _sum: { amount: true, paidAmount: true },
-      }),
-      prisma.vendorPayment.aggregate({
-        where: { paymentDate: { gte: thirtyDaysAgo } },
-        _sum: { amount: true },
-      }),
-      prisma.expense.aggregate({
-        where: { date: { gte: thirtyDaysAgo } },
-        _sum: { amount: true },
-      }),
       prisma.purchaseOrder.count({ where: { status: { in: poPendingStatuses } } }),
       prisma.vendorPayment.findMany({
-        take: 5,
+        where: { reversedAt: null },
+        take: 8,
         orderBy: { paymentDate: "desc" },
-        include: { vendor: { select: { name: true } }, bill: { select: { billNo: true } } },
+        include: {
+          vendor: { select: { id: true, name: true } },
+          bill: { select: { id: true, billNo: true } },
+          allocations: {
+            where: { reversedAt: null },
+            include: { bill: { select: { id: true, billNo: true } } },
+          },
+        },
       }),
       prisma.vendorBill.findMany({
-        where: { dueDate: { lt: now }, status: { in: billPendingStatuses } },
-        take: 5,
+        where: { status: { in: ["PENDING", "PARTIALLY_PAID", "OVERDUE"] } },
         orderBy: { dueDate: "asc" },
-        include: { vendor: { select: { name: true } } },
+        take: 40,
+        include: {
+          vendor: { select: { id: true, name: true } },
+          inboundShipment: { select: { id: true, shipmentNo: true, status: true } },
+        },
       }),
       prisma.customerInvoice.count({ where: { status: { in: invoicePendingStatuses } } }),
       prisma.customerInvoice.aggregate({
         where: { status: { in: invoicePendingStatuses } },
         _sum: { amount: true, paidAmount: true },
       }),
+      computeVendorReconciliationMatrix(prisma),
     ]);
 
-    const outstandingPayable = (totalPayable._sum.amount || 0) - (totalPayable._sum.paidAmount || 0);
-    const outstandingReceivable = (totalReceivable._sum.amount || 0) - (totalReceivable._sum.paidAmount || 0);
+    const overdueBillsList = candidateUnpaidBills
+      .filter((b) => computeEffectiveBillBalance(b) > 0 && computeIstDaysOverdue(b.dueDate, now) > 0)
+      .slice(0, 8)
+      .map((b) => ({
+        id: b.id,
+        billNo: b.billNo,
+        amount: b.amount,
+        paidAmount: b.paidAmount,
+        creditApplied: b.creditApplied,
+        returnApplied: b.returnApplied,
+        effectiveBalance: computeEffectiveBillBalance(b),
+        dueDate: b.dueDate,
+        daysOverdue: computeIstDaysOverdue(b.dueDate, now),
+        isVerified: Boolean(b.isVerified || b.inboundShipment?.status === "DELIVERED"),
+        vendor: b.vendor,
+      }));
+
+    const outstandingReceivable =
+      (totalReceivable._sum.amount || 0) - (totalReceivable._sum.paidAmount || 0);
 
     return successResponse({
       stats: {
         totalVendors,
         activeVendors,
-        pendingBills,
-        overdueBills,
-        outstandingPayable,
-        totalPaid30d: totalPaid30d._sum.amount || 0,
-        totalExpenses30d: totalExpenses30d._sum.amount || 0,
+        pendingBills: snapshot.pendingBillsCount,
+        overdueBills: snapshot.overdueBillsCount,
+        overdueAmount: snapshot.overdueAmount,
+        // IMPORTANT: Verified Outstanding only — never present unverified balance as confirmed payable!
+        verifiedOutstanding: snapshot.verifiedOutstanding,
+        unverifiedOutstanding: snapshot.unverifiedOutstanding,
+        disputedOutstanding: snapshot.disputedOutstanding,
+        unreconciledBalances: snapshot.unreconciledTotal,
+        outstandingPayable: snapshot.verifiedOutstanding,
+        netBookPayable: snapshot.netBookPayable,
+        dueTodayCount: snapshot.dueTodayCount,
+        dueTodayAmount: snapshot.dueTodayAmount,
+        upcomingPaymentsCount: snapshot.upcoming7dCount,
+        upcomingPaymentsAmount: snapshot.upcoming7dAmount,
+        unallocatedPayments: snapshot.unallocatedPaymentsTotal,
+        vendorAdvances: snapshot.vendorAdvancesTotal,
+        pendingBankReconCount: snapshot.pendingBankReconCount,
+        pendingBankReconAmount: snapshot.pendingBankReconAmount,
+        monthlyExpenses: snapshot.monthlyExpensesTotal,
+        totalPaid30d: snapshot.paidLast30dTotal,
+        totalExpenses30d: snapshot.monthlyExpensesTotal,
         pendingPOs,
         outstandingReceivable,
         pendingReceivables,
+        reconciliationPending: snapshot.reconciliationPending,
+        reconciliationReasons: snapshot.reconciliationReasons,
+      },
+      snapshot,
+      reconOverview: {
+        totals: reconMatrix.totals,
+        entitySummary: reconMatrix.entitySummary,
       },
       recentPayments,
       overdueBillsList,
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
-    return errorResponse(error instanceof Error ? error.message : "Failed to fetch accounts summary", 500);
+    return errorResponse(
+      error instanceof Error ? error.message : "Failed to fetch accounts summary",
+      500
+    );
   }
 }

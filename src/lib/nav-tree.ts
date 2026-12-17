@@ -37,9 +37,33 @@ export interface NavGroup {
  * in which each group's first root appears — which is why the catalog keeps groups in sortOrder
  * bands (Operations 90–195, Purchase 200–240, Sales 250–260, Accounts 290–350, …).
  */
-export function buildNavTree(modules: GrantedModule[]): NavGroup[] {
+export function buildNavTree(rawModules: GrantedModule[]): NavGroup[] {
   const nodesByKey = new Map<string, NavNode>();
   const rootOrder: string[] = [];
+
+  // Ensure Pending Review (/accounts/pending-review) appears in every navigation renderer
+  // (desktop sidebar, /desktop shell, mobile drawer, /more) whenever Finance permissions are held.
+  const hasPendingReviewRoute = rawModules.some((m) => m.route === "/accounts/pending-review");
+  const anchorFinanceMod =
+    rawModules.find((m) => m.key === "accounts" && !m.parent) ||
+    rawModules.find(
+      (m) =>
+        (m.key === "payables" || m.key === "bank_reconciliation" || m.key === "bills") &&
+        !m.parent
+    );
+  const modules: GrantedModule[] =
+    !hasPendingReviewRoute && anchorFinanceMod
+      ? [...rawModules, {
+          key: "pending_review",
+          label: "Pending Review",
+          icon: "ClipboardCheck",
+          route: "/accounts/pending-review",
+          group: anchorFinanceMod.group || "Finance & Accounting",
+          sortOrder: anchorFinanceMod.sortOrder + 0.5,
+          actions: anchorFinanceMod.actions,
+          parent: null,
+        }].sort((a, b) => a.sortOrder - b.sortOrder)
+      : rawModules;
 
   for (const m of modules) {
     if (m.key === "work" || m.route === "/work") continue;

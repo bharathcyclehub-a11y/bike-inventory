@@ -4,13 +4,14 @@ import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import {
   Upload, FileSpreadsheet, Loader2, CheckCircle2,
-  AlertTriangle, Eye, ChevronDown, ChevronUp,
+  AlertTriangle, Eye, ChevronDown, ChevronUp, Trash2,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { resolveBankEntity, type LegalEntityCode } from "@/lib/accounts/entity-scope";
 
 const log = createLogger("accounts:bank-upload");
 const BANK_ACCOUNTS = ["ICICI", "HDFC Hub", "Centre HDFC", "Dhanlaxmi"] as const;
@@ -18,6 +19,9 @@ const BANK_ACCOUNTS = ["ICICI", "HDFC Hub", "Centre HDFC", "Dhanlaxmi"] as const
 interface StatementItem {
   id: string;
   bank: string;
+  legalEntity?: LegalEntityCode;
+  legalEntityLabel?: string;
+  legalEntityName?: string;
   fileName: string;
   fromDate: string | null;
   toDate: string | null;
@@ -56,6 +60,7 @@ export default function BankUploadPage() {
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [bank, setBank] = useState<string>("ICICI");
+  const [entityFilter, setEntityFilter] = useState<"ALL" | LegalEntityCode>("ALL");
   const [bankFilter, setBankFilter] = useState<string>("ALL");
   const [periodFilter, setPeriodFilter] = useState<"ALL" | "7D" | "30D">("ALL");
   const [error, setError] = useState("");
@@ -63,6 +68,7 @@ export default function BankUploadPage() {
   const [showDiag, setShowDiag] = useState(false);
   const [success, setSuccess] = useState("");
   const [step, setStep] = useState<UploadStep>("idle");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const fetchStatements = useCallback(async () => {
     setLoading(true);
@@ -96,7 +102,22 @@ export default function BankUploadPage() {
       await new Promise((r) => setTimeout(r, 400));
       setStep("parsing");
 
-      const res = await apiTry<{ txnCount: number; matchedCount: number; flaggedCount: number }>(
+      const res = await apiTry<{
+        id: string;
+        legalEntity?: LegalEntityCode;
+        legalEntityLabel?: string;
+        txnCount: number;
+        matchedCount: number;
+        suggestedCount?: number;
+        duplicateCount?: number;
+        flaggedCount: number;
+        totalCredits?: number;
+        totalDebits?: number;
+        impliedOpeningBalance?: number | null;
+        closingBalance?: number | null;
+        balanceVariance?: number | null;
+        deduplicatedBalanceVariance?: number | null;
+      }>(
         "/api/bank-statements",
         { method: "POST", body: formData }
       );
@@ -113,8 +134,26 @@ export default function BankUploadPage() {
         setStep("matching");
         await new Promise((r) => setTimeout(r, 300));
         setStep("done");
+        const d = res.data;
+        const openTxt =
+          d.impliedOpeningBalance !== null && d.impliedOpeningBalance !== undefined
+            ? ` · Open: ₹${d.impliedOpeningBalance.toLocaleString("en-IN")}`
+            : "";
+        const closeTxt =
+          d.closingBalance !== null && d.closingBalance !== undefined
+            ? ` · Close: ₹${d.closingBalance.toLocaleString("en-IN")}`
+            : "";
+        const rawVar = d.balanceVariance ?? 0;
+        const dedupVar = d.deduplicatedBalanceVariance ?? rawVar;
+        const varTxt =
+          Math.abs(rawVar) > 0.01 && Math.abs(dedupVar) <= 0.01
+            ? ` · Raw Sheet Variance: ₹${rawVar.toLocaleString("en-IN")} → Deduplicated Net Variance: ₹0.00`
+            : Math.abs(dedupVar) > 0.01
+            ? ` · Balance Variance Flagged: ₹${dedupVar.toLocaleString("en-IN")}`
+            : " · Balance Variance: ₹0.00";
+        const entBadge = d.legalEntity ? `[${d.legalEntity}] ` : "";
         setSuccess(
-          `Processed ${res.data.txnCount} transactions. ${res.data.matchedCount} matched, ${res.data.flaggedCount} flagged.`
+          `${entBadge}Processed ${d.txnCount.toLocaleString("en-IN")} transactions (${d.suggestedCount ?? 0} suggested vendor matches, ${d.duplicateCount ?? 0} duplicates blocked, ${d.flaggedCount} flagged for review)${openTxt}${closeTxt}${varTxt}.`
         );
         void fetchStatements();
       }
@@ -124,6 +163,22 @@ export default function BankUploadPage() {
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleRemoveStatement = async (stmt: StatementItem) => {
+    setDeletingId(stmt.id);
+    setError("");
+    setSuccess("");
+    const res = await apiTry<{ deleted: boolean }>(`/api/bank-statements/${stmt.id}`, {
+      method: "DELETE",
+    });
+    if (res.error) {
+      setError(res.error);
+    } else {
+      setSuccess(`Removed unconfirmed ${stmt.bank} statement "${stmt.fileName}".`);
+      await fetchStatements();
+    }
+    setDeletingId(null);
   };
 
   const stepIndex = STEPS.findIndex((s) => s.key === step);
@@ -150,26 +205,43 @@ export default function BankUploadPage() {
               <FileSpreadsheet className="h-5 w-5" />
             </div>
             <p className="text-sm font-bold text-slate-900">Select Bank Account &amp; Upload Statement</p>
-            <p className="text-xs text-slate-500 mt-0.5">Supports `.csv`, `.xls`, `.xlsx`, and `.txt` bank exports</p>
+            <p className="text-xs text-slate-500 mt-0.5">Supports .csv, .xls, .xlsx, and .txt bank exports (SHA-256 duplicate-protected)</p>
           </div>
 
-          {/* Bank Selector */}
+          {/* Bank Selector with BCH vs BCC Entity Badges */}
           <div className="flex flex-wrap gap-2 justify-center mb-4" role="group" aria-label="Select bank account">
-            {BANK_ACCOUNTS.map((b) => (
-              <button
-                key={b}
-                type="button"
-                aria-pressed={bank === b}
-                onClick={() => setBank(b)}
-                className={`min-h-[44px] px-4 rounded-lg text-xs font-semibold border transition-colors focus-ring ${
-                  bank === b
-                    ? "bg-[#185ad8] text-white border-[#185ad8]"
-                    : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
-                }`}
-              >
-                {b}
-              </button>
-            ))}
+            {BANK_ACCOUNTS.map((b) => {
+              const ent = resolveBankEntity(b);
+              const selected = bank === b;
+              return (
+                <button
+                  key={b}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setBank(b)}
+                  className={`min-h-[44px] px-3.5 rounded-lg text-xs font-semibold border inline-flex items-center gap-1.5 transition-colors focus-ring ${
+                    selected
+                      ? ent.code === "BCC"
+                        ? "bg-purple-700 text-white border-purple-700"
+                        : "bg-[#185ad8] text-white border-[#185ad8]"
+                      : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                  }`}
+                >
+                  <span>{b}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                      selected
+                        ? "bg-white/20 text-white"
+                        : ent.code === "BCC"
+                        ? "bg-purple-100 text-purple-900"
+                        : "bg-blue-100 text-blue-900"
+                    }`}
+                  >
+                    {ent.code}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {/* File Input */}
@@ -298,7 +370,34 @@ export default function BankUploadPage() {
 
       {/* Past Statements */}
       <search aria-label="Filter uploaded bank statements" className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-bold text-slate-900">Past Uploads</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-bold text-slate-900">Past Uploads</h2>
+          <div className="flex items-center gap-1" role="group" aria-label="Filter by legal entity">
+            {(
+              [
+                { key: "ALL", label: "All Entities" },
+                { key: "BCH", label: "BCH (Hub)" },
+                { key: "BCC", label: "BCC (Centre)" },
+              ] as const
+            ).map((ent) => (
+              <button
+                key={ent.key}
+                type="button"
+                aria-pressed={entityFilter === ent.key}
+                onClick={() => setEntityFilter(ent.key)}
+                className={`min-h-[36px] px-2.5 rounded-md text-[11px] font-bold border transition-colors ${
+                  entityFilter === ent.key
+                    ? ent.key === "BCC"
+                      ? "bg-purple-700 text-white border-purple-700"
+                      : "bg-[#185ad8] text-white border-[#185ad8]"
+                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                {ent.label}
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <select
             aria-label="Filter by bank"
@@ -343,6 +442,10 @@ export default function BankUploadPage() {
       ) : (
         <div className="space-y-2">
           {statements
+            .filter((s) => {
+              const ent = s.legalEntity || resolveBankEntity(s.bank).code;
+              return entityFilter === "ALL" || ent === entityFilter;
+            })
             .filter((s) => bankFilter === "ALL" || s.bank === bankFilter)
             .filter((s) => {
               if (periodFilter === "ALL") return true;
@@ -351,43 +454,79 @@ export default function BankUploadPage() {
             })
             .map((s) => {
               const pendingCount = s.txnCount - s.matchedCount - s.flaggedCount;
+              const isDeleting = deletingId === s.id;
+              const ent = resolveBankEntity(s.bank);
               return (
-                <Link key={s.id} href={`/accounts/reconcile/${s.id}`} className="block focus-ring rounded-lg">
-                  <Card className="hover:border-slate-300 transition-colors">
-                    <CardContent className="p-3.5">
-                      <div className="flex items-start justify-between gap-2 mb-1.5">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <Badge variant="default" className="text-[10px] uppercase">{s.bank}</Badge>
-                            <span className="text-sm font-semibold text-slate-900 truncate">{s.fileName}</span>
-                          </div>
-                          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                            {s.fromDate && s.toDate
-                              ? `${new Date(s.fromDate).toLocaleDateString("en-IN")} – ${new Date(s.toDate).toLocaleDateString("en-IN")}`
-                              : new Date(s.createdAt).toLocaleDateString("en-IN")}
-                            {" · "}by {s.uploadedBy.name}
-                          </p>
+                <article
+                  key={s.id}
+                  className="relative rounded-lg border border-slate-200 bg-white hover:border-slate-300 focus-within:ring-2 focus-within:ring-blue-600 focus-within:ring-offset-1 transition-colors"
+                >
+                  <div className="p-3.5">
+                    <div className="flex items-start justify-between gap-2 mb-1.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold text-white ${
+                              ent.code === "BCC" ? "bg-purple-700" : "bg-[#185ad8]"
+                            }`}
+                          >
+                            {ent.code}
+                          </span>
+                          <Badge variant="default" className="text-[10px] uppercase">{s.bank}</Badge>
+                          <h3 className="text-sm font-semibold text-slate-900 truncate">
+                            <Link
+                              href={`/accounts/reconcile/${s.id}`}
+                              className="focus:outline-none after:absolute after:inset-0"
+                            >
+                              {s.fileName}
+                            </Link>
+                          </h3>
                         </div>
-                        <Eye className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
+                        <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                          {ent.legalName} {" · "}
+                          {s.fromDate && s.toDate
+                            ? `${new Date(s.fromDate).toLocaleDateString("en-IN")} – ${new Date(s.toDate).toLocaleDateString("en-IN")}`
+                            : new Date(s.createdAt).toLocaleDateString("en-IN")}
+                          {" · "}by {s.uploadedBy.name}
+                        </p>
                       </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {s.matchedCount === 0 && (
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            aria-label={`Remove unconfirmed statement ${s.fileName}`}
+                            onClick={() => void handleRemoveStatement(s)}
+                            className="relative z-10 inline-flex min-h-[32px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700 focus-ring disabled:opacity-50"
+                          >
+                            {isDeleting ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                            Remove
+                          </button>
+                        )}
+                        <Eye className="h-4 w-4 text-slate-400 mt-0.5" aria-hidden="true" />
+                      </div>
+                    </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs tabular-nums">
-                        <div className="flex items-center gap-3">
-                          <span className="text-slate-600 font-medium">{s.txnCount} txns</span>
-                          <span className="text-green-700 font-medium">{s.matchedCount} matched</span>
-                          {s.flaggedCount > 0 && (
-                            <span className="text-red-700 font-semibold">{s.flaggedCount} flagged</span>
-                          )}
-                          <span className="text-slate-500">{pendingCount} pending</span>
-                        </div>
-                        <div className="flex items-center gap-3 font-semibold">
-                          <span className="text-green-700">In: {formatCurrency(s.totalCredits)}</span>
-                          <span className="text-red-700">Out: {formatCurrency(s.totalDebits)}</span>
-                        </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs tabular-nums">
+                      <div className="flex items-center gap-3">
+                        <span className="text-slate-600 font-medium">{s.txnCount} txns</span>
+                        <span className="text-green-700 font-medium">{s.matchedCount} matched</span>
+                        {s.flaggedCount > 0 && (
+                          <span className="text-red-700 font-semibold">{s.flaggedCount} flagged</span>
+                        )}
+                        <span className="text-slate-500">{pendingCount} pending</span>
                       </div>
-                    </CardContent>
-                  </Card>
-                </Link>
+                      <div className="flex items-center gap-3 font-semibold">
+                        <span className="text-green-700">In: {formatCurrency(s.totalCredits)}</span>
+                        <span className="text-red-700">Out: {formatCurrency(s.totalDebits)}</span>
+                      </div>
+                    </div>
+                  </div>
+                </article>
               );
             })}
         </div>

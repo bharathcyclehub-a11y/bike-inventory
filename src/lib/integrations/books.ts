@@ -283,4 +283,57 @@ export class BooksClient extends IntegrationClient {
       "organizations.list"
     );
   }
+
+  async listVendorPayments(fromDate?: string, toDate?: string) {
+    const all: Array<{
+      payment_id: string;
+      payment_number?: string;
+      vendor_id: string;
+      vendor_name: string;
+      date: string;
+      payment_mode?: string;
+      reference_number?: string;
+      amount: number;
+      unused_amount?: number;
+      bills?: Array<{ bill_id?: string; bill_number?: string; amount_applied?: number }>;
+    }> = [];
+    for (let page = 1; page <= 15; page++) {
+      const params = new URLSearchParams({ page: String(page), per_page: "200" });
+      if (fromDate) params.set("date_start", fromDate);
+      if (toDate) params.set("date_end", toDate);
+      const res = await this.apiCall<{
+        vendorpayments?: typeof all;
+        page_context?: { has_more_page: boolean };
+      }>("GET", `/vendorpayments?${params.toString()}`, undefined, "vendorpayments.list");
+      all.push(...(res.vendorpayments || []));
+      if (!res.page_context?.has_more_page) break;
+    }
+    return all;
+  }
+
+  async listVendorCredits(fromDate?: string, toDate?: string) {
+    const all: Array<{
+      vendor_credit_id: string;
+      vendor_credit_number: string;
+      vendor_id: string;
+      vendor_name: string;
+      date: string;
+      total: number;
+      balance?: number;
+      status?: string;
+      reference_number?: string;
+    }> = [];
+    for (let page = 1; page <= 10; page++) {
+      const params = new URLSearchParams({ page: String(page), per_page: "200" });
+      if (fromDate) params.set("date_start", fromDate);
+      if (toDate) params.set("date_end", toDate);
+      const res = await this.apiCall<{
+        vendor_credits?: typeof all;
+        page_context?: { has_more_page: boolean };
+      }>("GET", `/vendorcredits?${params.toString()}`, undefined, "vendorcredits.list");
+      all.push(...(res.vendor_credits || []));
+      if (!res.page_context?.has_more_page) break;
+    }
+    return all;
+  }
 }

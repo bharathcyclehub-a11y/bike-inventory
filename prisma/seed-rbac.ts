@@ -67,6 +67,17 @@ export async function seedRbac(prisma: PrismaClient) {
   // has no id to point at. `parentId` appears in BOTH create and update, so a row someone
   // re-parented by hand is restored on the next seed — the same reasoning the existing
   // upsert applies to label, route and sortOrder.
+  // Modules transitioning from assignable=false → assignable=true could never have been
+  // granted to a non-system role before, even though their Permission rows existed.
+  const previouslyUnassignableModules = new Set(
+    (
+      await prisma.module.findMany({
+        where: { assignable: false },
+        select: { key: true },
+      })
+    ).map((m) => m.key)
+  );
+
   const roots = MODULE_CATALOG.filter((m) => !m.parentKey);
   const children = MODULE_CATALOG.filter((m) => m.parentKey);
 
@@ -192,7 +203,8 @@ export async function seedRbac(prisma: PrismaClient) {
     if (!m.inheritGrantsFrom || m.assignable === false) continue;
     for (const [action, sourceKeys] of Object.entries(m.inheritGrantsFrom)) {
       const key = `${m.key}.${action}`;
-      if (!sourceKeys?.length || preexistingPermKeys.has(key)) continue;
+      const newlyAssignable = previouslyUnassignableModules.has(m.key);
+      if (!sourceKeys?.length || (preexistingPermKeys.has(key) && !newlyAssignable)) continue;
       const target = await prisma.permission.findUnique({ where: { key }, select: { id: true } });
       if (!target) continue;
       const holders = await prisma.rolePermission.findMany({

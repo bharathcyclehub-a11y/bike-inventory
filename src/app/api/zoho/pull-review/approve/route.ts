@@ -471,17 +471,46 @@ export async function POST(req: NextRequest) {
             dueDate.setDate(dueDate.getDate() + (vendor.paymentTermDays || 30));
           }
 
-          const vendorBill = existingVB || await prisma.vendorBill.create({
-            data: {
-              billNo: String(d.billNumber),
-              vendorId: vendor.id,
-              billDate,
-              dueDate,
-              amount: total,
-              paidAmount: total - balance,
-              status: balance === 0 ? "PAID" : balance < total ? "PARTIALLY_PAID" : "PENDING",
-            },
-          });
+          const zohoStatusStr = String(d.status || "").toLowerCase();
+          const isZohoVoid = zohoStatusStr === "void";
+
+          if (existingVB && !existingVB.zohoBillId && preview.zohoId) {
+            await prisma.vendorBill.update({
+              where: { id: existingVB.id },
+              data: { zohoBillId: preview.zohoId },
+            });
+          }
+
+          if (source === "accounting" && existingVB) {
+            results.skipped++;
+            await prisma.zohoPullPreview.update({
+              where: { id: preview.id },
+              data: { status: "APPROVED", reviewedAt: new Date(), reviewedById: user.id },
+            });
+            continue;
+          }
+
+          const vendorBill =
+            existingVB ||
+            (await prisma.vendorBill.create({
+              data: {
+                billNo: String(d.billNumber),
+                zohoBillId: preview.zohoId || null,
+                zohoBillNumber: String(d.billNumber),
+                vendorId: vendor.id,
+                billDate,
+                dueDate,
+                amount: total,
+                // Never fabricate paidAmount without an actual VendorPayment record!
+                paidAmount: 0,
+                isVerified: false,
+                status: isZohoVoid ? "VOID" : "PENDING",
+                notes:
+                  balance < total && !isZohoVoid
+                    ? `Imported from Zoho Books (Zoho reported open balance ₹${balance.toLocaleString("en-IN")} of ₹${total.toLocaleString("en-IN")} — sync Vendor Payments or Bank Statement to verify settlement)`
+                    : "Imported from Zoho Books",
+              },
+            }));
 
           // ─── Create InboundShipment (only from inventory/inbound flow, not accounting) ───
           if (source === "accounting") {

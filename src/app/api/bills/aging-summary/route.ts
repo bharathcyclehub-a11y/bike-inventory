@@ -1,20 +1,44 @@
 export const dynamic = "force-dynamic";
 
+import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
+import {
+  computeEffectiveBillBalance,
+  computePayablesSnapshot,
+} from "@/lib/accounts/payables-engine";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    await requireFeature("bills", "view");
+    await requireAnyFeature([
+      { module: "bills", action: "view" },
+      { module: "payables", action: "view" },
+    ]);
 
     const now = new Date();
+    const billedToParam = req.nextUrl.searchParams.get("billedTo");
+    const billedTo =
+      billedToParam === "HUB" || billedToParam === "CENTRE" ? billedToParam : null;
 
-    // Aging buckets for unpaid bills & CD deadline vendors in parallel
-    const [unpaidBills, vendorsWithCD] = await Promise.all([
+    const [snapshot, unpaidBills, vendorsWithCD] = await Promise.all([
+      computePayablesSnapshot(prisma, { billedTo, now }),
       prisma.vendorBill.findMany({
-        where: { status: { in: ["PENDING", "PARTIALLY_PAID"] } },
-        select: { id: true, amount: true, paidAmount: true, dueDate: true, billDate: true, vendorId: true },
+        where: {
+          status: { in: ["PENDING", "PARTIALLY_PAID", "OVERDUE"] },
+          ...(billedTo ? { billedTo } : {}),
+        },
+        select: {
+          id: true,
+          amount: true,
+          paidAmount: true,
+          creditApplied: true,
+          returnApplied: true,
+          status: true,
+          dueDate: true,
+          billDate: true,
+          vendorId: true,
+        },
       }),
       prisma.vendor.findMany({
         where: { cdTermsDays: { not: null }, cdPercentage: { gt: 0 } },
@@ -22,44 +46,27 @@ export async function GET() {
       }),
     ]);
 
-    const buckets = { current: { count: 0, amount: 0 }, days30: { count: 0, amount: 0 }, days60: { count: 0, amount: 0 }, days90plus: { count: 0, amount: 0 } };
-
-    for (const bill of unpaidBills) {
-      const balance = bill.amount - bill.paidAmount;
-      if (balance <= 0) continue;
-
-      const daysOverdue = Math.floor((now.getTime() - new Date(bill.dueDate).getTime()) / (1000 * 60 * 60 * 24));
-
-      if (daysOverdue <= 0) {
-        buckets.current.count++;
-        buckets.current.amount += balance;
-      } else if (daysOverdue <= 30) {
-        buckets.days30.count++;
-        buckets.days30.amount += balance;
-      } else if (daysOverdue <= 60) {
-        buckets.days60.count++;
-        buckets.days60.amount += balance;
-      } else {
-        buckets.days90plus.count++;
-        buckets.days90plus.amount += balance;
-      }
-    }
-
     const cdVendorMap = new Map(vendorsWithCD.map((v) => [v.id, v]));
-    const cdWarnings: Array<{ billId: string; vendorName: string; cdDeadline: string; cdPercentage: number; balance: number; daysLeft: number }> = [];
+    const cdWarnings: Array<{
+      billId: string;
+      vendorName: string;
+      cdDeadline: string;
+      cdPercentage: number;
+      balance: number;
+      daysLeft: number;
+    }> = [];
 
     for (const bill of unpaidBills) {
       const vendor = cdVendorMap.get(bill.vendorId);
       if (!vendor || !vendor.cdTermsDays) continue;
 
-      const balance = bill.amount - bill.paidAmount;
+      const balance = computeEffectiveBillBalance(bill);
       if (balance <= 0) continue;
 
       const cdDeadline = new Date(bill.billDate);
       cdDeadline.setDate(cdDeadline.getDate() + vendor.cdTermsDays);
       const daysLeft = Math.floor((cdDeadline.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
 
-      // Show warning if CD is still claimable (within next 7 days or already passed within 3 days)
       if (daysLeft >= -3 && daysLeft <= 7) {
         cdWarnings.push({
           billId: bill.id,
@@ -74,13 +81,24 @@ export async function GET() {
 
     cdWarnings.sort((a, b) => a.daysLeft - b.daysLeft);
 
-    const totalOutstanding = buckets.current.amount + buckets.days30.amount + buckets.days60.amount + buckets.days90plus.amount;
-    const totalCount = buckets.current.count + buckets.days30.count + buckets.days60.count + buckets.days90plus.count;
-
     return successResponse({
-      buckets,
-      totalOutstanding,
-      totalCount,
+      buckets: snapshot.agingBuckets,
+      totalOutstanding: snapshot.openBillsBalance,
+      verifiedOutstanding: snapshot.verifiedOutstanding,
+      unverifiedOutstanding: snapshot.unverifiedOutstanding,
+      disputedOutstanding: snapshot.disputedOutstanding,
+      reconciliationPending: snapshot.reconciliationPending,
+      reconciliationReasons: snapshot.reconciliationReasons,
+      duplicateOpeningFlags: snapshot.duplicateOpeningFlags,
+      totalCount: snapshot.pendingBillsCount,
+      overdueCount: snapshot.overdueBillsCount,
+      overdueAmount: snapshot.overdueAmount,
+      dueTodayCount: snapshot.dueTodayCount,
+      dueTodayAmount: snapshot.dueTodayAmount,
+      upcoming7dCount: snapshot.upcoming7dCount,
+      upcoming7dAmount: snapshot.upcoming7dAmount,
+      vendorAdvancesTotal: snapshot.vendorAdvancesTotal,
+      unallocatedPaymentsTotal: snapshot.unallocatedPaymentsTotal,
       cdWarnings,
     });
   } catch (error) {

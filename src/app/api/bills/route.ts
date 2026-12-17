@@ -2,81 +2,160 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { successResponse, errorResponse, paginatedResponse, parseSearchParams } from "@/lib/api-utils";
+import { successResponse, errorResponse, parseSearchParams } from "@/lib/api-utils";
 import { vendorBillSchema } from "@/lib/validations";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { requireAnyFeature, requireFeature, AuthError } from "@/lib/auth-helpers";
 import type { BillStatus } from "@prisma/client";
+import {
+  computeEffectiveBillBalance,
+  computeIstDaysOverdue,
+  normalizeInvoiceKey,
+} from "@/lib/accounts/payables-engine";
 
 export async function GET(req: NextRequest) {
   try {
-    await requireFeature("bills", "view");
+    await requireAnyFeature([
+      { module: "bills", action: "view" },
+      { module: "payables", action: "view" },
+    ]);
     const { page, limit, skip, search, searchParams } = parseSearchParams(req.url);
     const status = searchParams.get("status") || undefined;
     const vendorId = searchParams.get("vendorId") || undefined;
-    const overdue = searchParams.get("overdue") === "true";
+    const overdue = searchParams.get("overdue") === "true" || status === "OVERDUE";
     const aging = searchParams.get("aging") || undefined; // "current" | "0-30" | "30-60" | "60+"
-
+    const dueWindow = searchParams.get("due") || undefined; // "today" | "upcoming"
+    const verifiedFilter = searchParams.get("verified"); // "true" | "false"
     const dateFrom = searchParams.get("dateFrom") || undefined;
     const dateTo = searchParams.get("dateTo") || undefined;
     const billedTo = searchParams.get("billedTo") || undefined;
 
-    // Aging bucket filter on dueDate
-    let agingFilter: Record<string, unknown> | undefined;
-    if (aging) {
-      const now = new Date();
-      const unpaidStatuses = ["PENDING", "PARTIALLY_PAID"] as BillStatus[];
-      if (aging === "current") {
-        agingFilter = { dueDate: { gte: now }, status: { in: unpaidStatuses } };
-      } else if (aging === "0-30") {
-        const d30 = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-        agingFilter = { dueDate: { lt: now, gte: d30 }, status: { in: unpaidStatuses } };
-      } else if (aging === "30-60") {
-        const d30 = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-        const d60 = new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000);
-        agingFilter = { dueDate: { lt: d30, gte: d60 }, status: { in: unpaidStatuses } };
-      } else if (aging === "60+") {
-        const d60 = new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000);
-        agingFilter = { dueDate: { lt: d60 }, status: { in: unpaidStatuses } };
-      }
-    }
-
-    const where = {
+    const baseWhere = {
       ...(search && {
         OR: [
           { billNo: { contains: search, mode: "insensitive" as const } },
           { vendor: { name: { contains: search, mode: "insensitive" as const } } },
         ],
       }),
-      ...(status && { status: status as never }),
       ...(vendorId && { vendorId }),
-      ...(overdue && { dueDate: { lt: new Date() }, status: { in: ["PENDING", "PARTIALLY_PAID"] as BillStatus[] } }),
-      ...agingFilter,
-      ...(billedTo && { billedTo }),
+      ...(billedTo && billedTo !== "ALL" && { billedTo }),
       ...((dateFrom || dateTo) && {
         billDate: {
           ...(dateFrom && { gte: new Date(dateFrom) }),
           ...(dateTo && { lte: new Date(dateTo + "T23:59:59.999Z") }),
         },
       }),
+      ...(status &&
+        status !== "ALL" &&
+        status !== "OVERDUE" && { status: status as BillStatus }),
+      ...(!status || status === "ALL" ? { status: { not: "VOID" as BillStatus } } : {}),
     };
 
-    const [bills, total] = await Promise.all([
-      prisma.vendorBill.findMany({
-        where,
-        select: {
-          id: true, billNo: true, amount: true, paidAmount: true,
-          status: true, dueDate: true, billDate: true, billedTo: true, createdAt: true,
-          vendor: { select: { name: true, code: true, paymentTermDays: true } },
-          _count: { select: { payments: true } },
-        },
-        orderBy: { dueDate: "asc" },
-        skip,
-        take: limit,
-      }),
-      prisma.vendorBill.count({ where }),
-    ]);
+    const allCandidateBills = await prisma.vendorBill.findMany({
+      where: baseWhere,
+      select: {
+        id: true,
+        vendorId: true,
+        billNo: true,
+        zohoBillId: true,
+        amount: true,
+        paidAmount: true,
+        creditApplied: true,
+        returnApplied: true,
+        isVerified: true,
+        status: true,
+        dueDate: true,
+        billDate: true,
+        billedTo: true,
+        createdAt: true,
+        vendor: { select: { id: true, name: true, code: true, paymentTermDays: true } },
+        inboundShipment: { select: { id: true, shipmentNo: true, status: true } },
+        _count: { select: { payments: true, paymentAllocations: true } },
+      },
+      orderBy: [{ dueDate: "asc" }, { billDate: "desc" }],
+    });
 
-    return paginatedResponse(bills, total, page, limit);
+    const now = new Date();
+    const enriched = allCandidateBills.map((b) => {
+      const effectiveBalance = computeEffectiveBillBalance(b);
+      const daysOverdue = computeIstDaysOverdue(b.dueDate, now);
+      const isVerified = Boolean(b.isVerified || b.inboundShipment?.status === "DELIVERED");
+      const computedStatus =
+        b.status === "VOID"
+          ? "VOID"
+          : b.status === "DISPUTED"
+            ? "DISPUTED"
+            : effectiveBalance <= 0.009 || b.status === "PAID"
+              ? "PAID"
+              : daysOverdue > 0
+                ? "OVERDUE"
+                : b.paidAmount + (b.creditApplied || 0) + (b.returnApplied || 0) > 0.009
+                  ? "PARTIALLY_PAID"
+                  : "PENDING";
+
+      return {
+        ...b,
+        effectiveBalance,
+        daysOverdue,
+        isVerified,
+        computedStatus,
+      };
+    });
+
+    const filtered = enriched.filter((b) => {
+      if (verifiedFilter === "true" && (!b.isVerified || b.effectiveBalance <= 0)) return false;
+      if (verifiedFilter === "false" && (b.isVerified || b.effectiveBalance <= 0)) return false;
+
+      if (overdue) {
+        return b.effectiveBalance > 0 && b.status !== "DISPUTED" && b.status !== "VOID" && b.daysOverdue > 0;
+      }
+      if (dueWindow === "today") {
+        return b.effectiveBalance > 0 && b.status !== "DISPUTED" && b.status !== "VOID" && b.daysOverdue === 0;
+      }
+      if (dueWindow === "upcoming") {
+        return (
+          b.effectiveBalance > 0 &&
+          b.status !== "DISPUTED" &&
+          b.status !== "VOID" &&
+          b.daysOverdue < 0 &&
+          b.daysOverdue >= -7
+        );
+      }
+      if (aging) {
+        if (b.effectiveBalance <= 0 || b.status === "DISPUTED" || b.status === "VOID") return false;
+        if (aging === "current") return b.daysOverdue <= 0;
+        if (aging === "0-30") return b.daysOverdue >= 1 && b.daysOverdue <= 30;
+        if (aging === "30-60") return b.daysOverdue >= 31 && b.daysOverdue <= 60;
+        if (aging === "60+") return b.daysOverdue > 60;
+      }
+      if (status === "PENDING") {
+        return b.effectiveBalance > 0 && b.computedStatus === "PENDING";
+      }
+      if (status === "PARTIALLY_PAID") {
+        return b.effectiveBalance > 0 && (b.status === "PARTIALLY_PAID" || b.computedStatus === "PARTIALLY_PAID");
+      }
+      return true;
+    });
+
+    const total = filtered.length;
+    const totalFilteredBalance = filtered.reduce((s, b) => s + b.effectiveBalance, 0);
+    const totalFilteredAmount = filtered.reduce((s, b) => s + b.amount, 0);
+    const paged = filtered.slice(skip, skip + limit);
+
+    return Response.json({
+      success: true,
+      data: paged,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+      totals: {
+        count: total,
+        amount: Math.round(totalFilteredAmount * 100) / 100,
+        balance: Math.round(totalFilteredBalance * 100) / 100,
+      },
+    });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
     return errorResponse(error instanceof Error ? error.message : "Failed to fetch bills", 500);
@@ -89,11 +168,19 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const data = vendorBillSchema.parse(body);
 
-    // Duplicate check
-    const existing = await prisma.vendorBill.findFirst({ where: { billNo: data.billNo } });
-    if (existing) return errorResponse("Bill number already exists", 409);
+    const targetNorm = normalizeInvoiceKey(data.billNo);
+    const vendorBills = await prisma.vendorBill.findMany({
+      where: { vendorId: data.vendorId, status: { not: "VOID" } },
+      select: { id: true, billNo: true },
+    });
+    const dup = vendorBills.find((b) => normalizeInvoiceKey(b.billNo) === targetNorm);
+    if (dup) {
+      return errorResponse(
+        `Duplicate invoice detected for this vendor: "${data.billNo}" matches existing bill "${dup.billNo}"`,
+        409
+      );
+    }
 
-    // Auto-calculate dueDate from vendor's paymentTermDays if not provided
     let dueDate: Date;
     if (data.dueDate) {
       dueDate = new Date(data.dueDate);
@@ -111,10 +198,12 @@ export async function POST(req: NextRequest) {
       data: {
         vendorId: data.vendorId,
         purchaseOrderId: data.purchaseOrderId || null,
-        billNo: data.billNo,
+        billNo: data.billNo.trim(),
         billDate: new Date(data.billDate),
         dueDate,
         amount: data.amount,
+        billedTo: data.billedTo || "HUB",
+        isVerified: Boolean(data.isVerified),
         notes: data.notes,
       },
       include: { vendor: { select: { name: true } } },

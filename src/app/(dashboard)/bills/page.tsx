@@ -1,14 +1,25 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { Suspense, useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { FileText, AlertTriangle, Search, Cloud, Loader2, Download, Clock, Zap } from "lucide-react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import {
+  FileText,
+  Search,
+  Cloud,
+  Loader2,
+  ChevronLeft,
+  ChevronRight,
+  Zap,
+} from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 import { ExportButtons } from "@/components/export-buttons";
 import { DesktopTable } from "@/components/desktop-table";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { ReconciliationPendingBanner } from "@/components/accounts/reconciliation-pending-banner";
 import { exportToExcel, exportToPDF, type ExportColumn } from "@/lib/export";
 import { useDebounce } from "@/hooks/use-debounce";
 import { type DateRangeKey } from "@/components/date-filter";
@@ -16,7 +27,8 @@ import { FilterSheet } from "@/components/filter-sheet";
 import { usePermissions } from "@/lib/use-permissions";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { createLogger } from "@/lib/logger";
-import { apiFetch } from "@/lib/api-client";
+import { apiFetch, apiTry } from "@/lib/api-client";
+import type { DuplicateOpeningFlag } from "@/lib/accounts/payables-engine";
 
 const log = createLogger("bills");
 
@@ -24,23 +36,30 @@ const BILL_COLUMNS: ExportColumn[] = [
   { header: "Bill No", key: "billNo" },
   { header: "Vendor", key: "vendor.name" },
   { header: "Bill Date", key: "billDate", format: (v) => new Date(String(v)).toLocaleDateString("en-IN") },
-  { header: "Due Date", key: "dueDate", format: (v) => new Date(String(v)).toLocaleDateString("en-IN") },
+  { header: "Due Date (IST)", key: "dueDate", format: (v) => new Date(String(v)).toLocaleDateString("en-IN") },
   { header: "Amount", key: "amount", format: (v) => `₹${Number(v || 0).toLocaleString("en-IN")}` },
   { header: "Paid", key: "paidAmount", format: (v) => `₹${Number(v || 0).toLocaleString("en-IN")}` },
-  { header: "Balance", key: "amount", format: (_v, row) => `₹${(Number(row.amount || 0) - Number(row.paidAmount || 0)).toLocaleString("en-IN")}` },
-  { header: "Status", key: "status", format: (v) => String(v).replace(/_/g, " ") },
+  { header: "Balance", key: "effectiveBalance", format: (v) => `₹${Number(v || 0).toLocaleString("en-IN")}` },
+  { header: "Status", key: "computedStatus", format: (v) => String(v).replace(/_/g, " ") },
 ];
 
 interface BillItem {
   id: string;
+  vendorId: string;
   billNo: string;
   amount: number;
   paidAmount: number;
+  creditApplied: number;
+  returnApplied: number;
+  effectiveBalance: number;
+  daysOverdue: number;
+  isVerified: boolean;
   status: string;
+  computedStatus: string;
   dueDate: string;
   billDate: string;
   billedTo: string | null;
-  vendor: { name: string; code: string; paymentTermDays?: number };
+  vendor: { id: string; name: string; code: string; paymentTermDays?: number };
 }
 
 interface ZohoBillPreview {
@@ -54,30 +73,126 @@ interface ZohoBillPreview {
     total: number;
     balance: number;
     status: string;
-    lineItems: Array<{ name: string; sku: string; quantity: number; rate: number; itemTotal: number }>;
   };
 }
 
-const STATUS_FILTERS = ["ALL", "OVERDUE", "PENDING", "PARTIALLY_PAID", "PAID"];
+interface AgingSummaryData {
+  buckets: {
+    current: { count: number; amount: number };
+    days30: { count: number; amount: number };
+    days60: { count: number; amount: number };
+    days90plus: { count: number; amount: number };
+  };
+  totalOutstanding: number;
+  verifiedOutstanding: number;
+  unverifiedOutstanding: number;
+  reconciliationPending: boolean;
+  reconciliationReasons: string[];
+  duplicateOpeningFlags: DuplicateOpeningFlag[];
+  cdWarnings: Array<{
+    billId: string;
+    vendorName: string;
+    cdDeadline: string;
+    cdPercentage: number;
+    balance: number;
+    daysLeft: number;
+  }>;
+}
+
+const STATUS_FILTERS = ["ALL", "OVERDUE", "PENDING", "PARTIALLY_PAID", "DISPUTED", "PAID"];
 
 function formatCurrency(amount: number) {
-  return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(amount);
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    maximumFractionDigits: 0,
+  }).format(amount || 0);
+}
+
+function statusBadgeVariant(status: string) {
+  switch (status) {
+    case "PAID":
+      return "success" as const;
+    case "OVERDUE":
+    case "DISPUTED":
+      return "danger" as const;
+    case "PARTIALLY_PAID":
+      return "warning" as const;
+    default:
+      return "default" as const;
+  }
 }
 
 export default function BillsPage() {
-  const { canFetch: canFetchCheck } = usePermissions();
-  // Bills & Payments › Fetch — the same tick the pull routes check for `module: "bills"`
-  // (plan 1410-per-module-fetch-permissions). One tick fetches and imports.
+  return (
+    <Suspense fallback={<SkeletonList count={6} type="card" />}>
+      <BillsScreen />
+    </Suspense>
+  );
+}
+
+function BillsScreen() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const { canView, canFetch: canFetchCheck, loading: permsLoading } = usePermissions();
+
+  const canAccess = canView("bills") || canView("payables");
   const canFetchBills = canFetchCheck("bills");
 
-  const [bills, setBills] = useState<BillItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState("ALL");
-  const [billedToFilter, setBilledToFilter] = useState<"ALL" | "HUB" | "CENTRE">("ALL");
-  const [search, setSearch] = useState("");
-  const debouncedSearch = useDebounce(search);
+  // URL-persisted filters & pagination (fixes Back-button filter loss & 50-row silent truncation!)
+  const urlStatus = searchParams.get("status") || (searchParams.get("overdue") === "true" ? "OVERDUE" : "ALL");
+  const urlQ = searchParams.get("q") || "";
+  const urlBilledTo = (searchParams.get("billedTo") as "ALL" | "HUB" | "CENTRE") || "ALL";
+  const urlAging = searchParams.get("aging");
+  const urlDue = searchParams.get("due"); // "today" | "upcoming"
+  const urlVerified = searchParams.get("verified"); // "true" | "false"
+  const urlDateKey = (searchParams.get("dateKey") as DateRangeKey) || "all";
+  const urlDateFrom = searchParams.get("dateFrom") || undefined;
+  const urlDateTo = searchParams.get("dateTo") || undefined;
+  const urlPage = Math.max(1, Number(searchParams.get("page") || "1"));
+  const urlLimit = [25, 50, 100].includes(Number(searchParams.get("limit")))
+    ? Number(searchParams.get("limit"))
+    : 50;
 
-  // Fetch Bills state (same pattern as deliveries Fetch Invoices)
+  const [searchInput, setSearchInput] = useState(urlQ);
+  const debouncedSearch = useDebounce(searchInput, 250);
+
+  const updateUrl = useCallback(
+    (patch: Record<string, string | null | undefined>, resetPage = true) => {
+      const next = new URLSearchParams(searchParams.toString());
+      next.delete("overdue"); // normalize legacy param into status=OVERDUE
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null || v === undefined || v === "" || v === "ALL" || (k === "dateKey" && v === "all")) {
+          next.delete(k);
+        } else {
+          next.set(k, v);
+        }
+      }
+      if (resetPage && patch.page === undefined) {
+        next.delete("page");
+      }
+      const qs = next.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
+
+  useEffect(() => {
+    if (debouncedSearch !== urlQ) {
+      updateUrl({ q: debouncedSearch || null });
+    }
+  }, [debouncedSearch, urlQ, updateUrl]);
+
+  const [bills, setBills] = useState<BillItem[]>([]);
+  const [totalBills, setTotalBills] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [filteredBalanceSum, setFilteredBalanceSum] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [aging, setAging] = useState<AgingSummaryData | null>(null);
+
+  // Zoho pull UI state
   const [fetchStep, setFetchStep] = useState<"idle" | "pickDate" | "fetching" | "selecting" | "importing">("idle");
   const [fetchProgress, setFetchProgress] = useState("");
   const [billPreviews, setBillPreviews] = useState<ZohoBillPreview[]>([]);
@@ -87,116 +202,138 @@ export default function BillsPage() {
   const [billSearch, setBillSearch] = useState("");
   const [fetchDays, setFetchDays] = useState<number>(7);
   const [fetchCustomFrom, setFetchCustomFrom] = useState("");
-  // CREATED here — this screen had only a From input, so a custom range always ran to today.
   const [fetchCustomTo, setFetchCustomTo] = useState("");
-  const [dateFilter, setDateFilter] = useState<DateRangeKey>("all");
-  const [dateFrom, setDateFrom] = useState<string | undefined>();
-  const [dateTo, setDateTo] = useState<string | undefined>();
-
-  // Aging + CD data
-  const [aging, setAging] = useState<{ buckets: { current: { count: number; amount: number }; days30: { count: number; amount: number }; days60: { count: number; amount: number }; days90plus: { count: number; amount: number } }; totalOutstanding: number; cdWarnings: Array<{ billId: string; vendorName: string; cdDeadline: string; cdPercentage: number; balance: number; daysLeft: number }> } | null>(null);
-  const [agingFilter, setAgingFilter] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch("/api/bills/aging-summary")
-      .then((r) => r.json())
-      .then((res) => { if (res.success) setAging(res.data); })
-      .catch(() => {});
-  }, []);
+    if (permsLoading || !canAccess) return;
+    const qs = urlBilledTo !== "ALL" ? `?billedTo=${urlBilledTo}` : "";
+    apiTry<AgingSummaryData>(`/api/bills/aging-summary${qs}`).then(({ data }) => {
+      if (data) setAging(data);
+    });
+  }, [permsLoading, canAccess, urlBilledTo]);
 
-  const fetchData = useCallback(() => {
-    setLoading(true);
-    const params = new URLSearchParams({ limit: "50" });
-    if (agingFilter) {
-      params.set("aging", agingFilter);
-    } else if (filter === "OVERDUE") {
-      params.set("overdue", "true");
-    } else if (filter !== "ALL") {
-      params.set("status", filter);
+  const fetchData = useCallback(async () => {
+    if (permsLoading || !canAccess) {
+      if (!permsLoading) setLoading(false);
+      return;
     }
-    if (debouncedSearch.length >= 2) params.set("search", debouncedSearch);
-    if (dateFrom) params.set("dateFrom", dateFrom);
-    if (dateTo) params.set("dateTo", dateTo);
-    if (billedToFilter !== "ALL") params.set("billedTo", billedToFilter);
+    setLoading(true);
+    const params = new URLSearchParams({
+      page: String(urlPage),
+      limit: String(urlLimit),
+    });
+    if (urlAging) params.set("aging", urlAging);
+    else if (urlStatus !== "ALL") params.set("status", urlStatus);
+    if (urlDue) params.set("due", urlDue);
+    if (urlVerified) params.set("verified", urlVerified);
+    if (urlQ.trim().length >= 2) params.set("search", urlQ.trim());
+    if (urlDateFrom) params.set("dateFrom", urlDateFrom);
+    if (urlDateTo) params.set("dateTo", urlDateTo);
+    if (urlBilledTo !== "ALL") params.set("billedTo", urlBilledTo);
 
-    fetch(`/api/bills?${params}`)
-      .then((r) => r.json())
-      .then((res) => { if (res.success) setBills(res.data); })
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  }, [filter, agingFilter, debouncedSearch, dateFrom, dateTo, billedToFilter]);
+    try {
+      const res = await fetch(`/api/bills?${params.toString()}`, { credentials: "same-origin" });
+      const json = (await res.json()) as {
+        success: boolean;
+        error?: string;
+        data?: BillItem[];
+        pagination?: { total: number; page: number; limit: number; totalPages: number };
+        totals?: { count: number; amount: number; balance: number };
+      };
+      if (!res.ok || !json.success) {
+        setLoadError(json.error || "Failed to load purchase bills");
+        setBills([]);
+      } else {
+        setLoadError(null);
+        setBills(json.data || []);
+        setTotalBills(json.pagination?.total ?? (json.data?.length || 0));
+        setTotalPages(json.pagination?.totalPages ?? 1);
+        setFilteredBalanceSum(json.totals?.balance ?? 0);
+      }
+    } catch (e) {
+      log.error("bills load failed", { error: e instanceof Error ? e.message : String(e) });
+      setLoadError("Failed to load purchase bills");
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    permsLoading,
+    canAccess,
+    urlPage,
+    urlLimit,
+    urlAging,
+    urlStatus,
+    urlDue,
+    urlVerified,
+    urlQ,
+    urlDateFrom,
+    urlDateTo,
+    urlBilledTo,
+  ]);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => {
+    void fetchData();
+  }, [fetchData]);
 
   const handleFetchBills = async () => {
     setFetchStep("fetching");
     setFetchError("");
     setFetchProgress("Connecting to Zoho...");
     try {
-      // apiFetch, not fetch().then(r => r.json()): an expired session answers HTML, and this
-      // screen's errors are shown verbatim. `module: "bills"` names this screen to every route.
       const { pullId } = await apiFetch<{ pullId: string }>("/api/zoho/trigger-pull", {
-        method: "POST", json: { module: "bills", step: "init" }, timeoutMs: 20_000,
+        method: "POST",
+        json: { module: "bills", step: "init" },
+        timeoutMs: 20_000,
       });
       setFetchPullId(pullId);
 
       const searchTerm = billSearch.trim();
-      // No local date arithmetic (root cause #5). `new Date()` +
-      // `toISOString().slice(0,10)` on an IST browser rolls back a day before 05:30, so the
-      // range chips asked Zoho for the wrong days. The server resolves the window in IST and
-      // reports back what it used; `fetchCustomTo` is finally sent rather than collected and
-      // discarded.
       const windowBody = searchTerm
         ? { searchText: searchTerm }
         : fetchDays === -1
           ? { fromDate: fetchCustomFrom || undefined, toDate: fetchCustomTo || undefined }
           : { days: fetchDays };
 
-      const label = searchTerm ? `"${searchTerm}"` : fetchDays === -1 ? "custom range" : `last ${fetchDays} days`;
-      setFetchProgress(searchTerm ? `Searching ${label} in Zoho...` : `Pulling bills (${label})...`);
-      const billData = await apiFetch<{ source?: string; billsNew?: number; apiCalls?: number; errors?: string[] }>(
-        "/api/zoho/trigger-pull",
-        { method: "POST", json: { module: "bills", step: "bills", pullId, ...windowBody }, timeoutMs: 60_000 }
+      setFetchProgress("Pulling bills non-destructively...");
+      const billData = await apiFetch<{
+        source?: string;
+        billsNew?: number;
+        apiCalls?: number;
+        errors?: string[];
+      }>("/api/zoho/trigger-pull", {
+        method: "POST",
+        json: { module: "bills", step: "bills", pullId, ...windowBody },
+        timeoutMs: 60_000,
+      });
+
+      await apiFetch("/api/zoho/trigger-pull", {
+        method: "POST",
+        json: {
+          module: "bills",
+          step: "finalize",
+          pullId,
+          billsNew: billData.billsNew,
+          apiCalls: billData.apiCalls,
+          allErrors: billData.errors || [],
+        },
+        timeoutMs: 20_000,
+      }).catch((e) => log.warn("finalize warning", { error: String(e) }));
+
+      const preview = await apiFetch<{
+        previews?: (ZohoBillPreview & { entityType: string; status: string })[];
+      }>(`/api/zoho/pull-review?module=bills&pullId=${encodeURIComponent(pullId)}`, {
+        timeoutMs: 20_000,
+      });
+      const billItems = (preview.previews || []).filter(
+        (p) => p.entityType === "bill" && p.status === "PENDING"
       );
-
-      const src = billData.source === "inventory" ? "Zoho Inventory" : billData.source === "pos" ? "Zakya" : "Zoho Books";
-      const billsFound = billData.billsNew || 0;
-      setFetchProgress(`Found ${billsFound} new bills from ${src}, saving...`);
-
-      try {
-        await apiFetch("/api/zoho/trigger-pull", {
-          method: "POST",
-          json: {
-            module: "bills", step: "finalize", pullId,
-            billsNew: billData.billsNew, apiCalls: billData.apiCalls,
-            allErrors: billData.errors || [],
-          },
-          timeoutMs: 20_000,
-        });
-      } catch (e) {
-        // Not fatal: the previews are written; approve recreates a missing pull log.
-        log.warn("finalize failed", { pullId, error: e instanceof Error ? e.message : String(e) });
-      }
-
-      setFetchProgress("Loading preview...");
-      const preview = await apiFetch<{ previews?: (ZohoBillPreview & { entityType: string; status: string })[] }>(
-        `/api/zoho/pull-review?module=bills&pullId=${encodeURIComponent(pullId)}`,
-        { timeoutMs: 20_000 }
-      );
-      const billItems = (preview.previews || []).filter((p) => p.entityType === "bill" && p.status === "PENDING");
       setBillPreviews(billItems);
-      setSelectedBills(new Set(billItems.map((b: ZohoBillPreview) => b.id)));
+      setSelectedBills(new Set(billItems.map((b) => b.id)));
       setFetchStep(billItems.length > 0 ? "selecting" : "idle");
-      const billErrors = billData.errors || [];
       if (billItems.length === 0) {
-        const errDetail = billErrors.length > 0 ? `: ${billErrors.join("; ")}` : "";
-        const debugInfo = billsFound > 0 ? ` (${billsFound} found from API but 0 in preview — check finalize)` : "";
-        setFetchError(`No new bills found (${src})${errDetail}${debugInfo}`);
-      } else if (billErrors.length > 0) {
-        setFetchError(`Warnings: ${billErrors.join("; ")}`);
+        setFetchError("No new unimported bills found in Zoho for this window.");
       }
     } catch (e) {
-      log.error("bill fetch failed", { error: e instanceof Error ? e.message : String(e) });
       setFetchError(e instanceof Error ? e.message : "Fetch failed");
       setFetchStep("idle");
     } finally {
@@ -204,47 +341,55 @@ export default function BillsPage() {
     }
   };
 
-  const toggleBill = (id: string) => {
-    setSelectedBills(prev => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
-    });
-  };
-
   const handleImportSelected = async () => {
     if (selectedBills.size === 0) return;
     setFetchStep("importing");
     try {
-      // The server makes a Bills import financial-only (a vendor bill, never a shipment) from
-      // `module: "bills"` — it no longer takes `source` or `entityType` from the body.
-      const res = await apiFetch<{ bills?: number; errors?: string[] }>("/api/zoho/pull-review/approve", {
+      await apiFetch("/api/zoho/pull-review/approve", {
         method: "POST",
-        json: { module: "bills", pullId: fetchPullId, action: "approve", previewIds: Array.from(selectedBills) },
+        json: {
+          module: "bills",
+          pullId: fetchPullId,
+          action: "approve",
+          previewIds: Array.from(selectedBills),
+        },
         timeoutMs: 60_000,
       });
-      const imported = res?.bills || 0;
-      const errors = res?.errors || [];
       setFetchStep("idle");
       setBillPreviews([]);
       setSelectedBills(new Set());
-      fetchData();
-      if (errors.length > 0) {
-        setFetchError(`Imported ${imported} bill(s). Warnings: ${errors.join("; ")}`);
-      }
+      void fetchData();
     } catch (e) {
-      log.error("bill import failed", { pullId: fetchPullId, error: e instanceof Error ? e.message : String(e) });
       setFetchError(e instanceof Error ? e.message : "Import failed");
       setFetchStep("selecting");
     }
   };
 
+  if (permsLoading) {
+    return <SkeletonList count={6} type="card" />;
+  }
+
+  if (!canAccess) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-sm font-medium text-red-600">Access Denied</p>
+        <p className="text-xs text-slate-500 mt-1">
+          You do not have permission to view purchase bills.
+        </p>
+      </div>
+    );
+  }
+
+  const returnBackUrl = searchParams.toString() ? `/bills?${searchParams.toString()}` : "/bills";
+
   return (
     <div className="space-y-4">
       <WorkbenchHeader
+        backHref="/accounts"
+        backLabel="Accounts Dashboard"
         eyebrow="Accounts Payable"
-        title="Vendor Bills"
-        subtitle="Monitor supplier invoices, payables aging brackets, and cash discount deadlines."
+        title="Purchase Bills"
+        subtitle="Supplier invoices with IST due-date ageing, verification badges, and URL-persisted filters."
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canFetchBills && (
@@ -259,137 +404,162 @@ export default function BillsPage() {
                   spellCheck={false}
                   onChange={(e) => setBillSearch(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && handleFetchBills()}
-                  className="w-28 sm:w-32 min-h-[40px] px-2.5 text-xs font-mono border border-slate-300 bg-white rounded-lg focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900"
+                  className="w-28 sm:w-32 min-h-[40px] px-2.5 text-xs font-mono border border-slate-300 bg-white rounded-lg focus:outline-none focus:border-slate-900"
                 />
-                {billSearch.trim() ? (
-                  <button type="button" onClick={handleFetchBills} disabled={fetchStep === "fetching" || fetchStep === "importing"}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 bg-[#185ad8] hover:bg-[#1047b3] text-white px-3.5 rounded-lg text-xs font-semibold disabled:opacity-50 transition-colors">
-                    {fetchStep === "fetching" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cloud className="h-3.5 w-3.5" />}
-                    Search Zoho
-                  </button>
-                ) : (
-                  <button type="button" onClick={() => setFetchStep("pickDate")} disabled={fetchStep === "fetching" || fetchStep === "importing"}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 bg-[#185ad8] hover:bg-[#1047b3] text-white px-3.5 rounded-lg text-xs font-semibold disabled:opacity-50 transition-colors">
-                    {fetchStep === "fetching" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cloud className="h-3.5 w-3.5" />}
-                    {fetchStep === "fetching" ? "Fetching..." : "Fetch Bills"}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => (billSearch.trim() ? void handleFetchBills() : setFetchStep("pickDate"))}
+                  disabled={fetchStep === "fetching" || fetchStep === "importing"}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 bg-[#185ad8] hover:bg-[#1047b3] text-white px-3.5 rounded-lg text-xs font-semibold disabled:opacity-50 transition-colors"
+                >
+                  {fetchStep === "fetching" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Cloud className="h-3.5 w-3.5" />
+                  )}
+                  {billSearch.trim() ? "Search Zoho" : "Fetch Bills"}
+                </button>
               </div>
             )}
             <ExportButtons
-              onExcel={() => exportToExcel(bills as unknown as Record<string, unknown>[], BILL_COLUMNS, "vendor-bills")}
-              onPDF={() => exportToPDF("Vendor Bills", bills as unknown as Record<string, unknown>[], BILL_COLUMNS, "vendor-bills")}
+              onExcel={() =>
+                exportToExcel(bills as unknown as Record<string, unknown>[], BILL_COLUMNS, "purchase-bills")
+              }
+              onPDF={() =>
+                exportToPDF(
+                  "Purchase Bills",
+                  bills as unknown as Record<string, unknown>[],
+                  BILL_COLUMNS,
+                  "purchase-bills"
+                )
+              }
             />
           </div>
         }
       />
 
-      {/* Date Picker for Fetch */}
+      {aging && (
+        <ReconciliationPendingBanner
+          pending={aging.reconciliationPending}
+          reasons={aging.reconciliationReasons}
+          duplicateOpeningFlags={aging.duplicateOpeningFlags}
+          verifiedOutstanding={aging.verifiedOutstanding}
+          unverifiedOutstanding={aging.unverifiedOutstanding}
+          compact
+        />
+      )}
+
+      {/* Zoho Date Window Picker & Preview */}
       {fetchStep === "pickDate" && (
-        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 mb-2">
-          <p className="text-xs font-medium text-slate-700 mb-2">Fetch bills created in Zoho within:</p>
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+          <p className="text-xs font-medium text-slate-700 mb-2">Fetch Zoho bills within:</p>
           <div className="flex flex-wrap gap-2 mb-3">
             {[
-              { label: "3 days", value: 3 },
               { label: "7 days", value: 7 },
               { label: "14 days", value: 14 },
               { label: "30 days", value: 30 },
               { label: "Custom", value: -1 },
             ].map((opt) => (
-              <button key={opt.value} onClick={() => setFetchDays(opt.value)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setFetchDays(opt.value)}
+                className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border ${
                   fetchDays === opt.value
                     ? "bg-[#185ad8] text-white border-[#185ad8]"
-                    : "bg-white text-slate-600 border-slate-300 hover:border-slate-400"
-                }`}>
+                    : "bg-white text-slate-600 border-slate-300"
+                }`}
+              >
                 {opt.label}
               </button>
             ))}
           </div>
           {fetchDays === -1 && (
-            <div className="flex gap-2 mb-3">
-              <div>
-                <label className="text-[10px] text-slate-500 block mb-0.5">From</label>
-                <input type="date" value={fetchCustomFrom} onChange={(e) => setFetchCustomFrom(e.target.value)}
-                  className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg" />
-              </div>
-              <div>
-                <label className="text-[10px] text-slate-500 block mb-0.5">To (default today)</label>
-                <input type="date" value={fetchCustomTo} onChange={(e) => setFetchCustomTo(e.target.value)}
-                  className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg" />
-              </div>
+            <div className="flex flex-wrap gap-2 mb-3">
+              <input
+                type="date"
+                value={fetchCustomFrom}
+                onChange={(e) => setFetchCustomFrom(e.target.value)}
+                className="min-h-[38px] px-2 text-xs border border-slate-300 rounded-lg"
+              />
+              <input
+                type="date"
+                value={fetchCustomTo}
+                onChange={(e) => setFetchCustomTo(e.target.value)}
+                className="min-h-[38px] px-2 text-xs border border-slate-300 rounded-lg"
+              />
             </div>
           )}
           <div className="flex gap-2">
-            <button onClick={handleFetchBills} disabled={fetchDays === -1 && !fetchCustomFrom}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#185ad8] hover:bg-[#1047b3] text-white transition-colors disabled:opacity-50">
-              <Cloud className="h-3.5 w-3.5" /> Fetch
+            <button
+              type="button"
+              onClick={() => void handleFetchBills()}
+              className="min-h-[38px] px-3 rounded-lg text-xs font-semibold bg-[#185ad8] text-white"
+            >
+              Fetch Preview
             </button>
-            <button onClick={() => setFetchStep("idle")}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-500 border border-slate-300">
+            <button
+              type="button"
+              onClick={() => setFetchStep("idle")}
+              className="min-h-[38px] px-3 rounded-lg text-xs font-medium bg-white border border-slate-300"
+            >
               Cancel
             </button>
           </div>
         </div>
       )}
 
-      {/* Progress Banner */}
       {fetchStep === "fetching" && fetchProgress && (
-        <div className="flex items-center gap-2 bg-blue-50 border border-blue-200 rounded-lg p-2.5 mb-2">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 shrink-0" />
-          <span className="text-xs text-blue-700 font-medium">{fetchProgress}</span>
+        <div className="flex items-center gap-2 bg-blue-50 border border-blue-200 rounded-lg p-2.5 text-xs text-blue-800">
+          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+          <span>{fetchProgress}</span>
         </div>
       )}
 
-      {/* Fetch Error */}
-      {fetchError && (
-        <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 mb-2 text-xs text-amber-700">
-          {fetchError}
-          <button onClick={() => setFetchError("")} className="ml-2 underline">dismiss</button>
-        </div>
-      )}
-
-      {/* Bill Selection Panel */}
       {fetchStep === "selecting" && billPreviews.length > 0 && (
-        <Card className="mb-3 border-blue-200 bg-blue-50/50">
-          <CardContent className="p-3">
-            <div className="flex items-center justify-between mb-2">
-              <p className="text-xs font-semibold text-blue-800">
-                {billPreviews.length} new bill{billPreviews.length !== 1 ? "s" : ""} from Zoho (Apr 1 onwards)
+        <Card className="border-blue-300 bg-blue-50/40">
+          <CardContent className="p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-bold text-slate-900">
+                Preview Zoho Bills Before Importing ({selectedBills.size} of {billPreviews.length} selected)
               </p>
               <div className="flex gap-2">
-                <button onClick={() => { setFetchStep("idle"); setBillPreviews([]); }}
-                  className="text-xs text-slate-500 underline">Cancel</button>
-                <button onClick={handleImportSelected} disabled={selectedBills.size === 0}
-                  className="flex items-center gap-1 bg-blue-600 text-white px-3 py-1.5 rounded-md text-xs font-medium disabled:opacity-50">
-                  <Download className="h-3 w-3" /> Import {selectedBills.size}
+                <button
+                  type="button"
+                  onClick={() => void handleImportSelected()}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#185ad8] text-white text-xs font-semibold"
+                >
+                  Import Selected
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFetchStep("idle")}
+                  className="min-h-[36px] px-3 rounded-lg bg-white border border-slate-300 text-xs"
+                >
+                  Cancel
                 </button>
               </div>
             </div>
-            <div className="space-y-1.5 max-h-64 overflow-y-auto">
-              {billPreviews.map((bill) => (
-                <label key={bill.id}
-                  className={`flex items-start gap-2 p-2 rounded-lg cursor-pointer transition-colors ${
-                    selectedBills.has(bill.id) ? "bg-blue-100 border border-blue-300" : "bg-white border border-slate-200"
-                  }`}>
-                  <input type="checkbox" checked={selectedBills.has(bill.id)}
-                    onChange={() => toggleBill(bill.id)} className="mt-0.5 rounded" />
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-slate-900">{bill.data.billNumber}</span>
-                      <span className="text-xs font-semibold text-slate-700">{formatCurrency(bill.data.total)}</span>
-                    </div>
-                    <p className="text-[10px] text-slate-600">{bill.data.vendorName}</p>
-                    <p className="text-[10px] text-slate-400">
-                      {new Date(bill.data.date).toLocaleDateString("en-IN")} | Due: {new Date(bill.data.dueDate).toLocaleDateString("en-IN")}
-                    </p>
-                    {bill.data.lineItems.length > 0 && (
-                      <p className="text-[10px] text-slate-400 mt-0.5">
-                        {bill.data.lineItems.slice(0, 2).map(li => `${li.name} x${li.quantity}`).join(" | ")}
-                        {bill.data.lineItems.length > 2 && ` +${bill.data.lineItems.length - 2}`}
-                      </p>
-                    )}
-                  </div>
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-200 text-xs bg-white rounded-lg border p-2">
+              {billPreviews.map((bp) => (
+                <label key={bp.id} className="flex items-center justify-between py-1.5 gap-2">
+                  <span className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={selectedBills.has(bp.id)}
+                      onChange={() =>
+                        setSelectedBills((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(bp.id)) next.delete(bp.id);
+                          else next.add(bp.id);
+                          return next;
+                        })
+                      }
+                    />
+                    <span className="font-mono font-semibold">{bp.data.billNumber}</span>
+                    <span className="text-slate-600">{bp.data.vendorName}</span>
+                  </span>
+                  <span className="font-bold tabular-nums">{formatCurrency(bp.data.total)}</span>
                 </label>
               ))}
             </div>
@@ -397,233 +567,357 @@ export default function BillsPage() {
         </Card>
       )}
 
-      {/* Importing indicator */}
-      {fetchStep === "importing" && (
-        <div className="flex items-center gap-2 bg-blue-50 border border-blue-200 rounded-lg p-3 mb-3">
-          <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-          <span className="text-xs text-blue-700">Importing {selectedBills.size} bills...</span>
+      {fetchError && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 text-xs text-amber-800">
+          {fetchError}
+          <button type="button" onClick={() => setFetchError("")} className="ml-2 underline">
+            dismiss
+          </button>
         </div>
       )}
 
-      {/* Aging Bucket Cards */}
+      {/* IST Payables Ageing Buckets */}
       {aging && (
-        <div>
-          <div className="flex items-center gap-2 mb-2">
-            <Clock className="h-4 w-4 text-slate-500" />
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-600">Payables Aging</span>
-            <span className="text-xs text-slate-500 tabular-nums">Total: {formatCurrency(aging.totalOutstanding)}</span>
-            {agingFilter && (
-              <button type="button" onClick={() => setAgingFilter(null)} className="ml-auto text-xs font-semibold text-red-700 underline">Clear filter</button>
-            )}
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            {[
-              { key: "current", label: "Current", data: aging.buckets.current, color: "text-green-700", bg: "bg-green-50/50 border-green-200" },
-              { key: "0-30", label: "1–30 Days", data: aging.buckets.days30, color: "text-amber-800", bg: "bg-amber-50/50 border-amber-200" },
-              { key: "30-60", label: "31–60 Days", data: aging.buckets.days60, color: "text-orange-700", bg: "bg-orange-50/50 border-orange-200" },
-              { key: "60+", label: "60+ Days", data: aging.buckets.days90plus, color: "text-red-700", bg: "bg-red-50/50 border-red-200" },
-            ].map((bucket) => (
-              <button
-                key={bucket.key}
-                type="button"
-                aria-pressed={agingFilter === bucket.key}
-                onClick={() => setAgingFilter(agingFilter === bucket.key ? null : bucket.key)}
-                className={`p-3 rounded-lg border text-left transition-all min-h-[44px] focus-ring ${
-                  agingFilter === bucket.key ? `${bucket.bg} ring-2 ring-slate-900 border-slate-900` : "bg-white border-slate-200 hover:border-slate-300"
-                }`}
-              >
-                <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">{bucket.label}</p>
-                <p className={`text-xl font-bold tabular-nums leading-none mt-1 ${bucket.color}`}>{bucket.data.count}</p>
-                <p className="text-xs text-slate-500 tabular-nums truncate mt-1">{formatCurrency(bucket.data.amount)}</p>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+        <Card>
+          <CardContent className="p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <span className="text-xs font-bold text-slate-900">
+                Payables Ageing (IST Due Date)
+              </span>
+              <span className="text-xs font-bold text-slate-800 tabular-nums">
+                Open Bill Total: {formatCurrency(aging.totalOutstanding)}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              {[
+                { key: "current", label: "Current (Not Due)", data: aging.buckets.current, cls: "border-slate-200" },
+                { key: "0-30", label: "1–30 Days Overdue", data: aging.buckets.days30, cls: "border-amber-300 bg-amber-50/40" },
+                { key: "30-60", label: "31–60 Days Overdue", data: aging.buckets.days60, cls: "border-orange-300 bg-orange-50/40" },
+                { key: "60+", label: "60+ Days Overdue", data: aging.buckets.days90plus, cls: "border-red-300 bg-red-50/40" },
+              ].map((b) => {
+                const active = urlAging === b.key;
+                return (
+                  <button
+                    key={b.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      updateUrl({
+                        aging: active ? null : b.key,
+                        status: null,
+                        due: null,
+                      })
+                    }
+                    className={`rounded-lg border p-2.5 text-left transition-colors focus-ring ${b.cls} ${
+                      active ? "ring-2 ring-[#185ad8]" : ""
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold text-slate-600">{b.label}</p>
+                    <p className="text-sm font-bold text-slate-900 tabular-nums mt-0.5">
+                      {formatCurrency(b.data.amount)}
+                    </p>
+                    <p className="text-[11px] text-slate-500">{b.data.count} bills</p>
+                  </button>
+                );
+              })}
+            </div>
 
-      {/* CD Deadline Warnings */}
-      {aging && aging.cdWarnings.length > 0 && (
-        <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3">
-          <div className="flex items-center gap-1.5 mb-1.5">
-            <Zap className="h-3.5 w-3.5 text-amber-700" />
-            <span className="text-xs font-bold uppercase tracking-wider text-amber-900">Cash Discount Deadlines</span>
-          </div>
-          <div className="space-y-1">
-            {aging.cdWarnings.slice(0, 5).map((w) => (
-              <Link key={w.billId} href={`/bills/${w.billId}`}
-                className="flex items-center justify-between text-xs hover:bg-amber-100/80 rounded px-1.5 py-1 transition-colors">
-                <span className="font-medium text-slate-800 truncate">{w.vendorName}</span>
-                <span className={`shrink-0 font-semibold tabular-nums ${w.daysLeft <= 0 ? "text-red-700" : w.daysLeft <= 3 ? "text-orange-700" : "text-amber-800"}`}>
-                  {w.daysLeft <= 0 ? `Expired ${Math.abs(w.daysLeft)}d ago` : `${w.daysLeft}d left`} · {w.cdPercentage}% · {formatCurrency(w.balance)}
+            {aging.cdWarnings.length > 0 && (
+              <div className="mt-2.5 rounded-lg border border-emerald-200 bg-emerald-50 p-2 text-xs text-emerald-900 flex items-center gap-2">
+                <Zap className="h-4 w-4 shrink-0 text-emerald-700" />
+                <span>
+                  {aging.cdWarnings.length} bill(s) eligible for early Cash Discount (CD) within 7 days!
                 </span>
-              </Link>
-            ))}
-          </div>
-        </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
       )}
 
-      <search aria-label="Search and filter vendor bills" className="space-y-2.5">
+      {/* Search & URL-Persisted Filter Controls */}
+      <search aria-label="Filter purchase bills" className="space-y-2.5">
         <div className="relative">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
           <Input
-            placeholder="Search bill number or vendor..."
-            value={search}
+            placeholder="Search invoice number or supplier name..."
+            value={searchInput}
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => setSearchInput(e.target.value)}
             className="pl-9 min-h-[44px]"
           />
         </div>
 
+        {/* Status + Quick Filter Chips (Non-clipping horizontal scroll) */}
+        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-hide pb-0.5">
+          {STATUS_FILTERS.map((st) => {
+            const selected = !urlAging && !urlDue && urlStatus === st;
+            return (
+              <button
+                key={st}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => updateUrl({ status: st, aging: null, due: null })}
+                className={`flex-none min-h-[40px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+                  selected
+                    ? "bg-[#185ad8] text-white border-[#185ad8]"
+                    : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                {st.replace(/_/g, " ")}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            aria-pressed={urlDue === "today"}
+            onClick={() => updateUrl({ due: urlDue === "today" ? null : "today", status: null, aging: null })}
+            className={`flex-none min-h-[40px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+              urlDue === "today"
+                ? "bg-amber-700 text-white border-amber-700"
+                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            Due Today
+          </button>
+          <button
+            type="button"
+            aria-pressed={urlDue === "upcoming"}
+            onClick={() => updateUrl({ due: urlDue === "upcoming" ? null : "upcoming", status: null, aging: null })}
+            className={`flex-none min-h-[40px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+              urlDue === "upcoming"
+                ? "bg-blue-700 text-white border-blue-700"
+                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            Upcoming (7d)
+          </button>
+          <button
+            type="button"
+            aria-pressed={urlVerified === "true"}
+            onClick={() => updateUrl({ verified: urlVerified === "true" ? null : "true" })}
+            className={`flex-none min-h-[40px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+              urlVerified === "true"
+                ? "bg-emerald-700 text-white border-emerald-700"
+                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            Verified Only
+          </button>
+        </div>
+
         <FilterSheet
-          dateValue={dateFilter}
-          onDateChange={(key, from, to) => { setDateFilter(key); setDateFrom(from); setDateTo(to); }}
+          dateValue={urlDateKey}
+          onDateChange={(key, from, to) =>
+            updateUrl({ dateKey: key, dateFrom: from ?? null, dateTo: to ?? null })
+          }
           groups={[
             {
-              label: "Status",
-              value: filter,
-              defaultValue: "ALL",
-              options: STATUS_FILTERS.map((s) => ({ key: s, label: s === "ALL" ? "All" : s.replace(/_/g, " ") })),
-              onChange: (key) => setFilter(key),
-            },
-            {
-              label: "Location",
-              value: billedToFilter,
+              label: "Entity / Location",
+              value: urlBilledTo,
               defaultValue: "ALL",
               options: [
-                { key: "ALL", label: "All Locations" },
-                { key: "HUB", label: "Hub" },
-                { key: "CENTRE", label: "Centre" },
+                { key: "ALL", label: "All Stores (BCH + BCC)" },
+                { key: "HUB", label: "BCH Hub" },
+                { key: "CENTRE", label: "BCC Centre" },
               ],
-              onChange: (key) => setBilledToFilter(key as "ALL" | "HUB" | "CENTRE"),
+              onChange: (key) => updateUrl({ billedTo: key }),
             },
           ]}
         />
       </search>
 
+      {loadError && <ErrorBanner message={loadError} onRetry={() => void fetchData()} />}
+
       {loading ? (
         <SkeletonList count={6} type="card" />
+      ) : bills.length === 0 ? (
+        <Card>
+          <CardContent className="py-12 text-center">
+            <FileText className="h-8 w-8 text-slate-300 mx-auto mb-2" />
+            <p className="text-sm font-medium text-slate-600">No purchase bills match these filters</p>
+          </CardContent>
+        </Card>
       ) : (
         <>
-        <DesktopTable
-          className="hidden lg:block"
-          rows={bills}
-          rowKey={(bill) => bill.id}
-          rowHref={(bill) => `/bills/${bill.id}`}
-          emptyText="No bills found"
-          columns={[
-            { header: "Vendor", cell: (bill) => {
-              const due = new Date(bill.billDate); due.setDate(due.getDate() + (bill.vendor.paymentTermDays || 30));
-              const isOverdue = due < new Date() && bill.amount - bill.paidAmount > 0;
-              return <div className="flex items-center gap-1.5">{isOverdue && <AlertTriangle className="h-3.5 w-3.5 text-red-500 shrink-0" />}<span className="font-medium text-slate-900">{bill.vendor.name}</span></div>;
-            } },
-            { header: "Bill No", cell: (bill) => <span className="text-slate-500">{bill.billNo}</span> },
-            { header: "Due", cell: (bill) => { const due = new Date(bill.billDate); due.setDate(due.getDate() + (bill.vendor.paymentTermDays || 30)); return due.toLocaleDateString("en-IN"); }, className: "whitespace-nowrap text-slate-500" },
-            { header: "Amount", cell: (bill) => <span className="tabular-nums">{formatCurrency(bill.amount)}</span>, className: "text-right whitespace-nowrap" },
-            { header: "Paid", cell: (bill) => <span className="tabular-nums text-green-600">{formatCurrency(bill.paidAmount)}</span>, className: "text-right whitespace-nowrap" },
-            { header: "Balance", cell: (bill) => { const r = bill.amount - bill.paidAmount; return <span className={`tabular-nums font-semibold ${r > 0 ? "text-red-600" : "text-green-600"}`}>{formatCurrency(r)}</span>; }, className: "text-right whitespace-nowrap" },
-            { header: "Status", cell: (bill) => {
-              const due = new Date(bill.billDate); due.setDate(due.getDate() + (bill.vendor.paymentTermDays || 30));
-              const isOverdue = due < new Date() && bill.amount - bill.paidAmount > 0;
-              return <Badge variant={bill.status === "PAID" ? "success" : isOverdue ? "danger" : "warning"} className="text-[10px]">{isOverdue ? "OVERDUE" : bill.status.replace(/_/g, " ")}</Badge>;
-            } },
-          ]}
-        />
-        <div className="space-y-2 lg:hidden">
-          {bills.map((bill) => {
-            const remaining = bill.amount - bill.paidAmount;
-            // Overdue based on billDate + vendor payment terms from app
-            const appDueDate = new Date(bill.billDate);
-            appDueDate.setDate(appDueDate.getDate() + (bill.vendor.paymentTermDays || 30));
-            const isOverdue = appDueDate < new Date() && remaining > 0;
-            const overdueDays = Math.floor((Date.now() - appDueDate.getTime()) / (1000 * 60 * 60 * 24));
-            const accent = isOverdue
-              ? "border-l-red-500"
-              : bill.status === "PAID"
-              ? "border-l-green-500"
-              : bill.status === "PARTIALLY_PAID" || bill.status === "PENDING"
-              ? "border-l-amber-400"
-              : "border-l-slate-200";
-            return (
-              <Link
-                key={bill.id}
-                href={`/bills/${bill.id}`}
-                className={`block rounded-xl border border-slate-200 border-l-4 ${accent} bg-white shadow-sm transition-colors active:bg-slate-50 focus-ring`}
-              >
-                <div className="p-3">
+          {/* Desktop Table */}
+          <div className="hidden md:block">
+            <DesktopTable
+              rows={bills}
+              rowKey={(b) => b.id}
+              rowHref={(b) => `/bills/${b.id}?from=${encodeURIComponent(returnBackUrl)}`}
+              columns={[
+                {
+                  header: "Bill #",
+                  className: "font-mono font-semibold text-slate-900",
+                  cell: (b) => (
+                    <Link
+                      href={`/bills/${b.id}?from=${encodeURIComponent(returnBackUrl)}`}
+                      onClick={(e) => e.stopPropagation()}
+                      className="hover:underline text-[#185ad8]"
+                    >
+                      {b.billNo}
+                    </Link>
+                  ),
+                },
+                {
+                  header: "Supplier",
+                  className: "font-medium text-slate-900",
+                  cell: (b) => (
+                    <Link
+                      href={`/vendors/${b.vendor.id}?from=${encodeURIComponent(returnBackUrl)}`}
+                      onClick={(e) => e.stopPropagation()}
+                      className="hover:underline"
+                    >
+                      {b.vendor.name}
+                    </Link>
+                  ),
+                },
+                {
+                  header: "Entity",
+                  className: "text-slate-600",
+                  cell: (b) => (b.billedTo === "CENTRE" ? "BCC" : "BCH"),
+                },
+                {
+                  header: "Bill Date",
+                  className: "tabular-nums text-slate-600",
+                  cell: (b) => new Date(b.billDate).toLocaleDateString("en-IN"),
+                },
+                {
+                  header: "Due Date (IST)",
+                  className: "tabular-nums text-slate-700",
+                  cell: (b) => (
+                    <span>
+                      {new Date(b.dueDate).toLocaleDateString("en-IN")}
+                      {b.daysOverdue > 0 && b.effectiveBalance > 0 && (
+                        <span className="ml-1 text-[10px] font-bold text-red-600">({b.daysOverdue}d)</span>
+                      )}
+                    </span>
+                  ),
+                },
+                {
+                  header: "Verification",
+                  cell: (b) =>
+                    b.isVerified ? (
+                      <Badge variant="success" className="text-[10px]">Verified</Badge>
+                    ) : (
+                      <Badge variant="warning" className="text-[10px]">Unverified</Badge>
+                    ),
+                },
+                {
+                  header: "Status",
+                  cell: (b) => (
+                    <Badge variant={statusBadgeVariant(b.computedStatus)}>
+                      {b.computedStatus.replace(/_/g, " ")}
+                    </Badge>
+                  ),
+                },
+                {
+                  header: "Amount",
+                  className: "text-right tabular-nums text-slate-700",
+                  headClassName: "text-right",
+                  cell: (b) => formatCurrency(b.amount),
+                },
+                {
+                  header: "Balance",
+                  className: "text-right font-bold tabular-nums text-slate-900",
+                  headClassName: "text-right",
+                  cell: (b) => formatCurrency(b.effectiveBalance),
+                },
+                {
+                  header: "Action",
+                  className: "text-right",
+                  headClassName: "text-right",
+                  cell: (b) =>
+                    b.effectiveBalance > 0 ? (
+                      <Link
+                        href={`/payments/new?vendorId=${b.vendor.id}&billId=${b.id}&from=${encodeURIComponent(returnBackUrl)}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex min-h-[34px] items-center rounded-md bg-[#185ad8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1047b3]"
+                      >
+                        Pay
+                      </Link>
+                    ) : null,
+                },
+              ]}
+            />
+          </div>
+
+          {/* Mobile Stacked Cards */}
+          <div className="md:hidden space-y-2">
+            {bills.map((b) => (
+              <Card key={b.id}>
+                <CardContent className="p-3.5 space-y-2">
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        {isOverdue && <AlertTriangle className="h-3.5 w-3.5 text-red-500 shrink-0" />}
-                        <p className="text-sm font-semibold text-slate-900 truncate">{bill.vendor.name}</p>
-                      </div>
-                      <p className="text-xs text-slate-500 tabular-nums truncate mt-0.5">
-                        {bill.billNo} · Due {appDueDate.toLocaleDateString("en-IN")}
-                      </p>
+                    <div className="min-w-0">
+                      <Link
+                        href={`/bills/${b.id}?from=${encodeURIComponent(returnBackUrl)}`}
+                        className="text-sm font-bold font-mono text-[#185ad8] hover:underline"
+                      >
+                        {b.billNo}
+                      </Link>
+                      <p className="text-xs font-medium text-slate-800 truncate">{b.vendor.name}</p>
                     </div>
-                    <div className="text-right shrink-0">
-                      <p className={`text-sm font-bold tabular-nums ${remaining > 0 ? "text-red-600" : "text-green-600"}`}>
-                        {formatCurrency(remaining)}
-                      </p>
-                      <Badge variant={bill.status === "PAID" ? "success" : isOverdue ? "danger" : "warning"} className="mt-1">
-                        {isOverdue ? "OVERDUE" : bill.status.replace(/_/g, " ")}
-                      </Badge>
-                    </div>
+                    <Badge variant={statusBadgeVariant(b.computedStatus)}>
+                      {b.computedStatus.replace(/_/g, " ")}
+                    </Badge>
                   </div>
-                  {isOverdue && (
-                    <p className="mt-1.5 text-xs font-semibold text-red-600 tabular-nums">{overdueDays}d overdue</p>
-                  )}
-                  {bill.paidAmount > 0 && remaining > 0 && (
-                    <div className="mt-2">
-                      <div className="w-full bg-slate-200 rounded-full h-1.5">
-                        <div
-                          className="bg-green-500 h-1.5 rounded-full"
-                          style={{ width: `${Math.min(100, (bill.paidAmount / bill.amount) * 100)}%` }}
-                        />
-                      </div>
-                      <p className="text-[11px] text-slate-400 tabular-nums mt-0.5">
-                        Paid {formatCurrency(bill.paidAmount)} of {formatCurrency(bill.amount)}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </Link>
-            );
-          })}
+                  <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                    <span>Due: {new Date(b.dueDate).toLocaleDateString("en-IN")}</span>
+                    <span className="font-bold text-slate-900">
+                      Balance: {formatCurrency(b.effectiveBalance)}
+                    </span>
+                  </div>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
 
-          {bills.length === 0 && (
-            <div className="text-center py-12">
-              <FileText className="h-8 w-8 text-slate-300 mx-auto mb-2" />
-              <p className="text-sm text-slate-400">No bills found</p>
+          {/* Proper Pagination Footer (Fixes 50-row truncation & "50 bill s" typo!) */}
+          <div className="rounded-lg border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-slate-700 font-medium tabular-nums">
+              Showing{" "}
+              <strong>
+                {(urlPage - 1) * urlLimit + 1}–{Math.min(urlPage * urlLimit, totalBills)}
+              </strong>{" "}
+              of <strong>{totalBills}</strong> {totalBills === 1 ? "bill" : "bills"} · Filtered open balance:{" "}
+              <strong>{formatCurrency(filteredBalanceSum)}</strong>
             </div>
-          )}
-        </div>
 
-          {/* Totals — shown on all sizes */}
-          {bills.length > 0 && (
-            <Card className="bg-slate-50 mt-3">
-              <CardContent className="p-3">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-500 tabular-nums">{bills.length} bill{bills.length !== 1 ? "s" : ""}</span>
-                  <div className="flex gap-4">
-                    <div className="text-right">
-                      <p className="text-[11px] text-slate-500">Total</p>
-                      <p className="text-sm font-bold text-slate-900 tabular-nums">{formatCurrency(bills.reduce((s, b) => s + b.amount, 0))}</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-[11px] text-slate-500">Paid</p>
-                      <p className="text-sm font-bold text-green-600 tabular-nums">{formatCurrency(bills.reduce((s, b) => s + b.paidAmount, 0))}</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-[11px] text-slate-500">Balance</p>
-                      <p className="text-sm font-bold text-red-600 tabular-nums">{formatCurrency(bills.reduce((s, b) => s + (b.amount - b.paidAmount), 0))}</p>
-                    </div>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          )}
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Rows per page"
+                value={urlLimit}
+                onChange={(e) => updateUrl({ limit: e.target.value, page: "1" }, false)}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-medium"
+              >
+                <option value={25}>25 / page</option>
+                <option value={50}>50 / page</option>
+                <option value={100}>100 / page</option>
+              </select>
+
+              <button
+                type="button"
+                disabled={urlPage <= 1}
+                onClick={() => updateUrl({ page: String(urlPage - 1) }, false)}
+                className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-700 disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" /> Prev
+              </button>
+              <span className="font-semibold text-slate-700 tabular-nums px-1">
+                Page {urlPage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={urlPage >= totalPages}
+                onClick={() => updateUrl({ page: String(urlPage + 1) }, false)}
+                className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-700 disabled:opacity-40"
+              >
+                Next <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
         </>
       )}
     </div>

@@ -5,16 +5,20 @@ import { z, ZodError } from "zod";
 import type { BankTransaction, ExpenseCategory, PaymentMode, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { successResponse, errorResponse } from "@/lib/api-utils";
-import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { requireAnyFeature, AuthError } from "@/lib/auth-helpers";
 import { createLogger } from "@/lib/logger";
 import { listStores } from "@/lib/stores";
 import { resolveStore, ExpenseAssignmentError } from "@/lib/expenses/assignment";
+import {
+  recordVendorPaymentTx,
+  reverseVendorPaymentTx,
+  type BillAllocationInput,
+} from "@/lib/accounts/payment-allocation";
+import { resolveBankEntity } from "@/lib/accounts/entity-scope";
+import { round2 } from "@/lib/accounts/payables-engine";
 
 const log = createLogger("bank-statements:review");
 
-// ─── Expenses created from a bank debit (plan 1210-expense-store-department-and-payer, Part G) ───
-
-/** The reconcile screen's expense chips → `ExpenseCategory`. Anything unknown is MISCELLANEOUS. */
 const EXPENSE_CATEGORY_MAP: Record<string, ExpenseCategory> = {
   EXPENSE_SALARY: "SALARY_ADVANCE",
   EXPENSE_RENT: "SHOP_MAINTENANCE",
@@ -24,32 +28,26 @@ const EXPENSE_CATEGORY_MAP: Record<string, ExpenseCategory> = {
   EXPENSE_OTHER: "MISCELLANEOUS",
 };
 
-/**
- * `confirm_expense` body, single and bulk. Every expense names its store (R2, R6); whether the
- * id is a real, active store is `resolveStore`'s call, not the schema's.
- */
 const confirmExpenseSchema = z.object({
-  storeId: z.string({ error: "Pick the store this expense belongs to." }).trim().min(1, "Pick the store this expense belongs to."),
+  storeId: z
+    .string({ error: "Pick the store this expense belongs to." })
+    .trim()
+    .min(1, "Pick the store this expense belongs to."),
   category: z.string().optional(),
 });
 
-/** How a bank line paid, read off its reference. One rule for vendor payments and expenses (L8). */
-function paymentModeFromReference(reference: string | null): PaymentMode {
-  if (reference?.startsWith("UPI")) return "UPI";
-  if (reference?.startsWith("NEFT") || reference?.startsWith("RTGS")) return "NEFT";
+function paymentModeFromReference(reference: string | null, description = ""): PaymentMode {
+  const combined = `${reference || ""} ${description}`.toUpperCase();
+  if (combined.includes("UPI")) return "UPI";
+  if (combined.includes("RTGS")) return "RTGS";
+  if (combined.includes("NEFT") || combined.includes("IMPS")) return "NEFT";
   return "CHEQUE";
 }
 
-/** The line was processed by an earlier (or concurrent) request. The route answers 409. */
 class LineAlreadyProcessedError extends Error {
   readonly status = 409;
 }
 
-/**
- * The expense a bank debit becomes. Payer stays the typed "Bank Transfer" (E6) — the money
- * left the bank account, not a person's pocket. `notes` is how /expenses recognises a
- * bank-created row (its delete confirmation warns the bank line reopens); do not reword it.
- */
 function expenseFromLine(
   line: BankTransaction,
   opts: { category: ExpenseCategory; storeId: string; recordedById: string }
@@ -62,7 +60,7 @@ function expenseFromLine(
     paidBy: "Bank Transfer",
     paidById: null,
     storeId: opts.storeId,
-    paymentMode: paymentModeFromReference(line.reference),
+    paymentMode: paymentModeFromReference(line.reference, line.description),
     referenceNo: line.reference,
     notes: "Auto-recorded from bank statement",
     recordedById: opts.recordedById,
@@ -73,7 +71,10 @@ function expenseFromLine(
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   let statementId = "";
   try {
-    await requireFeature("bills", "view");
+    await requireAnyFeature([
+      { module: "bank_reconciliation", action: "view" },
+      { module: "bills", action: "view" },
+    ]);
     const { id } = await params;
     statementId = id;
 
@@ -86,7 +87,16 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
             orderBy: { date: "desc" },
             include: {
               suggestedVendor: { select: { id: true, name: true } },
-              suggestedBill: { select: { id: true, billNo: true, amount: true, paidAmount: true } },
+              suggestedBill: {
+                select: {
+                  id: true,
+                  billNo: true,
+                  amount: true,
+                  paidAmount: true,
+                  creditApplied: true,
+                  returnApplied: true,
+                },
+              },
             },
           },
         },
@@ -95,9 +105,51 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     ]);
 
     if (!statement) return errorResponse("Statement not found", 404);
-    // The Expense panel's store chips. Served here so reconciling needs no `expenses` grant.
     const expenseStores = stores.map((s) => ({ id: s.id, name: s.name }));
-    return successResponse({ ...statement, expenseStores });
+    const ent = resolveBankEntity(statement.bank);
+
+    // Derive opening, closing, raw variance, and intra-file deduplicated variance from original file order (`id` asc)
+    const ordered = [...statement.transactions].sort((a, b) => a.id.localeCompare(b.id));
+    const withBal = ordered.filter((t) => t.balance !== null && t.balance !== undefined);
+    const firstBal = withBal[0];
+    const lastBal = withBal[withBal.length - 1];
+    const impliedOpeningBalance = firstBal
+      ? round2(Number(firstBal.balance) - (firstBal.type === "CREDIT" ? firstBal.amount : -firstBal.amount))
+      : null;
+    const closingBalance = lastBal ? round2(Number(lastBal.balance)) : null;
+    const rawCr = round2(ordered.filter((t) => t.type === "CREDIT").reduce((s, t) => s + t.amount, 0));
+    const rawDr = round2(ordered.filter((t) => t.type === "DEBIT").reduce((s, t) => s + t.amount, 0));
+    const nonIntraCr = round2(
+      ordered
+        .filter((t) => t.type === "CREDIT" && !(t.matchStatus === "DUPLICATE" && t.flagReason?.startsWith("Intra-statement")))
+        .reduce((s, t) => s + t.amount, 0)
+    );
+    const nonIntraDr = round2(
+      ordered
+        .filter((t) => t.type === "DEBIT" && !(t.matchStatus === "DUPLICATE" && t.flagReason?.startsWith("Intra-statement")))
+        .reduce((s, t) => s + t.amount, 0)
+    );
+    const rawBalanceVariance =
+      impliedOpeningBalance !== null && closingBalance !== null
+        ? round2(closingBalance - (impliedOpeningBalance + rawCr - rawDr))
+        : null;
+    const deduplicatedBalanceVariance =
+      impliedOpeningBalance !== null && closingBalance !== null
+        ? round2(closingBalance - (impliedOpeningBalance + nonIntraCr - nonIntraDr))
+        : null;
+
+    return successResponse({
+      ...statement,
+      legalEntity: ent.code,
+      legalEntityLabel: ent.shortLabel,
+      legalEntityName: ent.legalName,
+      maskedAccountHint: ent.maskedAccountHint,
+      impliedOpeningBalance,
+      closingBalance,
+      rawBalanceVariance,
+      deduplicatedBalanceVariance,
+      expenseStores,
+    });
   } catch (error) {
     if (error instanceof AuthError) {
       log.warn("statement load refused", { statementId, status: error.status });
@@ -111,34 +163,83 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
   }
 }
 
-// POST — Confirm/process a transaction match
+// POST — Confirm/process transaction match (1:1, 1:N, N:1 partial, advance, unallocated, reversal, expense)
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  // Hoisted so the catch can name what failed. Identifiers only — never the body.
   let statementId = "";
   let actionName = "";
   try {
-    const user = await requireFeature("bills", "create");
-    // The user the guard returned, not a second session read with a "" fallback (L6).
+    const user = await requireAnyFeature([
+      { module: "bank_reconciliation", action: "create" },
+      { module: "bank_reconciliation", action: "edit" },
+      { module: "bills", action: "create" },
+    ]);
     const userId = user.id;
     const { id } = await params;
     statementId = id;
 
     const body = await req.json();
-    const { txnId, txnIds, action, vendorId, billId } = body as {
+    const {
+      txnId,
+      txnIds,
+      action,
+      vendorId,
+      billId,
+      billAllocations,
+      isAdvance,
+      autoAllocateFifo,
+      cdDiscountAmount,
+      reversalReason,
+      reason,
+    } = body as {
       txnId?: string;
       txnIds?: string[];
-      action: "confirm_payment" | "confirm_expense" | "ignore" | "flag";
+      action: "confirm_payment" | "confirm_expense" | "ignore" | "flag" | "reverse_payment";
       vendorId?: string;
       billId?: string;
+      billAllocations?: BillAllocationInput[];
+      isAdvance?: boolean;
+      autoAllocateFifo?: boolean;
+      cdDiscountAmount?: number;
+      reversalReason?: string;
+      reason?: string;
+      flagReason?: string;
+      storeId?: string;
+      category?: string;
     };
     actionName = typeof action === "string" ? action : "";
 
-    // Support bulk actions via txnIds array
     const ids = txnIds || (txnId ? [txnId] : []);
     if (ids.length === 0) return errorResponse("No transaction IDs provided", 400);
 
-    // Bulk expense: one transaction for every selected line, each line pointing at the expense
-    // it became (L5). Only unprocessed DEBIT lines of this statement qualify.
+    // ── Payment Reversal from Bank Reconciliation Screen ─────────────────────
+    if (action === "reverse_payment") {
+      const targetId = ids[0];
+      const line = await prisma.bankTransaction.findFirst({
+        where: { id: targetId, statementId: id },
+      });
+      if (!line || !line.confirmedPaymentId) {
+        return errorResponse("No confirmed vendor payment linked to this bank line", 400);
+      }
+      const reversed = await prisma.$transaction(async (tx) => {
+        const res = await reverseVendorPaymentTx(tx, {
+          paymentId: line.confirmedPaymentId!,
+          reason: reversalReason || reason || "Reversed from Bank Reconciliation",
+          userId,
+          userName: user.name,
+        });
+        const matchedLeft = await tx.bankTransaction.count({
+          where: { statementId: id, matchStatus: "MATCHED" },
+        });
+        await tx.bankStatement.update({
+          where: { id },
+          data: { matchedCount: matchedLeft },
+        });
+        return res;
+      });
+      return successResponse({ action: "payment_reversed", ...reversed });
+    }
+
+    // ── Bulk Expense ─────────────────────────────────────────────────────────
     if (ids.length > 1 && action === "confirm_expense") {
       const input = confirmExpenseSchema.parse(body);
       const store = await resolveStore(input.storeId, userId);
@@ -147,10 +248,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       const recorded = await prisma.$transaction(
         async (tx) => {
           const lines = await tx.bankTransaction.findMany({
-            where: { id: { in: ids }, statementId: id, processedAt: null, type: "DEBIT" },
+            where: {
+              id: { in: ids },
+              statementId: id,
+              processedAt: null,
+              type: "DEBIT",
+              matchStatus: { not: "DUPLICATE" },
+            },
           });
           if (lines.length === 0) {
-            throw new LineAlreadyProcessedError("These lines have already been processed.");
+            throw new LineAlreadyProcessedError("These lines have already been processed or are duplicates.");
           }
 
           const done: { txnId: string; expenseId: string }[] = [];
@@ -158,69 +265,119 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             const expense = await tx.expense.create({
               data: expenseFromLine(line, { category, storeId: store.id, recordedById: userId }),
             });
-            // Conditional on processedAt: a concurrent request that claimed the line first makes
-            // this match nothing, and the whole batch rolls back instead of double-recording.
             const claimed = await tx.bankTransaction.updateMany({
               where: { id: line.id, statementId: id, processedAt: null },
-              data: { matchStatus: "EXPENSE", confirmedExpenseId: expense.id, processedAt: new Date() },
+              data: {
+                matchStatus: "EXPENSE",
+                confirmedExpenseId: expense.id,
+                allocatedAmount: line.amount,
+                processedAt: new Date(),
+              },
             });
             if (claimed.count !== 1) {
               throw new LineAlreadyProcessedError(
-                "Some of these lines were processed by someone else meanwhile. Nothing was recorded — refresh and try again."
+                "Some of these lines were processed concurrently. Refresh and try again."
               );
             }
             done.push({ txnId: line.id, expenseId: expense.id });
           }
           return done;
         },
-        // Two statements per line; a full statement's worth of debits outlives the 5 s default.
         { timeout: 30_000 }
       );
 
-      log.info("bank line recorded as expense", {
-        statementId: id,
-        txnIds: recorded.map((r) => r.txnId),
-        expenseIds: recorded.map((r) => r.expenseId),
-        storeId: store.id,
-      });
       return successResponse({ action, processed: recorded.length });
     }
 
-    // For bulk actions, process all at once
+    // ── Bulk Ignore or Bulk Confirm Payment (FIXED P0.4: atomic FIFO/Advance allocation, updates VendorBill.paidAmount!) ──
     if (ids.length > 1 && (action === "ignore" || action === "confirm_payment")) {
-      const txns = await prisma.bankTransaction.findMany({
-        where: { id: { in: ids }, statementId: id, processedAt: null },
-      });
-      if (txns.length === 0) return errorResponse("No unprocessed transactions found", 404);
-
-      let processed = 0;
-      for (const t of txns) {
-        if (action === "ignore") {
-          await prisma.bankTransaction.update({
-            where: { id: t.id },
-            data: { matchStatus: "IGNORED", processedAt: new Date() },
-          });
-          processed++;
-        } else if (action === "confirm_payment" && vendorId) {
-          const payment = await prisma.vendorPayment.create({
-            data: {
-              vendorId, billId: null, amount: t.amount,
-              paymentMode: paymentModeFromReference(t.reference),
-              paymentDate: t.date, referenceNo: t.reference || t.description.slice(0, 50),
-              notes: "Auto-recorded from bank statement", recordedById: userId,
-            },
-          });
-          await prisma.bankTransaction.update({
-            where: { id: t.id },
-            data: { matchStatus: "MATCHED", confirmedVendorId: vendorId, confirmedPaymentId: payment.id, processedAt: new Date() },
-          });
-          processed++;
-        }
+      if (action === "confirm_payment" && !vendorId) {
+        return errorResponse("vendorId is required for bulk payment confirmation", 400);
       }
-      return successResponse({ action, processed });
+
+      const bulkRes = await prisma.$transaction(
+        async (tx) => {
+          const txns = await tx.bankTransaction.findMany({
+            where: { id: { in: ids }, statementId: id, processedAt: null },
+            orderBy: { date: "asc" },
+          });
+          if (txns.length === 0) {
+            throw new LineAlreadyProcessedError("No unprocessed transactions found");
+          }
+
+          let processed = 0;
+          const paymentIds: string[] = [];
+
+          for (const t of txns) {
+            if (t.matchStatus === "DUPLICATE" && action === "confirm_payment") {
+              throw new Error(
+                `Bank line "${t.description}" (₹${t.amount}) is flagged DUPLICATE and cannot be confirmed as a payment`
+              );
+            }
+            if (action === "ignore") {
+              await tx.bankTransaction.update({
+                where: { id: t.id },
+                data: { matchStatus: "IGNORED", processedAt: new Date() },
+              });
+              processed++;
+            } else if (action === "confirm_payment" && vendorId) {
+              if (t.type !== "DEBIT") {
+                throw new Error(`Only DEBIT lines can be confirmed as vendor payments (${t.description})`);
+              }
+              // Default bulk vendor confirmation to deterministic FIFO bill settlement unless marked as pure advance!
+              const { payment, allocations } = await recordVendorPaymentTx(tx, {
+                vendorId,
+                amount: t.amount,
+                paymentMode: paymentModeFromReference(t.reference, t.description),
+                paymentDate: t.date,
+                referenceNo: t.reference || t.description.slice(0, 50),
+                notes: `Bank statement reconciliation (${id}): ${t.description}`,
+                isAdvance: Boolean(isAdvance),
+                autoAllocateFifo: isAdvance ? false : autoAllocateFifo !== false,
+                bankTransactionId: t.id,
+                recordedById: userId,
+                recordedByName: user.name,
+              });
+
+              const allocatedAmt = allocations.reduce((s, a) => s + a.amount, 0);
+              const claimed = await tx.bankTransaction.updateMany({
+                where: { id: t.id, statementId: id, processedAt: null },
+                data: {
+                  matchStatus:
+                    allocatedAmt > 0 && allocatedAmt < t.amount - 0.01
+                      ? "PARTIALLY_MATCHED"
+                      : "MATCHED",
+                  confirmedVendorId: vendorId,
+                  confirmedPaymentId: payment.id,
+                  allocatedAmount: allocatedAmt,
+                  processedAt: new Date(),
+                },
+              });
+              if (claimed.count !== 1) {
+                throw new LineAlreadyProcessedError("Concurrent update detected on bank line");
+              }
+              paymentIds.push(payment.id);
+              processed++;
+            }
+          }
+
+          const matchedTotal = await tx.bankTransaction.count({
+            where: { statementId: id, matchStatus: { in: ["MATCHED", "PARTIALLY_MATCHED"] } },
+          });
+          await tx.bankStatement.update({
+            where: { id },
+            data: { matchedCount: matchedTotal },
+          });
+
+          return { processed, paymentIds };
+        },
+        { timeout: 30_000 }
+      );
+
+      return successResponse({ action, ...bulkRes });
     }
 
-    // Single transaction flow
+    // ── Single Transaction Flow ──────────────────────────────────────────────
     const singleId = ids[0];
     const txn = await prisma.bankTransaction.findFirst({
       where: { id: singleId, statementId: id },
@@ -228,92 +385,99 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (!txn) return errorResponse("Transaction not found", 404);
 
     if (action === "confirm_payment" && vendorId) {
-      // ONE TRANSACTION, AND A BALANCE GUARD.
-      //
-      // This path used to run three plain `prisma.` statements in sequence with no check on
-      // the bill's remaining balance. Two things went wrong with that:
-      //
-      //   1. Confirming a bank match could drive `paidAmount` PAST `amount` — the state
-      //      customers/[id]/route.ts:52 describes as "neither can be trusted". The sibling
-      //      path in api/payments/route.ts:65 has always guarded this; this one did not.
-      //   2. Without a transaction, a failure between the payment insert and the bill update
-      //      left a VendorPayment row that no bill balance reflects.
-      //
-      // The epsilon matches api/payments/route.ts exactly and is deliberate: these columns are
-      // Float, so an exact-settlement comparison needs the tolerance. It disappears the day
-      // the money columns become Decimal — see docs/code-review-2026-09-02.md.
-      const payment = await prisma.$transaction(async (tx) => {
-        if (billId) {
-          const bill = await tx.vendorBill.findUnique({ where: { id: billId } });
-          if (!bill) throw new Error(`Bill not found: ${billId}`);
-          const remaining = bill.amount - bill.paidAmount;
-          if (txn.amount > remaining + 0.01) {
-            throw new Error(
-              `Bank transaction ₹${txn.amount} exceeds bill ${bill.billNo} remaining ₹${remaining.toFixed(2)}. Confirm against the right bill, or split the payment.`
-            );
-          }
-        }
+      if (txn.matchStatus === "DUPLICATE") {
+        return errorResponse(
+          "This bank transaction is flagged as a DUPLICATE and cannot be posted as a payment.",
+          409
+        );
+      }
+      if (txn.type !== "DEBIT") {
+        return errorResponse("Only a DEBIT bank transaction can be posted as a vendor payment.", 400);
+      }
 
-        const created = await tx.vendorPayment.create({
-          data: {
-            vendorId,
-            billId: billId || null,
-            amount: txn.amount,
-            paymentMode: paymentModeFromReference(txn.reference),
-            paymentDate: txn.date,
-            referenceNo: txn.reference || txn.description.slice(0, 50),
-            notes: `Auto-recorded from bank statement: ${txn.description}`,
-            recordedById: userId,
-          },
+      const explicitAllocs: BillAllocationInput[] =
+        billAllocations && billAllocations.length > 0
+          ? billAllocations
+          : billId
+            ? [{ billId, amount: txn.amount, cdDiscountAmount: cdDiscountAmount || 0 }]
+            : [];
+
+      const result = await prisma.$transaction(async (tx) => {
+        const line = await tx.bankTransaction.findFirst({
+          where: { id: singleId, statementId: id, processedAt: null },
+        });
+        if (!line) throw new LineAlreadyProcessedError("This line has already been processed.");
+
+        const { payment, allocations } = await recordVendorPaymentTx(tx, {
+          vendorId,
+          amount: line.amount,
+          cdDiscountAmount: cdDiscountAmount || 0,
+          paymentMode: paymentModeFromReference(line.reference, line.description),
+          paymentDate: line.date,
+          referenceNo: line.reference || line.description.slice(0, 50),
+          notes: `Auto-recorded from bank statement: ${line.description}`,
+          isAdvance: Boolean(isAdvance),
+          autoAllocateFifo: !isAdvance && explicitAllocs.length === 0 && autoAllocateFifo !== false,
+          billAllocations: explicitAllocs,
+          bankTransactionId: singleId,
+          recordedById: userId,
+          recordedByName: user.name,
         });
 
-        if (billId) {
-          // Re-read inside the transaction so the balance the guard checked is the one we add to.
-          const bill = await tx.vendorBill.findUnique({ where: { id: billId } });
-          if (bill) {
-            const newPaid = bill.paidAmount + txn.amount;
-            await tx.vendorBill.update({
-              where: { id: billId },
-              data: {
-                paidAmount: newPaid,
-                status: newPaid >= bill.amount - 0.01 ? "PAID" : "PARTIALLY_PAID",
-              },
-            });
-          }
-        }
-
-        await tx.bankTransaction.update({
-          where: { id: singleId },
+        const allocatedAmt = allocations.reduce((s, a) => s + a.amount, 0);
+        const claimed = await tx.bankTransaction.updateMany({
+          where: { id: singleId, statementId: id, processedAt: null },
           data: {
-            matchStatus: "MATCHED",
+            matchStatus:
+              allocatedAmt > 0 && allocatedAmt < line.amount - 0.01
+                ? "PARTIALLY_MATCHED"
+                : "MATCHED",
             confirmedVendorId: vendorId,
-            confirmedPaymentId: created.id,
+            confirmedPaymentId: payment.id,
+            allocatedAmount: allocatedAmt,
             processedAt: new Date(),
           },
         });
+        if (claimed.count !== 1) {
+          throw new LineAlreadyProcessedError("This line has already been processed.");
+        }
 
-        return created;
+        const matchedTotal = await tx.bankTransaction.count({
+          where: { statementId: id, matchStatus: { in: ["MATCHED", "PARTIALLY_MATCHED"] } },
+        });
+        await tx.bankStatement.update({
+          where: { id },
+          data: { matchedCount: matchedTotal },
+        });
+
+        return { payment, allocations };
       });
 
       log.info("bank match confirmed as payment", {
         statementId: id,
         txnId: singleId,
-        paymentId: payment.id,
+        paymentId: result.payment.id,
         vendorId,
-        billId: billId || null,
+        allocationsCount: result.allocations.length,
       });
-      return successResponse({ action: "payment_recorded", paymentId: payment.id });
+      return successResponse({
+        action: "payment_recorded",
+        paymentId: result.payment.id,
+        unallocatedAmount: result.payment.unallocatedAmount,
+      });
     }
 
     if (action === "confirm_expense") {
-      if (txn.type !== "DEBIT") return errorResponse("Only a debit line can be recorded as an expense.", 400);
+      if (txn.type !== "DEBIT") {
+        return errorResponse("Only a debit line can be recorded as an expense.", 400);
+      }
+      if (txn.matchStatus === "DUPLICATE") {
+        return errorResponse("Duplicate bank transaction cannot be recorded as an expense.", 409);
+      }
       const input = confirmExpenseSchema.parse(body);
       const store = await resolveStore(input.storeId, userId);
       const category = EXPENSE_CATEGORY_MAP[input.category ?? ""] ?? "MISCELLANEOUS";
 
-      // ONE TRANSACTION, AND A processedAt GUARD (L5). This path used to read the line without
-      // checking processedAt and write the expense and the line in two separate statements, so a
-      // retried request — a double tap, a flaky network — recorded a second expense.
       const expense = await prisma.$transaction(async (tx) => {
         const line = await tx.bankTransaction.findFirst({
           where: { id: singleId, statementId: id, processedAt: null, type: "DEBIT" },
@@ -323,22 +487,21 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         const created = await tx.expense.create({
           data: expenseFromLine(line, { category, storeId: store.id, recordedById: userId }),
         });
-        // Conditional on processedAt, so of two concurrent requests only one can claim the line;
-        // the loser matches nothing and rolls its expense back.
         const claimed = await tx.bankTransaction.updateMany({
           where: { id: singleId, statementId: id, processedAt: null },
-          data: { matchStatus: "EXPENSE", confirmedExpenseId: created.id, processedAt: new Date() },
+          data: {
+            matchStatus: "EXPENSE",
+            confirmedExpenseId: created.id,
+            allocatedAmount: line.amount,
+            processedAt: new Date(),
+          },
         });
-        if (claimed.count !== 1) throw new LineAlreadyProcessedError("This line has already been processed.");
+        if (claimed.count !== 1) {
+          throw new LineAlreadyProcessedError("This line has already been processed.");
+        }
         return created;
       });
 
-      log.info("bank line recorded as expense", {
-        statementId: id,
-        txnIds: [singleId],
-        expenseIds: [expense.id],
-        storeId: store.id,
-      });
       return successResponse({ action: "expense_recorded", expenseId: expense.id });
     }
 
@@ -353,7 +516,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (action === "flag") {
       await prisma.bankTransaction.update({
         where: { id: singleId },
-        data: { matchStatus: "FLAGGED", flagReason: body.flagReason || "Manually flagged", processedAt: new Date() },
+        data: {
+          matchStatus: "FLAGGED",
+          flagReason: body.flagReason || "Manually flagged",
+          processedAt: new Date(),
+        },
       });
       return successResponse({ action: "flagged" });
     }
@@ -361,16 +528,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     return errorResponse("Invalid action", 400);
   } catch (error) {
     if (error instanceof AuthError) {
-      log.warn("review action refused", { statementId, action: actionName, status: error.status });
       return errorResponse(error.message, error.status);
     }
     if (error instanceof ZodError) {
-      const message = error.issues[0]?.message ?? "Invalid request";
-      log.warn("review action failed validation", { statementId, action: actionName, message });
-      return errorResponse(message, 400);
+      return errorResponse(error.issues[0]?.message ?? "Invalid request", 400);
     }
     if (error instanceof ExpenseAssignmentError || error instanceof LineAlreadyProcessedError) {
-      log.warn("review action refused", { statementId, action: actionName, status: error.status, reason: error.message });
       return errorResponse(error.message, error.status);
     }
     log.error("review action failed", {
@@ -378,6 +541,6 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       action: actionName,
       reason: error instanceof Error ? error.message : String(error),
     });
-    return errorResponse(error instanceof Error ? error.message : "Failed to process transaction", 500);
+    return errorResponse(error instanceof Error ? error.message : "Failed to process transaction", 400);
   }
 }

@@ -1,13 +1,15 @@
 "use client";
 
-import { useState, useEffect, use } from "react";
+import { Suspense, useState, useEffect, use } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { CreditCard, Phone, MessageSquare } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { WorkbenchHeader, KpiTile } from "@/components/ui/workbench";
 import { SkeletonList } from "@/components/ui/skeleton";
+import { apiTry } from "@/lib/api-client";
 
 interface BillDetail {
   id: string;
@@ -15,6 +17,11 @@ interface BillDetail {
   vendorId: string;
   amount: number;
   paidAmount: number;
+  creditApplied?: number;
+  returnApplied?: number;
+  effectiveBalance?: number;
+  computedStatus?: string;
+  isOverdue?: boolean;
   status: string;
   billDate: string;
   dueDate: string;
@@ -48,28 +55,37 @@ function formatCurrency(amount: number) {
 
 export default function BillDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  return (
+    <Suspense fallback={<SkeletonList count={5} type="card" />}>
+      <BillDetailScreen id={id} />
+    </Suspense>
+  );
+}
+
+function BillDetailScreen({ id }: { id: string }) {
+  const searchParams = useSearchParams();
+  const fromParam = searchParams.get("from");
+  const backHref = fromParam && fromParam.startsWith("/") ? fromParam : "/bills";
+  const backLabel = backHref.startsWith("/vendors")
+    ? "Vendor Detail"
+    : backHref.startsWith("/accounts/payables")
+      ? "Payables"
+      : "Purchase Bills";
+
   const [bill, setBill] = useState<BillDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [cdInfo, setCdInfo] = useState<CdEligibility | null>(null);
 
   useEffect(() => {
-    fetch(`/api/bills/${id}`)
-      .then((r) => r.json())
-      .then((res) => {
-        if (res.success) {
-          setBill(res.data);
-        }
+    apiTry<BillDetail>(`/api/bills/${id}`)
+      .then(({ data }) => {
+        if (data) setBill(data);
       })
-      .catch(() => {})
       .finally(() => setLoading(false));
 
-    // Fetch CD eligibility
-    fetch(`/api/bills/${id}/cd-eligibility`)
-      .then((r) => r.json())
-      .then((res) => {
-        if (res.success) setCdInfo(res.data);
-      })
-      .catch(() => {});
+    apiTry<CdEligibility>(`/api/bills/${id}/cd-eligibility`).then(({ data }) => {
+      if (data) setCdInfo(data);
+    });
   }, [id]);
 
   if (loading) {
@@ -89,12 +105,14 @@ export default function BillDetailPage({ params }: { params: Promise<{ id: strin
     </div>
   );
 
-  const remaining = bill.amount - bill.paidAmount;
-  // Calculate due date from billDate + vendor payment terms (app controls overdue)
-  const appDueDate = new Date(bill.billDate);
-  appDueDate.setDate(appDueDate.getDate() + (bill.vendor.paymentTermDays || 30));
-  const isOverdue = appDueDate < new Date() && remaining > 0;
-  const paidPercent = Math.min(100, (bill.paidAmount / bill.amount) * 100);
+  const remaining =
+    bill.effectiveBalance !== undefined
+      ? bill.effectiveBalance
+      : Math.max(0, bill.amount - bill.paidAmount - (bill.creditApplied || 0) - (bill.returnApplied || 0));
+  const appDueDate = new Date(bill.dueDate);
+  const isOverdue = bill.isOverdue ?? (appDueDate < new Date() && remaining > 0);
+  const settledAmount = bill.paidAmount + (bill.creditApplied || 0) + (bill.returnApplied || 0);
+  const paidPercent = bill.amount > 0 ? Math.min(100, (settledAmount / bill.amount) * 100) : 100;
 
   const whatsappLink = bill.vendor.whatsappNumber
     ? `https://wa.me/91${bill.vendor.whatsappNumber.replace(/\D/g, "").slice(-10)}?text=${encodeURIComponent(
@@ -105,8 +123,8 @@ export default function BillDetailPage({ params }: { params: Promise<{ id: strin
   return (
     <div className="space-y-4">
       <WorkbenchHeader
-        backHref="/bills"
-        backLabel="Vendor Bills"
+        backHref={backHref}
+        backLabel={backLabel}
         eyebrow={bill.vendor.name}
         title={<span className="tabular-nums">{bill.billNo}</span>}
         badge={

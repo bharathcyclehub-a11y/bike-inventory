@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { createLogger } from "@/lib/logger";
+import { isStagingOrNonProductionRuntime } from "./safety-guard";
 
 const log = createLogger("integrations:petpooja");
 
@@ -114,6 +115,10 @@ export async function refreshPetpoojaJwt(
   force = false
 ): Promise<{ token: string; session: PetpoojaSessionConfig }> {
   const session = await getPetpoojaSessionConfig();
+  if (isStagingOrNonProductionRuntime()) {
+    log.debug("Petpooja mock mode active in non-production runtime");
+    return { token: "MOCK-PETPOOJA-STAGING-TOKEN", session };
+  }
   const now = Date.now();
 
   if (
@@ -215,6 +220,9 @@ export async function callPetpoojaAws<T = unknown>(
   path: string,
   extraBody: Record<string, unknown> = {}
 ): Promise<T> {
+  if (isStagingOrNonProductionRuntime()) {
+    return { status: 1, statusCode: 200, mock: true, message: `Staging mock for ${path}`, data: [] } as unknown as T;
+  }
   const { token, session } = await refreshPetpoojaJwt(false);
   const doCall = async (jwt: string) => {
     const res = await fetch(`https://attendanceinfo.petpooja.com${path}`, {
@@ -250,6 +258,9 @@ export async function callPetpoojaNode<T = unknown>(
   path: string,
   bodyObj: Record<string, unknown> = {}
 ): Promise<T> {
+  if (isStagingOrNonProductionRuntime()) {
+    return { status: 1, statusCode: 200, mock: true, message: `Staging mock for ${path}`, data: [] } as unknown as T;
+  }
   const { token } = await refreshPetpoojaJwt(false);
   const doCall = async (jwt: string) => {
     const res = await fetch(`https://payroll.petpooja.com/api${path}`, {

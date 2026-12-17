@@ -97,6 +97,22 @@ export const ENDPOINTS = {
     owner: "listCustomerPayments / listAllCustomerPayments",
     purpose: "Payments received, for receivables reconciliation",
   },
+  "vendorpayments.list": {
+    key: "vendorpayments.list",
+    method: "GET",
+    path: "/vendorpayments?page&per_page&date_start&date_end",
+    providers: BOOKS_ONLY,
+    owner: "BooksClient.listVendorPayments",
+    purpose: "Pull vendor payments for safe incremental payables synchronization",
+  },
+  "vendorcredits.list": {
+    key: "vendorcredits.list",
+    method: "GET",
+    path: "/vendorcredits?page&per_page&date_start&date_end",
+    providers: BOOKS_ONLY,
+    owner: "BooksClient.listVendorCredits",
+    purpose: "Pull vendor credit notes for safe incremental payables synchronization",
+  },
 
   // ── Zoho Books only (books.ts) ────────────────────────────────────────────
   "accounts.list": {
