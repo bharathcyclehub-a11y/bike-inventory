@@ -148,6 +148,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       log.warn("resume refused", { taskId: id, reason: "not on hold", status: task.status });
       return errorResponse(`${task.unit.unitCode} is not on hold`, 409);
     }
+    // Holds no longer block new starts, so the mechanic may be building something else now.
+    if (task.assignedToId) {
+      const running = await prisma.assemblyTask.findFirst({
+        where: { assignedToId: task.assignedToId, status: "IN_PROGRESS", id: { not: id } },
+        include: { unit: { select: { unitCode: true } } },
+      });
+      if (running) {
+        return errorResponse(
+          `Finish or hold ${running.unit.unitCode} first — only one build can be in progress at a time.`,
+          409
+        );
+      }
+    }
     const addSeconds = task.holdStartedAt
       ? Math.max(0, Math.round((Date.now() - new Date(task.holdStartedAt).getTime()) / 1000))
       : 0;

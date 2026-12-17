@@ -85,11 +85,12 @@ export async function POST(req: NextRequest) {
 
     const unit = resolved.unit;
 
-    // Check if this mechanic already has an active build FIRST (so scanning their active unit completes/opens it cleanly)
+    // Only a RUNNING build (IN_PROGRESS) occupies the mechanic's bench. An ON_HOLD job is parked:
+    // it must never stop the mechanic from starting another urgent box.
     const activeMine = await prisma.assemblyTask.findFirst({
       where: {
         assignedToId: user.id,
-        status: { in: ["IN_PROGRESS", "ON_HOLD"] },
+        status: "IN_PROGRESS",
       },
       include: { unit: { select: { unitCode: true } } },
     });
@@ -138,6 +139,12 @@ export async function POST(req: NextRequest) {
     });
 
     if (existingOpenTask && (existingOpenTask.status === "IN_PROGRESS" || existingOpenTask.status === "ON_HOLD")) {
+      if (existingOpenTask.status === "ON_HOLD" && existingOpenTask.assignedToId === user.id) {
+        return errorResponse(
+          `Cycle ${unit.unitCode} is on hold in your queue. Tap Resume on it in My Work to continue building it.`,
+          409
+        );
+      }
       return errorResponse(
         `Cycle ${unit.unitCode} (${unit.product.name}) is already ${
           existingOpenTask.status === "ON_HOLD" ? "on hold" : "in progress"

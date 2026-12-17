@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { Loader2, PauseCircle, Pencil, Search, TriangleAlert, X } from "lucide-react";
+import { Ban, CheckCircle2, Loader2, PauseCircle, Pencil, Search, TriangleAlert, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,6 +10,7 @@ import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
 import { usePermissions } from "@/lib/use-permissions";
 import { HoldIssueChip, LevelChip, StarChip } from "./chips";
+import { CancelAssemblyDialog } from "./cancel-assembly-dialog";
 import { HOLD_ISSUE_LABEL, type AssemblyTask, type Mechanic, type ServiceAssemblyLogRef } from "./types";
 
 const log = createLogger("assembly:tasks-tab");
@@ -67,6 +68,29 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
   const [reassignTarget, setReassignTarget] = useState<string>("TEAM");
   const [taskBusyId, setTaskBusyId] = useState<string | null>(null);
   const [taskActionError, setTaskActionError] = useState("");
+  const [cancelTarget, setCancelTarget] = useState<AssemblyTask | null>(null);
+  const [cancelNotice, setCancelNotice] = useState("");
+
+  function handleCancelled(message: string) {
+    setCancelTarget(null);
+    setCancelNotice(message);
+    setTimeout(() => setCancelNotice(""), 9000);
+    onChanged();
+  }
+
+  const cancelDialog = cancelTarget ? (
+    <CancelAssemblyDialog task={cancelTarget} onClose={() => setCancelTarget(null)} onCancelled={handleCancelled} />
+  ) : null;
+
+  const cancelBanner = cancelNotice ? (
+    <div
+      role="status"
+      className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800"
+    >
+      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+      <span>{cancelNotice}</span>
+    </div>
+  ) : null;
 
   async function handleReassignTask(taskId: string) {
     setTaskBusyId(taskId);
@@ -86,22 +110,6 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
       return;
     }
     setReassigningTaskId(null);
-    onChanged();
-  }
-
-  async function handleCancelTask(task: AssemblyTask) {
-    if (!confirm(`Cancel unstarted task for ${task.unit.unitCode}?`)) return;
-    setTaskBusyId(task.id);
-    setTaskActionError("");
-    const { error: failed } = await apiTry(`/api/assembly/tasks/${task.id}`, {
-      method: "PATCH",
-      json: { action: "CANCEL" },
-    });
-    setTaskBusyId(null);
-    if (failed) {
-      setTaskActionError(failed);
-      return;
-    }
     onChanged();
   }
 
@@ -143,6 +151,8 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
   if (mode === "on-hold") {
     return (
       <div role="tabpanel" className="space-y-3">
+        {cancelDialog}
+        {cancelBanner}
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
           <Input
@@ -177,7 +187,13 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
         ) : (
           <ul className="space-y-2.5">
             {held.map((t) => (
-              <HeldBuildRow key={t.id} task={t} mayRaiseVendorIssue={mayRaiseVendorIssue} onChanged={onChanged} />
+              <HeldBuildRow
+                key={t.id}
+                task={t}
+                mayRaiseVendorIssue={mayRaiseVendorIssue}
+                onChanged={onChanged}
+                onCancel={() => setCancelTarget(t)}
+              />
             ))}
           </ul>
         )}
@@ -187,6 +203,8 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
 
   return (
     <div role="tabpanel" className="space-y-3">
+      {cancelDialog}
+      {cancelBanner}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
@@ -341,12 +359,23 @@ export function TasksTab({ mode, tasks, mechanics, loading, onChanged }: TasksTa
                         <button
                           type="button"
                           disabled={taskBusyId === task.id}
-                          onClick={() => void handleCancelTask(task)}
-                          className="min-h-[34px] rounded-lg border border-red-200 bg-white px-2.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                          onClick={() => setCancelTarget(task)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
                         >
-                          Cancel
+                          <Ban className="h-3 w-3" aria-hidden="true" />
+                          Cancel Assembly
                         </button>
                       </>
+                    )}
+                    {task.status === "IN_PROGRESS" && (
+                      <button
+                        type="button"
+                        onClick={() => setCancelTarget(task)}
+                        className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                      >
+                        <Ban className="h-3 w-3" aria-hidden="true" />
+                        Cancel Assembly
+                      </button>
                     )}
                   </div>
                 </div>
@@ -401,10 +430,12 @@ function HeldBuildRow({
   task,
   mayRaiseVendorIssue,
   onChanged,
+  onCancel,
 }: {
   task: AssemblyTask;
   mayRaiseVendorIssue: boolean;
   onChanged: () => void;
+  onCancel: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [note, setNote] = useState(task.holdNote ?? "");
@@ -508,6 +539,16 @@ function HeldBuildRow({
             <Button size="sm" variant="outline" type="button" onClick={() => setEditing(true)} className="min-h-[44px] gap-1 rounded-xl text-xs">
               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               {task.holdNote ? "Edit note" : "Add note"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              type="button"
+              onClick={onCancel}
+              className="min-h-[44px] gap-1 rounded-xl border-red-200 text-xs font-semibold text-red-600 hover:bg-red-50"
+            >
+              <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+              Cancel Assembly
             </Button>
             {task.holdIssue === "CYCLE" && mayRaiseVendorIssue && (
               <Link

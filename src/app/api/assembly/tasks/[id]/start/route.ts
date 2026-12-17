@@ -68,18 +68,18 @@ export async function POST(
       return errorResponse(matchCheck.reason, 400);
     }
 
-    // One active job per mechanic (IN_PROGRESS or ON_HOLD)
+    // One RUNNING job per mechanic. An ON_HOLD job is parked and never blocks a new start.
     const activeOther = await prisma.assemblyTask.findFirst({
       where: {
         assignedToId: user.id,
-        status: { in: ["IN_PROGRESS", "ON_HOLD"] },
+        status: "IN_PROGRESS",
         id: { not: id },
       },
       include: { unit: { select: { unitCode: true } } },
     });
     if (activeOther) {
       return errorResponse(
-        `You already have an active job (${activeOther.unit.unitCode}). Complete or release it before starting another.`,
+        `You already have an active job (${activeOther.unit.unitCode}). Complete it or put it on hold before starting another.`,
         409
       );
     }

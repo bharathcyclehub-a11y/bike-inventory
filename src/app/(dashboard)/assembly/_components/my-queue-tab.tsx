@@ -34,7 +34,10 @@ interface MyQueueTabProps {
 
 /** My Build Queue — the mechanic's screen: the active build with Start / Hold / Finish. */
 export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabProps) {
-  const activeTask = tasks.find((t) => t.status === "IN_PROGRESS" || t.status === "ON_HOLD") ?? null;
+  // Only a RUNNING build is the "current active build". A held job is parked and listed
+  // separately, so it never stops the mechanic from scanning and starting another box.
+  const activeTask = tasks.find((t) => t.status === "IN_PROGRESS") ?? null;
+  const heldTasks = tasks.filter((t) => t.status === "ON_HOLD");
   const todayIst = toISTDateString(new Date());
   const pendingTasks = tasks.filter((t) => t.status === "PENDING");
   const completedTasks = tasks.filter(
@@ -192,17 +195,19 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
     setFocusTrigger((n) => n + 1);
   }
 
-  async function handleResume() {
-    if (!activeTask) return;
+  async function handleResume(taskId?: string) {
+    const targetId = taskId ?? activeTask?.id;
+    if (!targetId) return;
     setBusy(true);
-    const { error, status } = await apiTry(`/api/assembly/tasks/${activeTask.id}/hold`, {
+    setScanError("");
+    const { error, status } = await apiTry(`/api/assembly/tasks/${targetId}/hold`, {
       method: "POST",
       json: { action: "RESUME" },
     });
     setBusy(false);
     if (error) {
-      log.error("resume failed", { taskId: activeTask.id, status });
-      alert(error);
+      log.error("resume failed", { taskId: targetId, status });
+      setScanError(error);
       return;
     }
     onChanged();
@@ -387,7 +392,7 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
             <div className="grid grid-cols-2 gap-3 pt-1">
               {activeTask.status === "ON_HOLD" ? (
                 <Button
-                  onClick={handleResume}
+                  onClick={() => void handleResume()}
                   disabled={busy}
                   className="h-12 gap-2 bg-emerald-600 text-sm font-bold text-white shadow-sm hover:bg-emerald-700"
                 >
@@ -430,6 +435,41 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
               ? "Scan any urgent box barcode above to start immediately, or pick from your assigned queue below."
               : "Scan any box barcode above to start building immediately."}
           </p>
+        </div>
+      )}
+
+      {heldTasks.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-xs font-bold uppercase text-slate-600">On Hold ({heldTasks.length})</div>
+          {heldTasks.map((t) => (
+            <div
+              key={t.id}
+              className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50/50 p-3"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-xs font-bold text-slate-900">{t.unit.unitCode}</span>
+                  <HoldIssueChip issue={t.holdIssue} legacyReason={t.holdReason} />
+                </div>
+                <div className="mt-0.5 truncate text-xs font-semibold text-slate-800">{t.unit.product.name}</div>
+                {activeTask && (
+                  <p className="mt-0.5 text-[11px] text-amber-800">
+                    Finish or hold {activeTask.unit.unitCode} to resume this one.
+                  </p>
+                )}
+              </div>
+              <Button
+                type="button"
+                onClick={() => void handleResume(t.id)}
+                disabled={busy || activeTask !== null}
+                size="sm"
+                className="min-h-[44px] shrink-0 gap-1 bg-emerald-600 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                Resume
+              </Button>
+            </div>
+          ))}
         </div>
       )}
 
