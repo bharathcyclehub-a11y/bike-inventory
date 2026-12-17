@@ -220,6 +220,39 @@ export function buildMockIntegrationResponse(
   const stamp = Date.now().toString(36).toUpperCase();
   const upperMethod = method.toUpperCase();
 
+  if (endpoint.startsWith("/bills/")) {
+    const billId = endpoint.split("/")[2]?.split("?")[0] || "MOCK-BILL-1";
+    return {
+      code: 0,
+      mock: true,
+      bill: {
+        bill_id: billId,
+        bill_number: billId === "MOCK-ZB-101" ? "MOCK-EM-2627-101" : "MOCK-HC-2627-202",
+        vendor_name: billId === "MOCK-ZB-101" ? "EMotorad Mobility Pvt Ltd" : "Hero Cycles Ltd (Ludhiana)",
+        vendor_id: billId === "MOCK-ZB-101" ? "MOCK-VND-EMOT" : "MOCK-VND-HERO",
+        gst_no: billId === "MOCK-ZB-101" ? "29AAECI3441A1ZZ" : "03AAACH4073P1ZH",
+        date: "2026-12-01",
+        due_date: "2026-12-15",
+        sub_total: 100000,
+        tax_total: 12000,
+        total: 112000,
+        balance: 112000,
+        status: "overdue",
+        line_items: [
+          {
+            item_id: "MOCK-ITEM-1",
+            name: "26T Geared Bicycle (12% GST) + Helmet (18% GST Mixed)",
+            sku: "MOCK-SKU-01",
+            quantity: 10,
+            rate: 10000,
+            item_total: 100000,
+            tax_percentage: 12,
+          },
+        ],
+      },
+    };
+  }
+
   if (endpoint.startsWith("/bills")) {
     if (upperMethod === "POST") {
       const billNo = String(body?.bill_number || `MOCK-${stamp}`);
@@ -234,7 +267,82 @@ export function buildMockIntegrationResponse(
         },
       };
     }
-    return { code: 0, mock: true, bills: [], page_context: { has_more_page: false } };
+    return {
+      code: 0,
+      mock: true,
+      bills: [
+        {
+          bill_id: "MOCK-ZB-101",
+          bill_number: "MOCK-EM-2627-101",
+          vendor_name: "EMotorad Mobility Pvt Ltd",
+          vendor_id: "MOCK-VND-EMOT",
+          date: "2026-12-01",
+          due_date: "2026-12-15",
+          sub_total: 100000,
+          tax_total: 12000,
+          total: 112000,
+          balance: 112000,
+          status: "overdue",
+        },
+        {
+          bill_id: "MOCK-ZB-202",
+          bill_number: "MOCK-HC-2627-202",
+          vendor_name: "Hero Cycles Ltd (Ludhiana)",
+          vendor_id: "MOCK-VND-HERO",
+          date: "2026-12-05",
+          due_date: "2027-01-04",
+          sub_total: 50000,
+          tax_total: 6000,
+          total: 56000,
+          balance: 36000,
+          status: "partially_paid",
+        },
+      ],
+      page_context: { has_more_page: false },
+    };
+  }
+
+  if (endpoint.startsWith("/vendorpayments")) {
+    return {
+      code: 0,
+      mock: true,
+      vendorpayments: [
+        {
+          payment_id: "MOCK-ZPAY-901",
+          payment_number: "VP-MOCK-901",
+          vendor_id: "MOCK-VND-HERO",
+          vendor_name: "Hero Cycles Ltd (Ludhiana)",
+          date: "2026-12-10",
+          payment_mode: "Bank Transfer",
+          reference_number: "UTR-MOCK-HERO-20000",
+          amount: 20000,
+          unused_amount: 0,
+          bills: [{ bill_id: "MOCK-ZB-202", bill_number: "MOCK-HC-2627-202", amount_applied: 20000 }],
+        },
+      ],
+      page_context: { has_more_page: false },
+    };
+  }
+
+  if (endpoint.startsWith("/vendorcredits")) {
+    return {
+      code: 0,
+      mock: true,
+      vendor_credits: [
+        {
+          vendor_credit_id: "MOCK-ZCN-301",
+          vendor_credit_number: "VCN-MOCK-301",
+          vendor_id: "MOCK-VND-EMOT",
+          vendor_name: "EMotorad Mobility Pvt Ltd",
+          date: "2026-12-12",
+          total: 5600,
+          balance: 5600,
+          status: "open",
+          reference_number: "MOCK-EM-2627-101",
+        },
+      ],
+      page_context: { has_more_page: false },
+    };
   }
 
   if (endpoint.startsWith("/contacts")) {

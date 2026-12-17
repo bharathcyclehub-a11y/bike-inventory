@@ -559,55 +559,85 @@ export const MODULE_CATALOG: ModuleSeed[] = [
 
   // ── Accounts ──────────────────────────────────────────────────────────────
   {
-    // The accounts hub at /accounts — six screens and ~2,500 lines that shipped WITHOUT a
-    // module row. The sidebar renders getAccess().modules, so a screen with no module can
-    // never appear there: /accounts was reachable only through two <Link>s on the home
-    // dashboard, and it borrowed `bills.view` for its permission because it had none of
-    // its own. This entry is what puts it in the sidebar.
-    //
-    // `view` only, deliberately. This is a read-only roll-up — every action it links to
-    // (record a payment, upload a statement, settle a day) lives on another screen and is
-    // gated by that screen's own module. Granting someone the hub should not grant them
-    // the writes underneath it.
     key: "accounts",
     label: "Accounts",
-    description: "Accounts hub — payables, receivables, settlement and vendor ledger",
+    description: "Accounts hub — verified payables, receivables, advances, bank reconciliation and ledger status",
     icon: "Calculator",
     route: "/accounts",
     group: "Accounts",
-    // Ahead of bills (300) so the hub heads its own section rather than trailing it.
     sortOrder: 290,
     actions: ["view"],
   },
   {
-    // ── route: null is DELIBERATE — hidden from the sidebar, NOT removed ──────
-    //
-    // All three navigation surfaces render getAccess().modules and skip an entry that has
-    // no route and no children (app-sidebar.tsx, bottom-nav.tsx, desktop/sidebar.tsx), so
-    // nulling the route takes Bills & Payments out of the navigation while leaving every
-    // permission it grants intact.
-    //
-    // Deleting the module instead would delete its permissions, and userCan answers
-    // `undefined === true` -> FALSE FOR EVERYONE, ADMIN INCLUDED. `bills` is checked by 20
-    // files — the Zoho bill pull, settlement, inbound receiving, the vendor detail screen
-    // and the accounts hub, not just /bills — so removing it would 403 the whole accounting
-    // import chain.
-    //
-    // /bills stays reachable by URL and from its card on the home dashboard, and it is
-    // still grantable on /team/permissions. Put "/bills" back here to restore the sidebar
-    // entry; that is the entire change.
+    key: "payables",
+    label: "Payables",
+    description: "Accounts payable summary, vendor ageing, advances, unallocated payments and reconciliation",
+    icon: "IndianRupee",
+    route: "/accounts/payables",
+    group: "Accounts",
+    sortOrder: 293,
+    actions: ["view"],
+    inheritGrantsFrom: { view: ["bills.view", "accounts.view"] },
+  },
+  {
+    key: "receivables",
+    label: "Receivables",
+    description: "Customer receivables, ageing buckets and Zoho invoice sync",
+    icon: "HandCoins",
+    route: "/receivables",
+    group: "Accounts",
+    sortOrder: 295,
+    actions: ["view", "create", "edit", "delete", "fetch"],
+    inheritGrantsFrom: {
+      view: ["customers.view", "accounts.view"],
+      create: ["customers.create"],
+      edit: ["customers.edit"],
+      delete: ["customers.delete"],
+      fetch: ["customers.fetch"],
+    },
+  },
+  {
+    key: "vendor_ledgers",
+    label: "Vendor Ledgers",
+    description: "Vendor running ledgers, bulk ledger import, balance tie-out and statement reconciliation",
+    icon: "BookOpen",
+    route: "/accounts/vendor-ledger",
+    group: "Accounts",
+    sortOrder: 298,
+    actions: ["view", "create", "edit", "approve"],
+    inheritGrantsFrom: {
+      view: ["vendors.view", "bills.view"],
+      create: ["vendors.create", "bills.create"],
+      edit: ["vendors.edit", "bills.edit"],
+      approve: ["bills.approve"],
+    },
+  },
+  {
     key: "bills",
-    label: "Bills & Payments",
-    description: "Vendor bills, payments, credits and bank statements",
+    label: "Purchase Bills",
+    description: "Vendor purchase bills, payment allocations, advances, credits and returns",
     icon: "FileText",
-    route: null,
+    route: "/bills",
     group: "Accounts",
     sortOrder: 300,
-    // `fetch` (plan 1410-per-module-fetch-permissions): the Zoho bill pull on /bills — fetch
-    // AND import, one tick. Copied once from the two grants that gated the pull and the import
-    // before (R3).
     actions: ["view", "create", "edit", "delete", "approve", "fetch"],
-    inheritGrantsFrom: { fetch: ["zoho.fetch", "zoho.approve"] }, // R3: copied once, on creation
+    inheritGrantsFrom: { fetch: ["zoho.fetch", "zoho.approve"] },
+  },
+  {
+    key: "bank_reconciliation",
+    label: "Bank Reconciliation",
+    description: "Bank statement upload, deterministic UTR/invoice matching, payment allocation and reversal",
+    icon: "Landmark",
+    route: "/accounts/bank-upload",
+    group: "Accounts",
+    sortOrder: 305,
+    actions: ["view", "create", "edit", "approve"],
+    inheritGrantsFrom: {
+      view: ["bills.view"],
+      create: ["bills.create"],
+      edit: ["bills.edit"],
+      approve: ["bills.approve"],
+    },
   },
   {
     // Back in the sidebar since 9 Sep 2026 (plan 0909-expense-multi-entry-flow, R1): the
@@ -712,19 +742,29 @@ export const MODULE_CATALOG: ModuleSeed[] = [
     group: "Accounts",
     sortOrder: 340,
     actions: ["view", "create", "edit", "delete"],
-    assignable: false,
+    assignable: true,
+    inheritGrantsFrom: {
+      view: ["vendors.view"],
+      create: ["vendors.create", "bills.create"],
+      edit: ["vendors.edit", "bills.edit"],
+    },
   },
   {
     key: "brand_ledger_gaps",
     label: "Ledger Claims",
     description: "Promised discounts and credits not yet received — the chase register",
     icon: "AlertCircle",
-    route: null, // lives inside a vendor's ledger, not as a standalone page
+    route: null,
     group: "Accounts",
     sortOrder: 350,
-    // `approve` = authority to mark a claim resolved or dropped, which is a financial call.
     actions: ["view", "create", "edit", "delete", "approve"],
-    assignable: false,
+    assignable: true,
+    inheritGrantsFrom: {
+      view: ["vendors.view"],
+      create: ["bills.create"],
+      edit: ["bills.edit"],
+      approve: ["bills.approve"],
+    },
   },
 
   // ── Insights ──────────────────────────────────────────────────────────────
@@ -1161,26 +1201,32 @@ export interface RoleSeed {
 }
 
 export const ROLE_CATALOG: RoleSeed[] = [
-  // EMPTY BY DECISION — owner, 8 Sep 2026: "I don't want any default roles in the RBAC,
-  // remove the default roles except for admin."
-  //
-  // Seven roles used to live here (SERVICE_MECHANIC, SERVICE_SUPERVISOR, SERVICE_STAFF,
-  // SERVICE_BILLING, SERVICE_MANAGER, SERVICE_VIEWER, STAFF_LMS_ADMIN). They are in git
-  // history if the grant sets are ever wanted as a reference.
-  //
-  // ADMIN is NOT here and never was: seed-rbac.ts creates it directly (ADMIN_ROLE_KEY) with
-  // isSystem: true and every permission, because the first login needs a role that already
-  // holds everything. It is unaffected by this list being empty.
-  //
-  // WHAT THIS DOES AND DOES NOT DO. The seeder only CREATES a role that does not exist —
-  // it never updates and never deletes one (unlike modules and permissions, which it prunes
-  // with deleteMany/notIn). So emptying this list means a FRESH database gets ADMIN alone.
-  // It does NOT remove roles from a database that already has them; those are deleted by
-  // hand, and only once no User references them — User.roleId is required with the default
-  // Restrict, so the delete is refused rather than orphaning anyone.
-  //
-  // Roles are created at runtime from /team/permissions. That is the point: a role is data
-  // an admin defines, not a constant a developer ships.
+  {
+    key: "FINANCE_ACCOUNTS",
+    name: "Finance & Accounts",
+    description:
+      "Proposed dedicated Finance & Accounts role: accounts dashboard, payables, receivables, vendor ledgers, purchase bills, purchase orders, bank reconciliation, expenses, GST, and attendance & payroll — with zero unrelated workshop or floor operational clutter.",
+    hierarchyLevel: 2,
+    grants: {
+      accounts: ["view"],
+      payables: ["view"],
+      receivables: ["view", "create", "edit", "fetch"],
+      vendor_ledgers: ["view", "create", "edit", "approve"],
+      vendors: ["view", "create", "edit", "fetch"],
+      brand_ledger: ["view", "create", "edit"],
+      brand_ledger_gaps: ["view", "create", "edit", "approve"],
+      bills: ["view", "create", "edit", "approve", "fetch"],
+      purchase_orders: ["view", "create", "edit", "approve"],
+      bank_reconciliation: ["view", "create", "edit", "approve"],
+      expenses: ["view", "create", "edit", "delete", "approve"],
+      pos: ["view", "create", "edit", "approve", "fetch"],
+      gst_reconciliation: ["view", "create", "edit", "approve", "fetch"],
+      attendance_payroll: ["view", "create", "edit", "approve", "fetch"],
+      cost_price: ["view"],
+      reports: ["view"],
+      customers: ["view", "create", "edit", "fetch"],
+    },
+  },
 ];
 
 /** Flattened (role, permission-key) pairs for seeding. */

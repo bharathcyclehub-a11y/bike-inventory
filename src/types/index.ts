@@ -177,7 +177,7 @@ export interface OutwardFormInput {
 }
 
 export type POStatus = "DRAFT" | "PENDING_APPROVAL" | "APPROVED" | "SENT_TO_VENDOR" | "INVOICED" | "PARTIALLY_RECEIVED" | "RECEIVED" | "CANCELLED";
-export type BillStatus = "PENDING" | "PARTIALLY_PAID" | "PAID" | "OVERDUE" | "DISPUTED";
+export type BillStatus = "PENDING" | "PARTIALLY_PAID" | "PAID" | "OVERDUE" | "DISPUTED" | "VOID";
 export type PaymentMode = "CASH" | "CHEQUE" | "NEFT" | "RTGS" | "UPI" | "CREDIT_ADJUSTMENT";
 export type ExpenseCategory = "DELIVERY" | "TRANSPORT" | "SHOP_MAINTENANCE" | "UTILITIES" | "SALARY_ADVANCE" | "FOOD_TEA" | "STATIONERY" | "MISCELLANEOUS";
 

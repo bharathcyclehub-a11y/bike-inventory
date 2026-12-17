@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireAuth, AuthError } from "@/lib/auth-helpers";
+import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { errorResponse, successResponse } from "@/lib/api-utils";
 import { createLogger } from "@/lib/logger";
 import type { ExpenseCategory } from "@/types";
@@ -96,10 +97,12 @@ const QUICK_PRESETS: MinedQuickPreset[] = [
 
 export async function GET(_request: NextRequest) {
   try {
-    await requireAuth();
+    const user = await requireFeature("expenses", "view");
+    const storeIds = scopedStoreIds(getUserSiteScope(user));
 
     const [expenses, bankDebitsCount] = await Promise.all([
       prisma.expense.findMany({
+        where: storeIds.length > 0 ? { storeId: { in: storeIds } } : undefined,
         take: 1000,
         orderBy: { date: "desc" },
         select: {

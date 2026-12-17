@@ -86,12 +86,8 @@ export async function GET() {
   try {
     const user = await requireAuth();
 
-    // Money section: admin-only. The client requirement (Oct 2026) is that Payable, Receivable,
-    // Overdue Bills and Stock Value are never shown to non-admin roles, regardless of what
-    // grants their role holds. `getAccess` is React-cache()d per request, so this is the SAME
-    // database read that backs the userCan calls below — zero extra queries.
-    const access = await getAccess(user.id);
-    const isAdmin = access.roleKey === "ADMIN";
+    // RBAC-driven financial visibility (CLAUDE.md Rule #1: never compare roleKey === "ADMIN").
+    await getAccess(user.id);
     const scope = getUserSiteScope(user);
     const stores = scopedStoreIds(scope);
 
@@ -128,9 +124,9 @@ export async function GET() {
 
     // One `getAccess` read backs all of these — it is React-`cache`d per request.
     const [
-      ,                 // accounts.view — superseded by isAdmin for the money section
+      canAccountsView,
       canStock,
-      ,                 // reports.view — superseded by isAdmin for the money section
+      canCostPriceView,
       canInbound,
       canAssemblyView,
       canAssemblyApprove,
@@ -139,10 +135,12 @@ export async function GET() {
       canAudit,
       canDeliveries,
       canInboundApprove,
+      canBillsView,
+      canReceivablesView,
     ] = await Promise.all([
       userCan(user.id, "accounts", "view"),
       userCan(user.id, "stock", "view"),
-      userCan(user.id, "reports", "view"),
+      userCan(user.id, "cost_price", "view"),
       userCan(user.id, "inbound", "view"),
       userCan(user.id, "assembly", "view"),
       userCan(user.id, "assembly", "approve"),
@@ -151,7 +149,12 @@ export async function GET() {
       userCan(user.id, "stock_audit", "view"),
       userCan(user.id, "deliveries", "view"),
       userCan(user.id, "inbound", "approve"),
+      userCan(user.id, "bills", "view"),
+      userCan(user.id, "receivables", "view"),
     ]);
+    const canSeePayableKpis = canAccountsView || canBillsView;
+    const canSeeReceivableKpis = canAccountsView || canReceivablesView;
+    const canSeeStockValuation = canStock && canCostPriceView;
 
     // Stock value is NOT read from `api/dashboard/stats`: that route is gated on `reorder.view`,
     // which is a purchasing grant and has nothing to do with being allowed to see what the shop
@@ -189,19 +192,17 @@ export async function GET() {
       inboundReceivedToday,
       conditionRows,
     ] = await Promise.all([
-      // ── Money ────────────────────────────────────────────────────────────────────────
-      // All money queries are admin-only (Oct 2026: financial KPIs restricted to ADMIN role).
+      // ── Money (shared canonical payables-engine + RBAC permission checks) ───────────
       when(
-        isAdmin,
-        () =>
-          prisma.vendorBill.aggregate({
-            where: { status: { in: BILL_PENDING } },
-            _sum: { amount: true, paidAmount: true },
-          }),
+        canSeePayableKpis,
+        async () => {
+          const { computePayablesSnapshot } = await import("@/lib/accounts/payables-engine");
+          return computePayablesSnapshot(prisma);
+        },
         null
       ),
       when(
-        isAdmin,
+        canSeeReceivableKpis,
         () =>
           prisma.customerInvoice.aggregate({
             where: { status: { in: INVOICE_PENDING } },
@@ -209,16 +210,9 @@ export async function GET() {
           }),
         null
       ),
+      Promise.resolve(0),
       when(
-        isAdmin,
-        () =>
-          prisma.vendorBill.count({
-            where: { dueDate: { lt: new Date(now) }, status: { in: BILL_PENDING } },
-          }),
-        0
-      ),
-      when(
-        isAdmin,
+        canSeeStockValuation,
         () =>
           prisma.$queryRaw<[{ stock_value: number }]>`
             SELECT COALESCE(SUM("currentStock" * "costPrice"), 0)::float AS stock_value
@@ -415,34 +409,58 @@ export async function GET() {
 
     const sections: OverviewSection[] = [];
 
-    // ── Money ──────────────────────────────────────────────────────────────────────────
-    // Oct 2026: money cards (Payable, Receivable, Overdue Bills, Stock Value) are admin-only.
-    // The client requirement is that no non-admin role ever sees financial KPIs on the home
-    // screen, regardless of what grants their role holds. `isAdmin` is the single gate.
+    // ── Money (never displays unverified balance as confirmed payable!) ────────────────
     const moneyCards: OverviewCard[] = [];
-    if (isAdmin) {
-      const payable = (payableAgg?._sum.amount ?? 0) - (payableAgg?._sum.paidAmount ?? 0);
-      const receivable = (receivableAgg?._sum.amount ?? 0) - (receivableAgg?._sum.paidAmount ?? 0);
+    if (canSeePayableKpis && payableAgg) {
       moneyCards.push(
-        { key: "payable", label: "Payable", value: payable, format: "inr", href: "/accounts", tone: "neutral" },
-        { key: "receivable", label: "Receivable", value: receivable, format: "inr", href: "/receivables", tone: "neutral" },
+        {
+          key: "payable",
+          label: payableAgg.reconciliationPending
+            ? "Verified payable (Recon pending)"
+            : "Verified payable",
+          value: payableAgg.verifiedOutstanding,
+          format: "inr",
+          href: "/accounts",
+          tone: payableAgg.reconciliationPending ? "warn" : "neutral",
+        },
+        {
+          key: "unreconciledPayable",
+          label: "Unreconciled payable",
+          value: payableAgg.unreconciledTotal,
+          format: "inr",
+          href: "/accounts/payables",
+          tone: payableAgg.unreconciledTotal > 0 ? "warn" : "good",
+        },
         {
           key: "overdueBills",
           label: "Overdue bills",
-          value: overdueBills,
+          value: payableAgg.overdueBillsCount,
           format: "count",
-          href: "/bills",
-          tone: overdueBills > 0 ? "warn" : "good",
-        },
-        {
-          key: "stockValue",
-          label: "Stock value",
-          value: stockValueRows[0]?.stock_value ?? 0,
-          format: "inr",
-          href: "/stock",
-          tone: "neutral",
+          href: "/bills?status=OVERDUE",
+          tone: payableAgg.overdueBillsCount > 0 ? "warn" : "good",
         }
       );
+    }
+    if (canSeeReceivableKpis && receivableAgg) {
+      const receivable = (receivableAgg?._sum.amount ?? 0) - (receivableAgg?._sum.paidAmount ?? 0);
+      moneyCards.push({
+        key: "receivable",
+        label: "Receivable",
+        value: receivable,
+        format: "inr",
+        href: "/receivables",
+        tone: "neutral",
+      });
+    }
+    if (canSeeStockValuation) {
+      moneyCards.push({
+        key: "stockValue",
+        label: "Stock value",
+        value: stockValueRows[0]?.stock_value ?? 0,
+        format: "inr",
+        href: "/stock",
+        tone: "neutral",
+      });
     }
     if (moneyCards.length) sections.push({ key: "money", label: "Money", cards: moneyCards });
 

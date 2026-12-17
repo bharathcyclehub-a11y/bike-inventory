@@ -159,6 +159,8 @@ function ExpensesScreen() {
   return (
     <div className="space-y-4">
       <WorkbenchHeader
+        backHref="/accounts"
+        backLabel="Accounts Hub"
         eyebrow="Store Operations"
         title="Expenses"
         subtitle={windowLabel || "Store petty cash, transport, utilities, and operational spend."}

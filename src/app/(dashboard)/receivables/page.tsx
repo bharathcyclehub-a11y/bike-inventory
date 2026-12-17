@@ -53,6 +53,28 @@ function formatCurrency(amount: number) {
 }
 
 export default function ReceivablesPage() {
+  const { canView, loading: permsLoading } = usePermissions();
+  if (permsLoading) {
+    return (
+      <div className="py-4">
+        <SkeletonList count={5} type="card" />
+      </div>
+    );
+  }
+  if (!canView("receivables") && !canView("customers")) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-sm font-semibold text-red-600">Access Denied</p>
+        <p className="text-xs text-slate-500 mt-1">
+          You do not have permission to view Accounts Receivable.
+        </p>
+      </div>
+    );
+  }
+  return <ReceivablesScreen />;
+}
+
+function ReceivablesScreen() {
   const { canFetch: canFetchCheck } = usePermissions();
   // Customers › Fetch — the tick the pull routes check for `module: "customers"` (plan
   // 1410-per-module-fetch-permissions). It imports too: the import runs on the server now (Q1),
@@ -239,6 +261,8 @@ export default function ReceivablesPage() {
   return (
     <div className="pb-24 space-y-4">
       <WorkbenchHeader
+        backHref="/accounts"
+        backLabel="Accounts Hub"
         eyebrow="Accounts Receivable"
         title="Customer Receivables"
         subtitle="Track unpaid customer invoices, Zoho POS / Books imports, and aging buckets."

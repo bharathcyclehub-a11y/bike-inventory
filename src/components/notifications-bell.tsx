@@ -25,7 +25,7 @@ export function NotificationsBell({ className = "" }: { className?: string }) {
       href="/notifications"
       aria-label={unread > 0 ? `Notifications — ${unread} unread` : "Notifications"}
       className={cn(
-        "relative inline-flex h-9 w-9 items-center justify-center rounded-lg hover:bg-slate-100 focus-ring",
+        "relative inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg hover:bg-slate-100 focus-ring",
         active && "bg-slate-100",
         className
       )}

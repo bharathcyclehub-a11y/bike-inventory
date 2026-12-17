@@ -467,6 +467,8 @@ export const vendorSchema = z.object({
   cdTermsDays: z.number().int().min(0).optional(),
   cdPercentage: z.number().min(0).max(100).optional(),
   openingBalance: z.number().min(0).optional(),
+  openingBalanceVerified: z.boolean().optional(),
+  openingBalanceFlag: z.string().max(300).nullable().optional(),
   isActive: z.boolean().optional(),
   notes: z.string().optional(),
 });
@@ -632,6 +634,8 @@ export const vendorBillSchema = z.object({
   billDate: z.string().min(1, "Bill date is required"),
   dueDate: z.string().optional(),
   amount: z.number().min(0.01, "Amount must be positive"),
+  billedTo: z.enum(["HUB", "CENTRE"]).optional(),
+  isVerified: z.boolean().optional(),
   notes: z.string().optional(),
 });
 
@@ -641,9 +645,12 @@ export const vendorPaymentSchema = z.object({
   billAllocations: z.array(z.object({
     billId: z.string(),
     amount: z.number().min(0.01),
+    cdDiscountAmount: z.number().min(0).optional(),
   })).optional(),
   amount: z.number().min(0.01, "Amount must be positive"),
   cdDiscountAmount: z.number().min(0).optional(),
+  isAdvance: z.boolean().optional(),
+  autoAllocateFifo: z.boolean().optional(),
   paymentMode: z.enum(["CASH", "CHEQUE", "NEFT", "RTGS", "UPI", "CREDIT_ADJUSTMENT"]),
   paymentDate: z.string().min(1, "Payment date is required"),
   referenceNo: z.string().optional(),
@@ -653,10 +660,12 @@ export const vendorPaymentSchema = z.object({
 
 export const vendorCreditSchema = z.object({
   vendorId: z.string().min(1, "Vendor is required"),
-  creditNoteNo: z.string().min(1, "Credit note number is required"),
+  docType: z.enum(["CREDIT_NOTE", "DEBIT_NOTE", "PURCHASE_RETURN"]).optional(),
+  billId: z.string().optional(),
+  creditNoteNo: z.string().min(1, "Document number is required"),
   amount: z.number().min(0.01, "Amount must be positive"),
   reason: z.string().optional(),
-  creditDate: z.string().min(1, "Credit date is required"),
+  creditDate: z.string().min(1, "Date is required"),
   notes: z.string().optional(),
 });
 

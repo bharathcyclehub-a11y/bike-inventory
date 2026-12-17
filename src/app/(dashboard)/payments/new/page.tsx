@@ -8,9 +8,10 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
 import { WorkbenchHeader } from "@/components/ui/workbench";
 import { SkeletonList } from "@/components/ui/skeleton";
+import { apiTry } from "@/lib/api-client";
 
 interface VendorOption { id: string; name: string; code: string; }
-interface BillOption { id: string; billNo: string; amount: number; paidAmount: number; vendorId: string; billDate: string; dueDate: string; }
+interface BillOption { id: string; billNo: string; amount: number; paidAmount: number; creditApplied?: number; returnApplied?: number; vendorId: string; billDate: string; dueDate: string; }
 
 const PAYMENT_MODES = ["CASH", "CHEQUE", "NEFT", "RTGS", "UPI"];
 
@@ -58,6 +59,8 @@ function NewPaymentForm() {
   const presetBillId = searchParams.get("billId") || "";
   const presetVendorId = searchParams.get("vendorId") || "";
   const beneficiaryParam = searchParams.get("beneficiary") || "";
+  const fromParam = searchParams.get("from");
+  const backHref = fromParam && fromParam.startsWith("/") ? fromParam : "/accounts";
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [vendors, setVendors] = useState<VendorOption[]>([]);
@@ -65,6 +68,7 @@ function NewPaymentForm() {
   const [vendorId, setVendorId] = useState(presetVendorId);
   // Multi-bill: allocations map (billId → allocated amount)
   const [billAllocations, setBillAllocations] = useState<Map<string, number>>(new Map());
+  const [isAdvance, setIsAdvance] = useState(false);
   const [amount, setAmount] = useState("");
   const [paymentMode, setPaymentMode] = useState("CASH");
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split("T")[0]);
@@ -83,48 +87,45 @@ function NewPaymentForm() {
   } | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
+  const billDueOf = (b: BillOption) =>
+    Math.max(0, Math.round((b.amount - b.paidAmount - (b.creditApplied || 0) - (b.returnApplied || 0)) * 100) / 100);
+
   // Load vendors + try to match beneficiary
   useEffect(() => {
-    fetch("/api/vendors?limit=100")
-      .then((r) => r.json())
-      .then((res) => {
-        if (res.success) {
-          setVendors(res.data);
-          // Try fuzzy match from beneficiary URL param
-          if (!presetVendorId && beneficiaryParam) {
-            const match = fuzzyMatchVendor(beneficiaryParam, res.data);
-            if (match) setVendorId(match.id);
-          }
+    apiTry<VendorOption[]>("/api/vendors?limit=500").then(({ data }) => {
+      if (data) {
+        setVendors(data);
+        if (!presetVendorId && beneficiaryParam) {
+          const match = fuzzyMatchVendor(beneficiaryParam, data);
+          if (match) setVendorId(match.id);
         }
-      })
-      .catch(() => {});
+      }
+    });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load bills when vendor changes (sorted by dueDate asc — oldest first)
   useEffect(() => {
     if (!vendorId) { setBills([]); setBillAllocations(new Map()); return; }
     Promise.all([
-      fetch(`/api/bills?vendorId=${vendorId}&status=PENDING&limit=50`).then((r) => r.json()),
-      fetch(`/api/bills?vendorId=${vendorId}&status=PARTIALLY_PAID&limit=50`).then((r) => r.json()),
+      apiTry<BillOption[]>(`/api/bills?vendorId=${vendorId}&status=PENDING&limit=200`),
+      apiTry<BillOption[]>(`/api/bills?vendorId=${vendorId}&status=PARTIALLY_PAID&limit=200`),
     ]).then(([pendingRes, partialRes]) => {
       const allBills: BillOption[] = [
-        ...(pendingRes.success ? pendingRes.data : []),
-        ...(partialRes.success ? partialRes.data : []),
+        ...(pendingRes.data || []),
+        ...(partialRes.data || []),
       ];
-      // Sort by dueDate ascending (oldest first)
       allBills.sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
       setBills(allBills);
 
-      // If preset billId, auto-select it and set amount
       if (presetBillId) {
         const bill = allBills.find((b) => b.id === presetBillId);
         if (bill) {
-          const remaining = bill.amount - bill.paidAmount;
+          const remaining = billDueOf(bill);
           setBillAllocations(new Map([[bill.id, remaining]]));
           setAmount(String(remaining));
         }
       }
-    }).catch(() => {});
+    });
   }, [vendorId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // FIFO auto-allocation: when amount changes, allocate to oldest bills first
@@ -134,7 +135,7 @@ function NewPaymentForm() {
 
     for (const bill of billList) {
       if (remaining <= 0) break;
-      const billDue = bill.amount - bill.paidAmount;
+      const billDue = billDueOf(bill);
       if (billDue <= 0) continue;
       const alloc = Math.min(remaining, billDue);
       newAllocations.set(bill.id, Math.round(alloc * 100) / 100);
@@ -147,9 +148,9 @@ function NewPaymentForm() {
   const handleAmountChange = (val: string) => {
     setAmount(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num > 0 && bills.length > 0) {
+    if (!isAdvance && !isNaN(num) && num > 0 && bills.length > 0) {
       autoAllocate(num, bills);
-    } else {
+    } else if (isAdvance || isNaN(num) || num <= 0) {
       setBillAllocations(new Map());
     }
   };
@@ -158,20 +159,20 @@ function NewPaymentForm() {
   const toggleBill = (billId: string) => {
     const bill = bills.find((b) => b.id === billId);
     if (!bill) return;
+    setIsAdvance(false);
     const newAllocations = new Map(billAllocations);
     if (newAllocations.has(billId)) {
       newAllocations.delete(billId);
     } else {
-      newAllocations.set(billId, bill.amount - bill.paidAmount);
+      newAllocations.set(billId, billDueOf(bill));
     }
-    // Recalculate total amount from allocations
     const total = Array.from(newAllocations.values()).reduce((s, a) => s + a, 0);
-    setAmount(String(Math.round(total)));
+    setAmount(total > 0 ? String(Math.round(total * 100) / 100) : "");
     setBillAllocations(newAllocations);
   };
 
   const totalAllocated = Array.from(billAllocations.values()).reduce((s, a) => s + a, 0);
-  const totalDue = bills.reduce((s, b) => s + (b.amount - b.paidAmount), 0);
+  const totalDue = bills.reduce((s, b) => s + billDueOf(b), 0);
 
   // AI Screenshot handler
   const handleScreenshot = async (file: File) => {
@@ -247,26 +248,27 @@ function NewPaymentForm() {
     setError("");
 
     try {
-      const allocArray = Array.from(billAllocations.entries())
-        .filter(([, amt]) => amt > 0)
-        .map(([bId, amt]) => ({ billId: bId, amount: amt }));
+      const allocArray = isAdvance
+        ? []
+        : Array.from(billAllocations.entries())
+            .filter(([, amt]) => amt > 0)
+            .map(([bId, amt]) => ({ billId: bId, amount: amt }));
 
-      const res = await fetch("/api/payments", {
+      const { error: apiErr } = await apiTry("/api/payments", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+        json: {
           vendorId,
+          isAdvance: isAdvance || allocArray.length === 0,
           billAllocations: allocArray.length > 0 ? allocArray : undefined,
           amount: payAmount,
           paymentMode,
           paymentDate,
           referenceNo,
           notes,
-        }),
+        },
       });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || "Failed to record payment");
-      router.push("/accounts");
+      if (apiErr) throw new Error(apiErr);
+      router.push(backHref);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
@@ -277,8 +279,8 @@ function NewPaymentForm() {
   return (
     <div className="space-y-4 max-w-2xl">
       <WorkbenchHeader
-        backHref="/accounts"
-        backLabel="Accounts Hub"
+        backHref={backHref}
+        backLabel={backHref.startsWith("/vendors") ? "Vendor Detail" : backHref.startsWith("/bills") ? "Bill" : "Accounts Hub"}
         eyebrow="Disbursements"
         title="Record Vendor Payment"
         subtitle="Scan a payment screenshot with AI or allocate a disbursement across open vendor bills (FIFO)."
@@ -364,10 +366,30 @@ function NewPaymentForm() {
                   {totalAllocated > 0 && <span className="text-green-700 font-semibold ml-1.5">· Allocating: {formatCurrency(totalAllocated)}</span>}
                 </p>
               )}
+              {vendorId && (
+                <label className="mt-2 flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isAdvance}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setIsAdvance(next);
+                      if (next) {
+                        setBillAllocations(new Map());
+                      } else {
+                        const num = parseFloat(amount);
+                        if (!isNaN(num) && num > 0 && bills.length > 0) autoAllocate(num, bills);
+                      }
+                    }}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                  <span>Record as Vendor Advance / Unallocated Payment (do not apply to bills yet)</span>
+                </label>
+              )}
             </div>
 
             {/* Multi-bill allocation (FIFO auto-selected) */}
-            {vendorId && bills.length > 0 && (
+            {vendorId && !isAdvance && bills.length > 0 && (
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                   Bills to settle <span className="font-normal normal-case text-slate-400">(oldest first, auto-selected)</span>

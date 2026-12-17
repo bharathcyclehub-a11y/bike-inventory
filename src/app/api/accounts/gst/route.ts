@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireAuth, AuthError } from "@/lib/auth-helpers";
+import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { calculateInvoiceGst, type RawTaxableInvoiceLine } from "@/lib/accounts/gst-calculator";
 import { errorResponse, successResponse } from "@/lib/api-utils";
 import { logActivity } from "@/lib/activity-log";
 import { getBooks } from "@/lib/integrations";
@@ -297,31 +298,70 @@ async function fetchLiveZohoGstSnapshot(
   ]);
 
   // Split outward sales invoices by Zoho location_name (BHARATH CYCLE HUB vs bharath cycle centre)
-  // Note: Cycle & spare invoices in Zoho Books are 5% / 12% GST inclusive ( predominantly 5% on cycles & 12%/18% on accessories/service )
   let hubCount = 0;
   let hubGross = 0;
+  let hubTaxableSum = 0;
+  let hubTaxSum = 0;
   let centreCount = 0;
   let centreGross = 0;
+  let centreTaxableSum = 0;
+  let centreTaxSum = 0;
+  const taxConfigWarnings: string[] = [];
 
   for (const inv of allInvoices) {
     const rawAny = inv as unknown as Record<string, unknown>;
     const loc = String(rawAny.location_name || "").toUpperCase();
     const total = Number(inv.total || 0);
+    const rawSubTotal = rawAny.sub_total !== undefined ? Number(rawAny.sub_total) : null;
+    const rawTaxTotal = rawAny.tax_total !== undefined ? Number(rawAny.tax_total) : null;
+    const rawLines = Array.isArray(rawAny.line_items)
+      ? (rawAny.line_items as Array<Record<string, unknown>>).map(
+          (li): RawTaxableInvoiceLine => ({
+            name: String(li.name || ""),
+            sku: String(li.sku || ""),
+            hsnOrSac: String(li.hsn_or_sac || ""),
+            quantity: Number(li.quantity ?? 1),
+            rate: Number(li.rate ?? 0),
+            itemTotal: li.item_total !== undefined ? Number(li.item_total) : undefined,
+            taxPercentage: li.tax_percentage !== undefined ? Number(li.tax_percentage) : undefined,
+            taxAmount: li.tax_amount !== undefined ? Number(li.tax_amount) : undefined,
+            taxName: li.tax_name ? String(li.tax_name) : undefined,
+          })
+        )
+      : [];
+
+    const calc = calculateInvoiceGst({
+      lines: rawLines.length > 0 ? rawLines : undefined,
+      headerSubTotal: rawSubTotal,
+      headerTaxTotal: rawTaxTotal,
+      headerInvoiceTotal: total,
+      partyGstin: rawAny.gst_no ? String(rawAny.gst_no) : null,
+      placeOfSupply: rawAny.place_of_supply ? String(rawAny.place_of_supply) : null,
+    });
+    for (const w of calc.warnings) {
+      if (taxConfigWarnings.length < 25) {
+        taxConfigWarnings.push(`${inv.invoice_number || "INV"}: ${w}`);
+      }
+    }
+
     if (loc.includes("CENTRE") || (inv.invoice_number || "").toUpperCase().startsWith("BCC")) {
       centreCount += 1;
       centreGross += total;
+      centreTaxableSum += calc.taxableTotal;
+      centreTaxSum += calc.taxTotal;
     } else {
       hubCount += 1;
       hubGross += total;
+      hubTaxableSum += calc.taxableTotal;
+      hubTaxSum += calc.taxTotal;
     }
   }
 
-  // Sample up to 6 invoices or use exact GST5/GST12 effective tax extraction on Zoho Books sales
-  // Cycles in Zoho Books use GST5 (5% tax -> taxable = gross / 1.05, tax = gross - taxable)
-  const hubTaxable = Math.round(hubGross / 1.05);
-  const hubTax = Math.max(0, Math.round(hubGross - hubTaxable));
-  const centreTaxable = Math.round(centreGross / 1.05);
-  const centreTax = Math.max(0, Math.round(centreGross - centreTaxable));
+  // Exact invoice-level / line-level GST totals — ZERO hardcoded 5% (1.05) assumption!
+  const hubTaxable = Math.round(hubTaxableSum);
+  const hubTax = Math.max(0, Math.round(hubTaxSum));
+  const centreTaxable = Math.round(centreTaxableSum);
+  const centreTax = Math.max(0, Math.round(centreTaxSum));
 
   // Fetch exact sub_total, tax_total, and vendor GSTIN for each Vendor Purchase Bill in the month
   // (Typically 20-40 bills/month, fetched in batches of 5)
@@ -338,26 +378,39 @@ async function fetchLiveZohoGstSnapshot(
           const subTotal = Number(full.sub_total ?? 0);
           const taxTotal = Number(full.tax_total ?? 0);
           const total = Number(full.total ?? b.total ?? 0);
-          const taxable = subTotal > 0 ? Math.round(subTotal) : Math.round(total - taxTotal);
-          const tax = Math.round(taxTotal);
+          const rawLineItems = Array.isArray(full.line_items)
+            ? (full.line_items as Array<Record<string, unknown>>)
+            : [];
+          const billGst = calculateInvoiceGst({
+            lines: rawLineItems.map(
+              (li): RawTaxableInvoiceLine => ({
+                name: String(li.name || ""),
+                sku: String(li.sku || ""),
+                hsnOrSac: String(li.hsn_or_sac || ""),
+                quantity: Number(li.quantity ?? 1),
+                rate: Number(li.rate ?? 0),
+                itemTotal: li.item_total !== undefined ? Number(li.item_total) : undefined,
+                taxPercentage: li.tax_percentage !== undefined ? Number(li.tax_percentage) : undefined,
+                taxAmount: li.tax_amount !== undefined ? Number(li.tax_amount) : undefined,
+                taxName: li.tax_name ? String(li.tax_name) : undefined,
+              })
+            ),
+            headerSubTotal: subTotal > 0 ? subTotal : null,
+            headerTaxTotal: taxTotal >= 0 ? taxTotal : null,
+            headerInvoiceTotal: total,
+            partyGstin: String(full.gst_no || rawBill.gst_no || ""),
+            placeOfSupply: full.source_of_supply ? String(full.source_of_supply) : null,
+          });
+          const taxable = Math.round(billGst.taxableTotal);
+          const tax = Math.round(billGst.taxTotal);
           const locName = String(
             full.location_name || rawBill.location_name || "BHARATH CYCLE HUB"
           );
           const entity: GstEntityCode = locName.toUpperCase().includes("CENTRE")
             ? "CENTRE"
             : "HUB";
-          const slabPercent =
-            taxable > 0 && tax > 0
-              ? Math.round((tax / taxable) * 100) >= 15
-                ? 18
-                : Math.round((tax / taxable) * 100) >= 9
-                ? 12
-                : 5
-              : 12;
+          const slabPercent = billGst.dominantSlabPercent;
 
-          const rawLineItems = Array.isArray(full.line_items)
-            ? (full.line_items as Array<{ item_id?: string | null }>)
-            : [];
           const hasInvLines = rawLineItems.some((li) => Boolean(li.item_id));
           const hasNonStockLines = rawLineItems.some((li) => !li.item_id);
           const billKind: "INVENTORY" | "NON_STOCK" | "MIXED" =
@@ -842,7 +895,7 @@ function buildLiveComparisonsAndSummaries(
 
 export async function GET(request: NextRequest) {
   try {
-    await requireAuth();
+    await requireFeature("gst_reconciliation", "view");
     const { searchParams } = new URL(request.url);
     const period = searchParams.get("period") || defaultPeriod();
     const entityFilter = (searchParams.get("entity") || "ALL").toUpperCase();
@@ -892,9 +945,12 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = await requireAuth();
     const body = await request.json();
     const action = String(body.action || "");
+    const user =
+      action === "sync_live_zoho_books"
+        ? await requireFeature("gst_reconciliation", "fetch")
+        : await requireFeature("gst_reconciliation", "edit");
     const period = String(body.period || defaultPeriod());
 
     if (action === "sync_live_zoho_books") {

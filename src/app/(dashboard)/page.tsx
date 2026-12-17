@@ -319,8 +319,10 @@ export default function DashboardPage() {
   useEffect(() => {
     if (permsLoading) return;
     if (!can("dashboard", "view")) {
-      const firstRoute = modules.find((m) => m.route && m.route !== "/")?.route;
-      if (firstRoute) router.replace(firstRoute);
+      const target = can("accounts", "view")
+        ? "/accounts"
+        : modules.find((m) => m.route && m.route !== "/")?.route;
+      if (target) router.replace(target);
     }
   }, [permsLoading, can, modules, router]);
 

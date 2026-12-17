@@ -1,7 +1,9 @@
 import { NextRequest } from "next/server";
 import zlib from "node:zlib";
 import { prisma } from "@/lib/db";
-import { requireAuth, AuthError } from "@/lib/auth-helpers";
+import { requireFeature, AuthError } from "@/lib/auth-helpers";
+import { getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
+import { userCan } from "@/lib/rbac";
 import { errorResponse, successResponse } from "@/lib/api-utils";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
@@ -283,9 +285,34 @@ function gunzipPetpoojaApprovals(
     if (!Array.isArray(arr)) return [];
     return arr.map((item, idx) => {
       const req0 = item.requested_data?.[0];
-      const additions = req0?.log_time?.addition ?? [];
-      const deletions = (req0?.log_time?.deletion ?? [])
-        .map((d) => d.old_log_time)
+      const formatPunchToken = (val: unknown): string => {
+        if (!val) return "";
+        if (typeof val === "string" || typeof val === "number") return String(val).trim();
+        if (typeof val === "object") {
+          const obj = val as Record<string, unknown>;
+          const candidate =
+            obj.new_log_time ??
+            obj.log_time ??
+            obj.old_log_time ??
+            obj.time ??
+            obj.punch_time ??
+            obj.datetime;
+          if (candidate && (typeof candidate === "string" || typeof candidate === "number")) {
+            return String(candidate).trim();
+          }
+          const strVals = Object.values(obj)
+            .filter((v) => typeof v === "string" || typeof v === "number")
+            .map((v) => String(v).trim())
+            .filter(Boolean);
+          return strVals.join(" ");
+        }
+        return "";
+      };
+      const additions = ((req0?.log_time?.addition ?? []) as unknown[])
+        .map(formatPunchToken)
+        .filter(Boolean);
+      const deletions = ((req0?.log_time?.deletion ?? []) as unknown[])
+        .map(formatPunchToken)
         .filter(Boolean);
       const parts: string[] = [];
       if (additions.length > 0) parts.push(`Add Punch: ${additions.join(", ")}`);
@@ -746,17 +773,24 @@ async function fetchLiveOrCachedPetpooja(
 
 export async function GET(request: NextRequest) {
   try {
-    await requireAuth();
+    const user = await requireFeature("attendance_payroll", "view");
+    const canSeeConfidentialSalaries = await userCan(user.id, "attendance_payroll", "approve");
+    const siteScope = getUserSiteScope(user);
+    const allowedStoreIds = scopedStoreIds(siteScope);
+
     const { searchParams } = new URL(request.url);
     const month = searchParams.get("month") || defaultMonth();
     const targetDate = searchParams.get("date") || todayIsoDate();
 
-    const [session, liveBundle, overrides, realAdvances] = await Promise.all([
+    const [session, liveBundle, overrides, realAdvances, allowedStores] = await Promise.all([
       getPetpoojaSessionConfig(),
       fetchLiveOrCachedPetpooja(month, targetDate),
       loadOverrides(month),
       prisma.expense.findMany({
-        where: { category: "SALARY_ADVANCE" },
+        where: {
+          category: "SALARY_ADVANCE",
+          ...(allowedStoreIds.length > 0 ? { storeId: { in: allowedStoreIds } } : {}),
+        },
         take: 100,
         orderBy: { date: "desc" },
         select: {
@@ -767,6 +801,12 @@ export async function GET(request: NextRequest) {
           date: true,
         },
       }),
+      allowedStoreIds.length > 0
+        ? prisma.store.findMany({
+            where: { id: { in: allowedStoreIds } },
+            select: { code: true, name: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     const [yr, mo] = month.split("-").map(Number);
@@ -1197,8 +1237,22 @@ export async function GET(request: NextRequest) {
         shiftWiseSummary: liveBundle?.shiftWiseSummary ?? [],
         departmentWiseSummary: liveBundle?.deptWise ?? [],
         deviceHeartbeat: liveBundle?.deviceHeartbeat ?? [],
-        pendingApprovals: liveBundle?.pendingApprovals ?? [],
-        approvedApprovals: liveBundle?.approvedApprovals ?? [],
+        pendingApprovals: (liveBundle?.pendingApprovals ?? []).map((item) => ({
+          ...item,
+          actionSummary:
+            String(item.actionSummary || "Attendance Regularization")
+              .replace(/:\s*\[object Object\](?:,\s*\[object Object\])*/g, "")
+              .replace(/\[object Object\]/g, "Manual Entry")
+              .trim() || "Attendance Regularization",
+        })),
+        approvedApprovals: (liveBundle?.approvedApprovals ?? []).map((item) => ({
+          ...item,
+          actionSummary:
+            String(item.actionSummary || "Attendance Regularization")
+              .replace(/:\s*\[object Object\](?:,\s*\[object Object\])*/g, "")
+              .replace(/\[object Object\]/g, "Manual Entry")
+              .trim() || "Attendance Regularization",
+        })),
         currentlyWorkingDrawer: liveBundle?.currentlyWorkingDrawer ?? [],
         pendingBioDrawer: liveBundle?.pendingBioDrawer ?? [],
       },
@@ -1213,10 +1267,20 @@ export async function GET(request: NextRequest) {
         weekOffPolicy: "Shift-Wise Weekly Off & Muster Roll",
         authority: `${session.username} (Owner) & Yenugu Srinu (Accounts/Inventory)`,
       },
-      punches: allPunches,
+      punches:
+        allowedStores.length > 0
+          ? allPunches.filter((p) =>
+              allowedStores.some((s) =>
+                s.code.toUpperCase().includes("BCC") || s.name.toUpperCase().includes("CENTRE")
+                  ? p.storeName.toUpperCase().includes("BCC") || p.storeName.toUpperCase().includes("CENTRE")
+                  : !p.storeName.toUpperCase().includes("CENTRE")
+              )
+            )
+          : allPunches,
       monthlyRollup,
-      otAndIncentives,
-      salarySheet,
+      otAndIncentives: canSeeConfidentialSalaries ? otAndIncentives : [],
+      salarySheet: canSeeConfidentialSalaries ? salarySheet : [],
+      salaryConfidentialRedacted: !canSeeConfidentialSalaries,
     });
   } catch (error) {
     if (error instanceof AuthError) return errorResponse(error.message, error.status);
@@ -1229,10 +1293,15 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = await requireAuth();
     const body = await request.json();
     const action = String(body.action || "");
     const month = String(body.month || defaultMonth());
+    const user =
+      action === "refresh_live_petpooja" || action === "sync_petpooja_device"
+        ? await requireFeature("attendance_payroll", "fetch")
+        : action.includes("approve") || action.includes("salary")
+          ? await requireFeature("attendance_payroll", "approve")
+          : await requireFeature("attendance_payroll", "edit");
 
     if (action === "refresh_live_petpooja") {
       const { session } = await refreshPetpoojaJwt(true);

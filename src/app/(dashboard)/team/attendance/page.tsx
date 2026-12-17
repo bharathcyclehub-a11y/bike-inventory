@@ -25,6 +25,7 @@ import { ErrorBanner } from "@/components/ui/error-banner";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { exportToExcel, exportToPDF, type ExportColumn } from "@/lib/export";
 import { apiTry } from "@/lib/api-client";
+import { usePermissions } from "@/lib/use-permissions";
 import { createLogger } from "@/lib/logger";
 
 const log = createLogger("team:attendance-payroll");
@@ -271,6 +272,7 @@ interface AttendancePayrollPayload {
   monthlyRollup: MonthlyAttendanceSummaryRow[];
   otAndIncentives: PayrollIncentiveAndOtRow[];
   salarySheet: SalarySheetRow[];
+  salaryConfidentialRedacted?: boolean;
 }
 
 function formatINR(n: number) {
@@ -400,6 +402,28 @@ function getTodayIstIso(): string {
 }
 
 export default function PetpoojaAttendancePayrollPage() {
+  const { canView, loading: permsLoading } = usePermissions();
+  if (permsLoading) {
+    return (
+      <div className="py-4">
+        <SkeletonList count={5} type="card" />
+      </div>
+    );
+  }
+  if (!canView("attendance_payroll")) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-sm font-semibold text-red-600">Access Denied</p>
+        <p className="text-xs text-slate-500 mt-1">
+          You do not have permission to view Attendance &amp; Payroll records.
+        </p>
+      </div>
+    );
+  }
+  return <PetpoojaAttendancePayrollScreen />;
+}
+
+function PetpoojaAttendancePayrollScreen() {
   const [month, setMonth] = useState(() => getTodayIstIso().slice(0, 7));
   const [selectedDate, setSelectedDate] = useState(() => getTodayIstIso());
   const [mainView, setMainView] = useState<MainModuleView>("attendo_dashboard");
@@ -829,6 +853,14 @@ export default function PetpoojaAttendancePayrollPage() {
 
   return (
     <div className="space-y-3.5 pb-6 text-slate-900">
+      {data?.salaryConfidentialRedacted && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-center gap-2">
+          <Info className="h-4 w-4 shrink-0 text-amber-700" />
+          <span>
+            <strong>Salary Confidentiality Active:</strong> Attendance muster roll &amp; biometric punch counts are visible for your assigned site(s). Base salary, OT rates, and net disbursement amounts require payroll approval permission.
+          </span>
+        </div>
+      )}
       {/* ====================================================================
           COMPACT SINGLE-ROW PETPOOJA (ATTENDO) TOP HEADER BAR
           ==================================================================== */}

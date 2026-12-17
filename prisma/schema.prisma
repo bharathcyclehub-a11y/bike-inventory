@@ -157,6 +157,7 @@ enum BillStatus {
   PAID
   OVERDUE
   DISPUTED
+  VOID
 }
 
 enum PaymentMode {
@@ -467,6 +468,7 @@ model User {
   ledgerGapNotes       LedgerGapNote[]      @relation("LedgerGapNoteAuthor")
   uploadedGapEvidence  LedgerGapEvidence[]  @relation("GapEvidenceUploadedBy")
   createdDiscountTerms VendorDiscountTerm[] @relation("DiscountTermCreatedBy")
+  ledgerImportBatches  LedgerImportBatch[]  @relation("LedgerBatchUploader")
 
   // Assembly & Build-line
   assembledUnits           InventoryUnit[]  @relation("UnitAssembler")
@@ -1374,6 +1376,10 @@ model Vendor {
   cdTermsDays     Int?
   cdPercentage    Float?
   openingBalance  Float    @default(0) // As of 2026-04-01
+  openingBalanceVerified     Boolean   @default(false)
+  openingBalanceVerifiedAt   DateTime?
+  openingBalanceVerifiedById String?
+  openingBalanceFlag         String?
   isActive        Boolean  @default(true)
   notes           String?
   // Zoho's `vendor_id` (its contact_id) — the vendor's identity on the Zoho side, and what the
@@ -1561,6 +1567,10 @@ model VendorBill {
   dueDate          DateTime
   amount           Float
   paidAmount       Float          @default(0)
+  creditApplied    Float          @default(0)
+  returnApplied    Float          @default(0)
+  isVerified       Boolean        @default(false)
+  taxBreakup       Json?
   status           BillStatus     @default(PENDING)
   lastFollowedUp   DateTime?
   nextFollowUpDate DateTime?
@@ -1570,11 +1580,13 @@ model VendorBill {
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 
-  payments          VendorPayment[]
-  issues            VendorIssue[]
-  suggestedBankTxns BankTransaction[]  @relation("SuggestedBillTxn")
-  inboundShipment   InboundShipment?
-  ledgerEntries     BrandLedgerEntry[] // brand statement rows matched to this bill
+  payments           VendorPayment[]
+  paymentAllocations VendorPaymentAllocation[]
+  appliedCredits     VendorCredit[]            @relation("VendorCreditBill")
+  issues             VendorIssue[]
+  suggestedBankTxns  BankTransaction[]         @relation("SuggestedBillTxn")
+  inboundShipment    InboundShipment?
+  ledgerEntries      BrandLedgerEntry[] // brand statement rows matched to this bill
 
   @@unique([vendorId, billNo])
   @@unique([zohoOrganizationId, zohoBillId])
@@ -1586,48 +1598,79 @@ model VendorBill {
 }
 
 model VendorPayment {
-  id               String        @id @default(cuid())
-  vendorId         String
-  vendor           Vendor        @relation(fields: [vendorId], references: [id])
-  billId           String?
-  bill             VendorBill?   @relation(fields: [billId], references: [id])
-  amount           Float
-  cdDiscountAmount Float         @default(0) // Cash discount applied
-  paymentMode      PaymentMode
-  paymentDate      DateTime
-  referenceNo      String?
-  notes            String?
-  creditId         String?
-  credit           VendorCredit? @relation(fields: [creditId], references: [id])
-  recordedById     String
-  recordedBy       User          @relation("PaymentRecordedBy", fields: [recordedById], references: [id])
-  createdAt        DateTime      @default(now())
+  id                String        @id @default(cuid())
+  vendorId          String
+  vendor            Vendor        @relation(fields: [vendorId], references: [id])
+  billId            String?
+  bill              VendorBill?   @relation(fields: [billId], references: [id])
+  zohoPaymentId     String?
+  amount            Float
+  unallocatedAmount Float         @default(0)
+  isAdvance         Boolean       @default(false)
+  cdDiscountAmount  Float         @default(0) // Cash discount applied
+  paymentMode       PaymentMode
+  paymentDate       DateTime
+  referenceNo       String?
+  notes             String?
+  creditId          String?
+  credit            VendorCredit? @relation(fields: [creditId], references: [id])
+  bankTransactionId String?
+  reversedAt        DateTime?
+  reversedById      String?
+  reversalReason    String?
+  recordedById      String
+  recordedBy        User          @relation("PaymentRecordedBy", fields: [recordedById], references: [id])
+  createdAt         DateTime      @default(now())
 
+  allocations   VendorPaymentAllocation[]
   ledgerEntries BrandLedgerEntry[] // brand statement rows matched to this payment
 
   @@index([vendorId])
   @@index([billId])
   @@index([paymentDate])
+  @@index([zohoPaymentId])
+  @@index([reversedAt])
+}
+
+model VendorPaymentAllocation {
+  id               String        @id @default(cuid())
+  paymentId        String
+  payment          VendorPayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  billId           String
+  bill             VendorBill    @relation(fields: [billId], references: [id], onDelete: Restrict)
+  amount           Float
+  cdDiscountAmount Float         @default(0)
+  reversedAt       DateTime?
+  createdAt        DateTime      @default(now())
+
+  @@index([paymentId])
+  @@index([billId])
 }
 
 model VendorCredit {
-  id           String   @id @default(cuid())
+  id           String      @id @default(cuid())
   vendorId     String
-  vendor       Vendor   @relation(fields: [vendorId], references: [id])
+  vendor       Vendor      @relation(fields: [vendorId], references: [id])
+  billId       String?
+  bill         VendorBill? @relation("VendorCreditBill", fields: [billId], references: [id], onDelete: SetNull)
+  zohoCreditId String?
+  docType      String      @default("CREDIT_NOTE") // CREDIT_NOTE | DEBIT_NOTE | PURCHASE_RETURN
   creditNoteNo String
   amount       Float
-  usedAmount   Float    @default(0)
+  usedAmount   Float       @default(0)
   reason       String?
   creditDate   DateTime
   notes        String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
 
   payments      VendorPayment[]
   ledgerEntries BrandLedgerEntry[] // brand statement rows matched to this credit note
 
   @@unique([vendorId, creditNoteNo])
   @@index([vendorId])
+  @@index([billId])
+  @@index([zohoCreditId])
 }
 
 model Expense {
@@ -1673,10 +1716,15 @@ enum BankTxnType {
 
 enum BankTxnMatchStatus {
   UNMATCHED
+  SUGGESTED_MATCH
+  PARTIALLY_MATCHED
   MATCHED
   FLAGGED
   EXPENSE
   IGNORED
+  DUPLICATE
+  REQUIRES_REVIEW
+  REVERSED
 }
 
 model BankStatement {
@@ -1684,6 +1732,7 @@ model BankStatement {
   bank          String // HDFC, ICICI
   accountNumber String?
   fileName      String
+  fileHash      String?
   fromDate      DateTime?
   toDate        DateTime?
   totalCredits  Float     @default(0)
@@ -1698,6 +1747,7 @@ model BankStatement {
   transactions BankTransaction[]
 
   @@index([createdAt])
+  @@index([fileHash])
 }
 
 model BankTransaction {
@@ -1707,7 +1757,9 @@ model BankTransaction {
   date               DateTime
   description        String
   reference          String?
+  fingerprint        String?
   amount             Float
+  allocatedAmount    Float              @default(0)
   type               BankTxnType // CREDIT or DEBIT
   balance            Float?
   matchStatus        BankTxnMatchStatus @default(UNMATCHED)
@@ -1732,6 +1784,7 @@ model BankTransaction {
   @@index([statementId])
   @@index([matchStatus])
   @@index([date])
+  @@index([fingerprint])
 }
 
 // One row per external integration. Replaces ZohoConfig, ZakyaConfig and
@@ -3601,7 +3654,9 @@ model BrandLedgerEntry {
   gap   LedgerGap? @relation("GapEntries", fields: [gapId], references: [id])
 
   statementId String?
-  statement   BrandStatement? @relation(fields: [statementId], references: [id], onDelete: Cascade)
+  statement   BrandStatement?    @relation(fields: [statementId], references: [id], onDelete: Cascade)
+  importBatchId String?
+  importBatch   LedgerImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3609,6 +3664,7 @@ model BrandLedgerEntry {
   @@index([vendorId, entryDate])
   @@index([vendorId, matchStatus])
   @@index([statementId])
+  @@index([importBatchId])
   @@index([gapId])
   @@map("brand_ledger_entries")
 }
@@ -3619,6 +3675,8 @@ model BrandStatement {
   id            String    @id @default(cuid())
   vendorId      String
   vendor        Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  importBatchId String?
+  importBatch   LedgerImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
   statementDate DateTime
   periodFrom    DateTime?
   periodTo      DateTime?
@@ -3645,7 +3703,35 @@ model BrandStatement {
   entries BrandLedgerEntry[]
 
   @@index([vendorId, statementDate])
+  @@index([importBatchId])
   @@map("brand_statements")
+}
+
+model LedgerImportBatch {
+  id             String    @id @default(cuid())
+  batchNo        String    @unique
+  fileName       String
+  fileHash       String?
+  sourceFormat   String    @default("EXCEL") // EXCEL | CSV | TALLY_XML
+  financialYear  String    @default("2026-27")
+  status         String    @default("PREVIEW") // PREVIEW | IMPORTED | ROLLED_BACK
+  summary        Json
+  previewPayload Json?
+  uploadedById   String
+  uploadedBy     User      @relation("LedgerBatchUploader", fields: [uploadedById], references: [id])
+  importedAt     DateTime?
+  rolledBackAt   DateTime?
+  rolledBackById String?
+  rollbackReason String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  statements BrandStatement[]
+  entries    BrandLedgerEntry[]
+
+  @@index([status, createdAt])
+  @@index([fileHash])
+  @@map("ledger_import_batches")
 }
 
 // The claim register â€” the heart of the tool. One row per unresolved money claim.

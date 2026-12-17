@@ -4,13 +4,14 @@ import { useState, useEffect, use, useCallback, useMemo } from "react";
 import Link from "next/link";
 import {
   CheckCircle2, XCircle, Building2,
-  Loader2, CreditCard, Receipt, ChevronDown, ChevronUp, CheckSquare, Square, Layers,
+  Loader2, CreditCard, Receipt, ChevronDown, ChevronUp, CheckSquare, Square, Layers, RotateCcw, AlertTriangle, Search,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { WorkbenchHeader, KpiTile } from "@/components/ui/workbench";
 import { apiTry } from "@/lib/api-client";
 import { createLogger } from "@/lib/logger";
+import { resolveBankEntity, type LegalEntityCode } from "@/lib/accounts/entity-scope";
 
 const log = createLogger("accounts:reconcile");
 
@@ -37,6 +38,14 @@ interface BankTxn {
 interface Statement {
   id: string;
   bank: string;
+  legalEntity?: LegalEntityCode;
+  legalEntityLabel?: string;
+  legalEntityName?: string;
+  maskedAccountHint?: string;
+  impliedOpeningBalance?: number | null;
+  closingBalance?: number | null;
+  rawBalanceVariance?: number | null;
+  deduplicatedBalanceVariance?: number | null;
   fileName: string;
   fromDate: string | null;
   toDate: string | null;
@@ -59,16 +68,36 @@ function formatCurrency(n: number) {
   return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(n);
 }
 
-type FilterKey = "ALL" | "UNMATCHED" | "MATCHED" | "FLAGGED" | "EXPENSE" | "IGNORED";
+type FilterKey =
+  | "ALL"
+  | "PENDING_REVIEW"
+  | "SUGGESTED_MATCH"
+  | "PARTIALLY_MATCHED"
+  | "MATCHED"
+  | "DUPLICATE"
+  | "FLAGGED"
+  | "EXPENSE"
+  | "IGNORED";
 
 const FILTERS: { key: FilterKey; label: string }[] = [
   { key: "ALL", label: "All" },
-  { key: "UNMATCHED", label: "Pending" },
+  { key: "PENDING_REVIEW", label: "To Review" },
+  { key: "SUGGESTED_MATCH", label: "Suggested" },
+  { key: "PARTIALLY_MATCHED", label: "Partial" },
   { key: "MATCHED", label: "Matched" },
+  { key: "DUPLICATE", label: "Duplicates" },
   { key: "FLAGGED", label: "Flagged" },
   { key: "EXPENSE", label: "Expenses" },
   { key: "IGNORED", label: "Ignored" },
 ];
+
+const PENDING_REVIEW_STATUSES = new Set([
+  "UNMATCHED",
+  "SUGGESTED_MATCH",
+  "REQUIRES_REVIEW",
+  "PARTIALLY_MATCHED",
+  "REVERSED",
+]);
 
 const EXPENSE_CATEGORIES = [
   { key: "EXPENSE_SALARY", label: "Salary / Advance" },
@@ -156,7 +185,11 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
   const { id } = use(params);
   const [statement, setStatement] = useState<Statement | null>(null);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<FilterKey>("UNMATCHED");
+  const [filter, setFilter] = useState<FilterKey>("PENDING_REVIEW");
+  const [typeFilter, setTypeFilter] = useState<"ALL" | "DEBIT" | "CREDIT">("DEBIT");
+  const [searchText, setSearchText] = useState("");
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 50;
   const [processing, setProcessing] = useState<string>("");
   const [bulkProcessing, setBulkProcessing] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -170,6 +203,8 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
   const [expandedTxn, setExpandedTxn] = useState<string | null>(null);
   const [selectedVendor, setSelectedVendor] = useState<Record<string, string>>({});
   const [selectedBill, setSelectedBill] = useState<Record<string, string>>({});
+  const [multiBillAllocs, setMultiBillAllocs] = useState<Record<string, Record<string, number>>>({});
+  const [markAsAdvance, setMarkAsAdvance] = useState<Record<string, boolean>>({});
   const [vendorSearch, setVendorSearch] = useState<Record<string, string>>({});
   const [expenseTxn, setExpenseTxn] = useState<string | null>(null);
 
@@ -214,9 +249,16 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
       if (error) log.error("vendor list load failed", { status, message: error });
       else setVendors(data || []);
     });
-    apiTry<PendingBill[]>("/api/bills?status=PENDING&limit=500").then(({ data, error, status }) => {
-      if (error) log.error("pending bills load failed", { status, message: error });
-      else setPendingBills(data || []);
+    Promise.all([
+      apiTry<PendingBill[]>("/api/bills?status=PENDING&limit=500"),
+      apiTry<PendingBill[]>("/api/bills?status=PARTIALLY_PAID&limit=500"),
+    ]).then(([p1, p2]) => {
+      if (p1.error && p2.error) {
+        log.error("pending bills load failed", { status: p1.status, message: p1.error });
+      } else {
+        const merged = [...(p1.data || []), ...(p2.data || [])];
+        setPendingBills(merged);
+      }
     });
   }, []);
 
@@ -277,24 +319,74 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
   const handleManualPayment = (txnId: string) => {
     const vendorId = selectedVendor[txnId];
     if (!vendorId) return;
-    handleAction(txnId, "confirm_payment", { vendorId, billId: selectedBill[txnId] || undefined });
+    const isAdv = Boolean(markAsAdvance[txnId]);
+    const allocMap = multiBillAllocs[txnId] || {};
+    const billAllocations = Object.entries(allocMap)
+      .filter(([, amt]) => amt > 0)
+      .map(([billId, amount]) => ({ billId, amount }));
+
+    if (isAdv) {
+      handleAction(txnId, "confirm_payment", { vendorId, isAdvance: true });
+    } else if (billAllocations.length > 0) {
+      handleAction(txnId, "confirm_payment", { vendorId, billAllocations });
+    } else {
+      handleAction(txnId, "confirm_payment", {
+        vendorId,
+        billId: selectedBill[txnId] || undefined,
+        autoAllocateFifo: !selectedBill[txnId],
+      });
+    }
   };
 
-  const filtered = useMemo(() =>
-    statement?.transactions.filter((t) => filter === "ALL" || t.matchStatus === filter) || [],
-    [statement, filter]
+  const filtered = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return (
+      statement?.transactions.filter((t) => {
+        if (typeFilter !== "ALL" && t.type !== typeFilter) return false;
+        if (filter !== "ALL") {
+          if (filter === "PENDING_REVIEW") {
+            if (!PENDING_REVIEW_STATUSES.has(t.matchStatus)) return false;
+          } else if (filter === "FLAGGED") {
+            if (t.matchStatus !== "FLAGGED" && t.matchStatus !== "REQUIRES_REVIEW") return false;
+          } else if (t.matchStatus !== filter) {
+            return false;
+          }
+        }
+        if (q) {
+          const hay = `${t.description} ${t.reference || ""} ${t.suggestedVendor?.name || ""} ${t.suggestedCategory || ""} ${t.amount}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      }) || []
+    );
+  }, [statement, filter, typeFilter, searchText]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedFiltered = useMemo(
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage]
   );
 
-  const grouped = useMemo(() => groupTransactions(filtered), [filtered]);
+  const grouped = useMemo(() => groupTransactions(pagedFiltered), [pagedFiltered]);
 
-  const counts = useMemo(() => ({
-    ALL: statement?.transactions.length || 0,
-    UNMATCHED: statement?.transactions.filter(t => t.matchStatus === "UNMATCHED").length || 0,
-    MATCHED: statement?.transactions.filter(t => t.matchStatus === "MATCHED").length || 0,
-    FLAGGED: statement?.transactions.filter(t => t.matchStatus === "FLAGGED").length || 0,
-    EXPENSE: statement?.transactions.filter(t => t.matchStatus === "EXPENSE").length || 0,
-    IGNORED: statement?.transactions.filter(t => t.matchStatus === "IGNORED").length || 0,
-  }), [statement]);
+  const counts = useMemo(() => {
+    const base =
+      statement?.transactions.filter((t) => typeFilter === "ALL" || t.type === typeFilter) || [];
+    return {
+      ALL: base.length,
+      PENDING_REVIEW: base.filter((t) => PENDING_REVIEW_STATUSES.has(t.matchStatus)).length,
+      SUGGESTED_MATCH: base.filter((t) => t.matchStatus === "SUGGESTED_MATCH").length,
+      PARTIALLY_MATCHED: base.filter((t) => t.matchStatus === "PARTIALLY_MATCHED").length,
+      MATCHED: base.filter((t) => t.matchStatus === "MATCHED").length,
+      DUPLICATE: base.filter((t) => t.matchStatus === "DUPLICATE").length,
+      FLAGGED: base.filter(
+        (t) => t.matchStatus === "FLAGGED" || t.matchStatus === "REQUIRES_REVIEW"
+      ).length,
+      EXPENSE: base.filter((t) => t.matchStatus === "EXPENSE").length,
+      IGNORED: base.filter((t) => t.matchStatus === "IGNORED").length,
+    };
+  }, [statement, typeFilter]);
 
   const getFilteredVendors = (search: string) => {
     const q = search.toLowerCase();
@@ -314,7 +406,7 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
   };
 
   const toggleGroupSelect = (txns: BankTxn[]) => {
-    const actionable = txns.filter((t) => !t.processedAt && t.type === "DEBIT");
+    const actionable = txns.filter((t) => !t.processedAt && t.type === "DEBIT" && t.matchStatus !== "DUPLICATE");
     const allSelected = actionable.every((t) => selected.has(t.id));
     setSelected((prev) => {
       const next = new Set(prev);
@@ -327,7 +419,7 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
   };
 
   const selectAll = () => {
-    const actionable = filtered.filter((t) => !t.processedAt && t.type === "DEBIT");
+    const actionable = filtered.filter((t) => !t.processedAt && t.type === "DEBIT" && t.matchStatus !== "DUPLICATE");
     const allSelected = actionable.every((t) => selected.has(t.id));
     setSelected(allSelected ? new Set() : new Set(actionable.map((t) => t.id)));
   };
@@ -341,7 +433,7 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
     });
   };
 
-  const actionableCount = filtered.filter((t) => !t.processedAt && t.type === "DEBIT").length;
+  const actionableCount = filtered.filter((t) => !t.processedAt && t.type === "DEBIT" && t.matchStatus !== "DUPLICATE").length;
   const selectedTotal = filtered.filter((t) => selected.has(t.id)).reduce((s, t) => s + t.amount, 0);
 
   if (loading) {
@@ -360,17 +452,20 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
 
   const renderTxnCard = (txn: BankTxn, compact = false) => {
     const isDebit = txn.type === "DEBIT";
+    const isDuplicate = txn.matchStatus === "DUPLICATE";
     const isProcessing = processing === txn.id;
-    const isProcessed = !!txn.processedAt;
+    const isProcessed = Boolean(txn.processedAt) && txn.matchStatus !== "PARTIALLY_MATCHED" && txn.matchStatus !== "REVERSED";
     const isExpanded = expandedTxn === txn.id;
     const isChecked = selected.has(txn.id);
     const vendorBills = getVendorBills(selectedVendor[txn.id] || "");
+    const txnMultiAllocs = multiBillAllocs[txn.id] || {};
+    const txnAllocTotal = Object.values(txnMultiAllocs).reduce((s, v) => s + (v || 0), 0);
 
     return (
       <div key={txn.id} className={`${compact ? "py-2 border-b border-slate-100 last:border-0" : ""}`}>
         <div className="flex items-start gap-2">
           {/* Checkbox */}
-          {!isProcessed && isDebit && (
+          {!isProcessed && !isDuplicate && isDebit && (
             <button
               type="button"
               onClick={() => toggleSelect(txn.id)}
@@ -402,12 +497,45 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
               </div>
             </div>
 
-            {/* AI Suggestion (non-compact only) */}
-            {!compact && txn.suggestedVendor && txn.matchStatus !== "IGNORED" && (
-              <div className="bg-blue-50 rounded-md p-2 mb-2 mt-1 text-[11px]">
+            {/* Match classification badge & AI/Deterministic Suggestion */}
+            {!compact && (
+              <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                <Badge
+                  variant={
+                    txn.matchStatus === "MATCHED"
+                      ? "success"
+                      : txn.matchStatus === "SUGGESTED_MATCH" || txn.matchStatus === "PARTIALLY_MATCHED"
+                        ? "info"
+                        : txn.matchStatus === "DUPLICATE" || txn.matchStatus === "FLAGGED"
+                          ? "danger"
+                          : "warning"
+                  }
+                >
+                  {txn.matchStatus.replace(/_/g, " ")}
+                </Badge>
+                {txn.suggestedCategory && txn.suggestedCategory !== "DUPLICATE" && (
+                  <Badge variant="default" className="text-[10px]">
+                    {txn.suggestedCategory.replace(/_/g, " ")}
+                  </Badge>
+                )}
+                {txn.flagReason && (
+                  <span className="text-[11px] text-amber-800">{txn.flagReason}</span>
+                )}
+              </div>
+            )}
+
+            {isDuplicate && (
+              <div className="bg-red-50 border border-red-200 rounded-md p-2 mt-1.5 text-[11px] text-red-800 flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Duplicate bank transaction fingerprint detected — posting blocked to prevent double payment.</span>
+              </div>
+            )}
+
+            {!compact && txn.suggestedVendor && txn.matchStatus !== "IGNORED" && !isDuplicate && (
+              <div className="bg-blue-50 rounded-md p-2 mb-2 mt-1.5 text-[11px]">
                 <div className="flex items-center gap-1">
                   <Building2 className="h-3 w-3 text-blue-500" />
-                  <span className="font-medium text-blue-800">AI: {txn.suggestedVendor.name}</span>
+                  <span className="font-medium text-blue-800">Suggested Match (Unconfirmed): {txn.suggestedVendor.name}</span>
                   {txn.confidence && <Badge variant="info" className="text-[9px] px-1 py-0">{Math.round(txn.confidence * 100)}%</Badge>}
                 </div>
                 {txn.suggestedBill && (
@@ -416,18 +544,34 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
               </div>
             )}
 
-            {/* Status */}
+            {/* Status + 1-click Reversal on confirmed payments */}
             {isProcessed && (
-              <div className="flex items-center gap-1 mt-1">
-                <CheckCircle2 className="h-3 w-3 text-green-500" />
-                <span className="text-[10px] text-green-600">
-                  {txn.matchStatus === "MATCHED" ? "Payment recorded" : txn.matchStatus === "EXPENSE" ? "Expense recorded" : txn.matchStatus === "IGNORED" ? "Ignored" : "Processed"}
-                </span>
+              <div className="flex items-center justify-between gap-2 mt-1.5">
+                <div className="flex items-center gap-1">
+                  <CheckCircle2 className="h-3 w-3 text-green-500" />
+                  <span className="text-[11px] text-green-700 font-medium">
+                    {txn.matchStatus === "MATCHED" ? "Payment confirmed & allocated" : txn.matchStatus === "EXPENSE" ? "Expense recorded" : txn.matchStatus === "IGNORED" ? "Ignored" : "Processed"}
+                  </span>
+                </div>
+                {txn.matchStatus === "MATCHED" && txn.confirmedPaymentId && (
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => {
+                      const reason = window.prompt("Reason for reversing this bank payment confirmation:", "Reconciliation adjustment");
+                      if (!reason || reason.trim().length < 3) return;
+                      void handleAction(txn.id, "reverse_payment", { reason: reason.trim() });
+                    }}
+                    className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-red-200 text-[11px] font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3 w-3" /> Reverse Payment
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Individual actions (only when NOT in multi-select mode and not compact) */}
-            {!isProcessed && isDebit && selected.size === 0 && !compact && (
+            {/* Individual actions (only when NOT in multi-select mode, not duplicate, and not compact) */}
+            {!isProcessed && !isDuplicate && isDebit && selected.size === 0 && !compact && (
               <div className="space-y-2 mt-2">
                 <div className="flex gap-1.5 flex-wrap">
                   {txn.suggestedVendor && (
@@ -484,15 +628,84 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
                         <option key={v.id} value={v.id}>{v.name} ({v.code})</option>
                       ))}
                     </select>
-                    {selectedVendor[txn.id] && vendorBills.length > 0 && (
-                      <select value={selectedBill[txn.id] || ""}
-                        onChange={(e) => setSelectedBill((prev) => ({ ...prev, [txn.id]: e.target.value }))}
-                        className="w-full min-h-[40px] text-xs border border-slate-300 rounded-lg px-2 py-1.5 bg-white text-slate-800 tabular-nums">
-                        <option value="">No bill (advance)</option>
-                        {vendorBills.map((b) => (
-                          <option key={b.id} value={b.id}>{b.billNo} — Bal: {formatCurrency(b.amount - b.paidAmount)}</option>
-                        ))}
-                      </select>
+                    {selectedVendor[txn.id] && (
+                      <label className="flex items-center gap-2 text-xs text-slate-700 py-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(markAsAdvance[txn.id])}
+                          onChange={(e) =>
+                            setMarkAsAdvance((prev) => ({ ...prev, [txn.id]: e.target.checked }))
+                          }
+                          className="h-4 w-4 rounded border-slate-300"
+                        />
+                        <span>Record as Vendor Advance / Unallocated Payment</span>
+                      </label>
+                    )}
+                    {selectedVendor[txn.id] && !markAsAdvance[txn.id] && vendorBills.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-semibold text-slate-700">
+                          Allocate across 1 or multiple open bills (leave unchecked for FIFO):
+                        </p>
+                        <div className="max-h-44 overflow-y-auto border border-slate-200 rounded-lg bg-white divide-y divide-slate-100">
+                          {vendorBills.map((b) => {
+                            const due = Math.max(0, b.amount - b.paidAmount);
+                            const currentAlloc = txnMultiAllocs[b.id] || 0;
+                            const checked = currentAlloc > 0;
+                            return (
+                              <div key={b.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
+                                <label className="flex items-center gap-2 cursor-pointer min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => {
+                                      setMultiBillAllocs((prev) => {
+                                        const cur = { ...(prev[txn.id] || {}) };
+                                        if (cur[b.id]) {
+                                          delete cur[b.id];
+                                        } else {
+                                          const rem = Math.max(0, txn.amount - txnAllocTotal);
+                                          cur[b.id] = rem > 0 ? Math.min(due, rem) : Math.min(due, txn.amount);
+                                        }
+                                        return { ...prev, [txn.id]: cur };
+                                      });
+                                    }}
+                                    className="h-4 w-4 rounded border-slate-300"
+                                  />
+                                  <span className="font-mono font-semibold truncate">{b.billNo}</span>
+                                  <span className="text-slate-500 tabular-nums">Due {formatCurrency(due)}</span>
+                                </label>
+                                {checked && (
+                                  <input
+                                    type="number"
+                                    min="0.01"
+                                    max={Math.min(due, txn.amount)}
+                                    step="0.01"
+                                    value={currentAlloc}
+                                    onChange={(e) => {
+                                      const val = parseFloat(e.target.value) || 0;
+                                      setMultiBillAllocs((prev) => ({
+                                        ...prev,
+                                        [txn.id]: { ...(prev[txn.id] || {}), [b.id]: val },
+                                      }));
+                                    }}
+                                    className="w-24 px-2 py-1 text-right text-xs border border-slate-300 rounded tabular-nums"
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {txnAllocTotal > 0 && (
+                          <p className="text-[11px] text-slate-600 tabular-nums">
+                            Allocating {formatCurrency(txnAllocTotal)} of {formatCurrency(txn.amount)}
+                            {txnAllocTotal < txn.amount && (
+                              <span className="text-amber-700">
+                                {" "}· Remainder {formatCurrency(txn.amount - txnAllocTotal)} stays unallocated
+                              </span>
+                            )}
+                          </p>
+                        )}
+                      </div>
                     )}
                     <button type="button" onClick={() => handleManualPayment(txn.id)} disabled={!selectedVendor[txn.id] || isProcessing}
                       className="w-full min-h-[44px] flex items-center justify-center gap-1.5 bg-[#11633e] hover:bg-[#0d4f31] text-white py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 tabular-nums">
@@ -527,11 +740,35 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
       <WorkbenchHeader
         backHref="/accounts/bank-upload"
         backLabel="Bank Upload"
-        eyebrow={statement.bank}
+        eyebrow={`${statement.bank} · ${(statement.legalEntityName || resolveBankEntity(statement.bank).legalName)}`}
         title="Statement Reconciliation"
+        badge={
+          <span
+            className={`inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold text-white ${
+              (statement.legalEntity || resolveBankEntity(statement.bank).code) === "BCC"
+                ? "bg-purple-700"
+                : "bg-[#185ad8]"
+            }`}
+          >
+            {(statement.legalEntity || resolveBankEntity(statement.bank).code) === "BCC"
+              ? "BCC · BHARATH CYCLE CENTRE"
+              : "BCH · BHARATH CYCLE HUB"}
+          </span>
+        }
         subtitle={
           <span className="tabular-nums">
             {statement.fileName} · {statement.txnCount} transactions
+            {statement.impliedOpeningBalance !== null && statement.impliedOpeningBalance !== undefined
+              ? ` · Open: ₹${statement.impliedOpeningBalance.toLocaleString("en-IN")}`
+              : ""}
+            {statement.closingBalance !== null && statement.closingBalance !== undefined
+              ? ` · Close: ₹${statement.closingBalance.toLocaleString("en-IN")}`
+              : ""}
+            {statement.deduplicatedBalanceVariance !== null && statement.deduplicatedBalanceVariance !== undefined
+              ? Math.abs(statement.rawBalanceVariance || 0) > 0.01 && Math.abs(statement.deduplicatedBalanceVariance) <= 0.01
+                ? ` · Raw Sheet Var: ₹${(statement.rawBalanceVariance || 0).toLocaleString("en-IN")} → Deduplicated Net Var: ₹0.00`
+                : ` · Net Var: ₹${statement.deduplicatedBalanceVariance.toLocaleString("en-IN")}`
+              : ""}
           </span>
         }
         className="mb-3"
@@ -541,13 +778,47 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
       <div className="grid grid-cols-3 gap-2 mb-3">
         <KpiTile label="Credits" value={formatCurrency(statement.totalCredits)} tone="success" />
         <KpiTile label="Debits" value={formatCurrency(statement.totalDebits)} tone="danger" />
-        <KpiTile label="To Review" value={counts.UNMATCHED} tone="info" />
+        <KpiTile label="To Review" value={counts.PENDING_REVIEW} tone="info" />
+      </div>
+
+      {/* Search + Debit/Credit Toggle */}
+      <div className="flex flex-col sm:flex-row gap-2 mb-3">
+        <div className="relative flex-1">
+          <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchText}
+            onChange={(e) => {
+              setSearchText(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search narration, UTR / Txn ID, vendor, tag, or amount..."
+            className="w-full min-h-[40px] pl-9 pr-3 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+        </div>
+        <div className="flex gap-1 bg-white border border-slate-200 rounded-lg p-1 shrink-0">
+          {(["DEBIT", "CREDIT", "ALL"] as const).map((tp) => (
+            <button
+              key={tp}
+              type="button"
+              onClick={() => {
+                setTypeFilter(tp);
+                setPage(1);
+              }}
+              className={`min-h-[32px] px-3 rounded-md text-xs font-semibold transition-colors ${
+                typeFilter === tp ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {tp === "DEBIT" ? "Outflows (Dr)" : tp === "CREDIT" ? "Inflows (Cr)" : "All Types"}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Filters */}
       <search aria-label="Filter statement transactions" className="flex gap-1.5 overflow-x-auto scrollbar-hide mb-3 pb-1">
         {FILTERS.map((f) => (
-          <button key={f.key} type="button" aria-pressed={filter === f.key} onClick={() => { setFilter(f.key); setSelected(new Set()); }}
+          <button key={f.key} type="button" aria-pressed={filter === f.key} onClick={() => { setFilter(f.key); setSelected(new Set()); setPage(1); }}
             className={`shrink-0 min-h-[40px] px-3 rounded-lg text-xs font-semibold border transition-colors tabular-nums ${
               filter === f.key ? "bg-[#185ad8] text-white border-[#185ad8]" : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
             }`}>
@@ -644,7 +915,37 @@ export default function ReconcilePage({ params }: { params: Promise<{ id: string
         {filtered.length === 0 && (
           <div className="text-center py-8">
             <CheckCircle2 className="h-6 w-6 text-slate-300 mx-auto mb-1" />
-            <p className="text-xs text-slate-400">{filter === "UNMATCHED" ? "All transactions processed!" : "No transactions in this category"}</p>
+            <p className="text-xs text-slate-400">{filter === "PENDING_REVIEW" ? "All transactions reviewed!" : "No transactions in this category"}</p>
+          </div>
+        )}
+
+        {filtered.length > PAGE_SIZE && (
+          <div className="flex items-center justify-between pt-3 text-xs text-slate-600">
+            <span className="tabular-nums">
+              Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of{" "}
+              {filtered.length.toLocaleString("en-IN")} transactions
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white font-semibold disabled:opacity-40"
+              >
+                Prev
+              </button>
+              <span className="font-semibold tabular-nums">
+                Page {safePage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white font-semibold disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
           </div>
         )}
       </div>
