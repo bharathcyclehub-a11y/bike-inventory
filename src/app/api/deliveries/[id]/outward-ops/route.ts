@@ -6,6 +6,7 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { recomputeCurrentStock } from "@/lib/stock-location";
 import { classifyInvoiceLine } from "@/lib/deliveries/item-class";
+import { resolveInventoryUnitByScan } from "@/lib/units/barcode-resolution";
 import { syncBinStock } from "@/lib/units";
 import { createLogger } from "@/lib/logger";
 
@@ -411,10 +412,15 @@ export async function POST(
         }
 
         if (unitCode) {
-          const existingUnit = await tx.inventoryUnit.findFirst({
-            where: { unitCode: { equals: unitCode, mode: "insensitive" } },
-            select: { id: true, warehouseId: true, productId: true, assembledAt: true },
-          });
+          const resolvedReturnUnit = await resolveInventoryUnitByScan(
+            tx,
+            unitCode,
+            {
+              select: { id: true, warehouseId: true, productId: true, assembledAt: true },
+            },
+            { knownSkus: [sku], preferWarehouseId: delivery.warehouseId }
+          );
+          const existingUnit = resolvedReturnUnit.ok ? resolvedReturnUnit.unit : null;
           if (existingUnit) {
             const targetWhId = delivery.warehouseId ?? existingUnit.warehouseId;
             const validBin =
@@ -434,6 +440,8 @@ export async function POST(
                   stockDisposition === "RESTOCK_TO_FLOOR"
                     ? existingUnit.assembledAt
                       ? "ASSEMBLED"
+                      : validBin
+                      ? "PUT_AWAY"
                       : "RECEIVED"
                     : stockDisposition === "DAMAGED_QUARANTINE"
                     ? "DAMAGED"

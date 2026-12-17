@@ -284,6 +284,10 @@ const workspaceActionSchema = z.discriminatedUnion("action", [
     action: z.literal("lookup-unit"),
     warehouseId: z.string().min(1),
     barcode: z.string().trim().min(1, "Scan or enter a cycle barcode"),
+    allowReservedForDeliveryId: z.string().min(1).nullable().optional(),
+    expectedProductIds: z.array(z.string().min(1)).max(100).optional(),
+    expectedSkus: z.array(z.string().min(1)).max(100).optional(),
+    orderNo: z.string().max(60).optional(),
   }),
 ]);
 
@@ -362,6 +366,10 @@ export async function POST(req: NextRequest) {
       warehouseName: access.sourceWh.name,
       rawCode: body.barcode,
       allowedStoreIds: access.assignedStores,
+      allowReservedForDeliveryId: body.allowReservedForDeliveryId ?? null,
+      expectedProductIds: body.expectedProductIds,
+      expectedSkus: body.expectedSkus,
+      orderNo: body.orderNo ?? null,
     });
     if (!lookup.ok) {
       return errorResponse(lookup.reason, lookup.httpStatus);

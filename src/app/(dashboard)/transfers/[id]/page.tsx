@@ -86,12 +86,14 @@ interface TransferDetail {
     productId: string;
     quantity: number;
     receivedQty: number | null;
+    isSerialized?: boolean;
     product: { id: string; name: string; sku: string };
     fromBin: { id: string; code: string; name: string } | null;
     toBin: { id: string; code: string; name: string } | null;
   }>;
   units: DispatchedUnitRow[];
   availableSourceUnits: AvailableSourceUnit[];
+  availableSourceUnitsTotal?: number;
   destBins: Array<{ id: string; code: string; name: string }>;
   actions: Action[];
   canApprove: boolean;
@@ -121,8 +123,9 @@ export default function TransferDetailPage({
   const [banner, setBanner] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Scan & Send scanned unit codes
-  const [outwardCodes, setOutwardCodes] = useState<string[]>([]);
+  // Scan & Send backend-verified units
+  const [scannedUnits, setScannedUnits] = useState<AvailableSourceUnit[]>([]);
+  const [scanningOutward, setScanningOutward] = useState(false);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
 
   // Receive Stock state
@@ -193,21 +196,23 @@ export default function TransferDetailPage({
   const isReceiveStep = order.status === "IN_TRANSIT" && order.actions.includes("receive");
   const canCancel = order.actions.includes("cancel");
 
-  const hasSerializedSourceUnits = order.availableSourceUnits.length > 0;
+  const isLineSerialized = (item: TransferDetail["items"][number]) =>
+    Boolean(item.isSerialized) ||
+    order.availableSourceUnits.some((u) => u.productId === item.productId) ||
+    scannedUnits.some((u) => u.productId === item.productId);
+
+  const hasSerializedSourceUnits =
+    order.items.some((item) => isLineSerialized(item)) || order.availableSourceUnits.length > 0;
   const totalOrdered = order.items.reduce((s, i) => s + i.quantity, 0);
 
-  // Map scanned unitCodes to their full AvailableSourceUnit details
-  const scannedUnitObjects = outwardCodes
-    .map((code) =>
-      order.availableSourceUnits.find((u) => u.unitCode.toUpperCase() === code.toUpperCase())
-    )
-    .filter((u): u is AvailableSourceUnit => Boolean(u));
+  const scannedUnitObjects = scannedUnits;
+  const outwardCodes = scannedUnits.map((u) => u.unitCode);
 
-  // Count non-serialized units that automatically travel alongside scanned cycles
-  const nonSerialQty = order.items.reduce((sum, item) => {
-    const anyLiveUnits = order.availableSourceUnits.some((u) => u.productId === item.productId);
-    return sum + (anyLiveUnits ? 0 : item.quantity);
-  }, 0);
+  // Count non-serialized units (spares/accessories) that automatically travel alongside scanned cycles
+  const nonSerialQty = order.items.reduce(
+    (sum, item) => sum + (isLineSerialized(item) ? 0 : item.quantity),
+    0
+  );
 
   const totalSendingCount = hasSerializedSourceUnits
     ? scannedUnitObjects.length + nonSerialQty
@@ -217,91 +222,87 @@ export default function TransferDetailPage({
   async function handleScanOutward(raw: string): Promise<boolean> {
     if (!order) return false;
     setActionError(null);
-    let clean = raw.trim();
-    if (clean.toUpperCase().startsWith("UNIT:")) clean = clean.slice(5).trim();
+    const clean = raw.trim();
     if (!clean) return false;
 
-    if (outwardCodes.some((c) => c.toUpperCase() === clean.toUpperCase())) {
+    if (!order.fromWarehouse?.id) {
+      setActionError("Source location is missing on this transfer.");
+      return false;
+    }
+
+    if (scannedUnits.some((u) => u.unitCode.toUpperCase() === clean.toUpperCase())) {
       setActionError(`Cycle ${clean} is already scanned.`);
       return false;
     }
 
-    let unit = order.availableSourceUnits.find(
-      (u) => u.unitCode.toUpperCase() === clean.toUpperCase()
-    );
-
-    if (!unit && order.fromWarehouse?.id) {
-      const lookup = await apiTry<{
-        ok: boolean;
-        unit: {
-          id: string;
-          unitCode: string;
-          productId: string;
-          productName: string;
-          productSku: string;
-          binCode: string | null;
-        };
-      }>("/api/transfer-orders/workspace", {
-        method: "POST",
-        json: {
-          action: "lookup-unit",
-          warehouseId: order.fromWarehouse.id,
-          barcode: clean,
-        },
-      });
-      if (lookup.error || !lookup.data?.unit) {
-        setActionError(
-          lookup.error ??
-            `Cycle "${clean}" is not available in ${order.fromWarehouse?.name ?? "this location"}.`
-        );
-        return false;
-      }
-      const liveUnit = lookup.data.unit;
-      unit = {
-        id: liveUnit.id,
-        unitCode: liveUnit.unitCode,
-        productId: liveUnit.productId,
-        status: "ASSEMBLED",
-        assembledAt: null,
-        nonAssemblable: false,
-        reservedForDeliveryId: null,
-        bin: liveUnit.binCode ? { id: liveUnit.binCode, code: liveUnit.binCode } : null,
-        product: { name: liveUnit.productName, sku: liveUnit.productSku },
+    setScanningOutward(true);
+    const lookup = await apiTry<{
+      ok: boolean;
+      unit: {
+        id: string;
+        unitCode: string;
+        productId: string;
+        productName: string;
+        productSku: string;
+        binCode: string | null;
       };
-      const matchesOrderLine = order.items.some((i) => i.productId === unit!.productId);
-      if (!matchesOrderLine) {
-        setActionError(`Cycle ${unit.unitCode} (${unit.product.sku}) is not on request ${order.orderNo}.`);
-        return false;
-      }
-      setOrder((prev) =>
-        prev
-          ? {
-              ...prev,
-              availableSourceUnits: prev.availableSourceUnits.some((u) => u.id === unit!.id)
-                ? prev.availableSourceUnits
-                : [unit!, ...prev.availableSourceUnits],
-            }
-          : prev
+    }>("/api/transfer-orders/workspace", {
+      method: "POST",
+      json: {
+        action: "lookup-unit",
+        warehouseId: order.fromWarehouse.id,
+        barcode: clean,
+        allowReservedForDeliveryId: order.deliveryId,
+        expectedProductIds: order.items.map((i) => i.productId),
+        expectedSkus: order.items.map((i) => i.product.sku),
+        orderNo: order.orderNo,
+      },
+    });
+    setScanningOutward(false);
+
+    if (lookup.error || !lookup.data?.unit) {
+      setActionError(
+        lookup.error ??
+          `Cycle "${clean}" is not available in ${order.fromWarehouse?.name ?? "this location"}.`
       );
+      return false;
     }
 
-    if (!unit) {
-      setActionError(
-        `Cycle "${clean}" is not an available cycle for this transfer in ${order.fromWarehouse?.name ?? "this location"}.`
-      );
+    const liveUnit = lookup.data.unit;
+    if (scannedUnits.some((u) => u.id === liveUnit.id)) {
+      setActionError(`Cycle ${liveUnit.unitCode} is already scanned.`);
+      return false;
+    }
+
+    const existingPreview = order.availableSourceUnits.find((u) => u.id === liveUnit.id);
+    const unit: AvailableSourceUnit = existingPreview ?? {
+      id: liveUnit.id,
+      unitCode: liveUnit.unitCode,
+      productId: liveUnit.productId,
+      status: "PUT_AWAY",
+      assembledAt: null,
+      nonAssemblable: false,
+      reservedForDeliveryId: order.deliveryId,
+      bin: liveUnit.binCode ? { id: liveUnit.binCode, code: liveUnit.binCode } : null,
+      product: { name: liveUnit.productName, sku: liveUnit.productSku },
+    };
+
+    const matchesOrderLine = order.items.some((i) => i.productId === unit.productId);
+    if (!matchesOrderLine) {
+      setActionError(`Cycle ${unit.unitCode} (${unit.product.sku}) is not on request ${order.orderNo}.`);
       return false;
     }
 
     const wantedForProd = order.items
       .filter((i) => i.productId === unit.productId)
       .reduce((s, i) => s + i.quantity, 0);
-    const alreadyForProd = scannedUnitObjects.filter((u) => u.productId === unit.productId).length;
+    const alreadyForProd = scannedUnits.filter((u) => u.productId === unit.productId).length;
     if (alreadyForProd >= wantedForProd) {
       setActionError(`Already scanned all ${wantedForProd} needed for ${unit.product.name}.`);
       return false;
     }
 
-    setOutwardCodes((prev) => [...prev, unit.unitCode]);
+    setScannedUnits((prev) => [...prev, unit]);
     return true;
   }
 
@@ -328,7 +329,7 @@ export default function TransferDetailPage({
       ? ` Remaining units stayed open on ${res.data.balanceOrderNo}.`
       : "";
     setBanner(`${res.data.message} to ${order?.toWarehouse?.name ?? "destination"}.${balMsg}`);
-    setOutwardCodes([]);
+    setScannedUnits([]);
     await refresh();
   }
 
@@ -566,17 +567,15 @@ export default function TransferDetailPage({
             )}
           </div>
 
-          {/* Scanner Row */}
-          {hasSerializedSourceUnits && (
-            <InlineBarcodeInput
-              label="Scan cycle barcode to send"
-              placeholder="Scan cycle barcode"
-              buttonLabel="Add"
-              loading={busy}
-              autoFocus
-              onScan={handleScanOutward}
-            />
-          )}
+          {/* Scanner Row — Always active on Send step */}
+          <InlineBarcodeInput
+            label="Scan cycle barcode to send"
+            placeholder="Scan cycle barcode"
+            buttonLabel="Add"
+            loading={busy || scanningOutward}
+            autoFocus
+            onScan={handleScanOutward}
+          />
 
           {/* Transfer Line Cards with Progress Bars & Scanned Chips */}
           <div className="space-y-2.5">
@@ -590,6 +589,7 @@ export default function TransferDetailPage({
             </div>
 
             {order.items.map((item) => {
+              const serializedLine = isLineSerialized(item);
               const availForLine = order.availableSourceUnits.filter(
                 (u) => u.productId === item.productId
               );
@@ -608,7 +608,7 @@ export default function TransferDetailPage({
                       {item.product.name}
                     </p>
                     <span className="font-mono text-xs font-medium text-slate-700 whitespace-nowrap tabular-nums shrink-0">
-                      {availForLine.length > 0 || scannedForLine.length > 0
+                      {serializedLine
                         ? `Scanned ${scannedForLine.length} / ${item.quantity}`
                         : `Qty ${item.quantity}`}
                     </span>
@@ -619,7 +619,7 @@ export default function TransferDetailPage({
                     <div
                       className="h-full rounded-full bg-[#059669] transition-all"
                       style={{
-                        width: `${availForLine.length === 0 && !hasSerializedSourceUnits ? 100 : pct}%`,
+                        width: `${!serializedLine ? 100 : pct}%`,
                       }}
                     />
                   </div>
@@ -650,9 +650,7 @@ export default function TransferDetailPage({
                             type="button"
                             aria-label={`Remove ${u.unitCode}`}
                             onClick={() =>
-                              setOutwardCodes((prev) =>
-                                prev.filter((c) => c.toUpperCase() !== u.unitCode.toUpperCase())
-                              )
+                              setScannedUnits((prev) => prev.filter((s) => s.id !== u.id))
                             }
                             className="h-8 w-8 rounded-md inline-flex items-center justify-center text-slate-400 hover:bg-slate-200 hover:text-slate-900 cursor-pointer"
                           >
@@ -664,28 +662,24 @@ export default function TransferDetailPage({
                   )}
 
                   {/* Quick-tap available chips OR 0-here tag */}
-                  {availForLine.length === 0 && hasSerializedSourceUnits ? (
+                  {availForLine.length === 0 && serializedLine ? (
                     <span className="inline-flex items-center rounded border border-slate-200 bg-[#F8FAFC] px-2 py-0.5 text-xs font-medium text-slate-500">
-                      0 in stock here
+                      0 transferable in stock here — scan barcode above to verify reason
                     </span>
                   ) : (
                     scannedForLine.length < item.quantity &&
                     availForLine.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-0.5">
                         {availForLine
-                          .filter(
-                            (u) =>
-                              !outwardCodes.some(
-                                (c) => c.toUpperCase() === u.unitCode.toUpperCase()
-                              )
-                          )
+                          .filter((u) => !scannedUnits.some((s) => s.id === u.id))
                           .slice(0, 6)
                           .map((u) => (
                             <button
                               key={u.id}
                               type="button"
-                              onClick={() => handleScanOutward(u.unitCode)}
-                              className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] hover:border-slate-900 px-2.5 py-1 font-mono text-xs font-medium text-slate-800 cursor-pointer"
+                              disabled={scanningOutward}
+                              onClick={() => void handleScanOutward(u.unitCode)}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] hover:border-slate-900 px-2.5 py-1 font-mono text-xs font-medium text-slate-800 cursor-pointer disabled:opacity-50"
                             >
                               <span>+ {u.unitCode}</span>
                               {u.bin && (
@@ -778,17 +772,15 @@ export default function TransferDetailPage({
             </p>
           </div>
 
-          {/* Scanner Row + Optional Bin Selector */}
-          {totalDispatchedUnits > 0 && (
-            <InlineBarcodeInput
-              label="Scan arriving cycle"
-              placeholder="Scan arriving cycle"
-              buttonLabel="Add"
-              loading={busy}
-              autoFocus
-              onScan={handleReceiveScan}
-            />
-          )}
+          {/* Scanner Row — Always active on Receive step */}
+          <InlineBarcodeInput
+            label="Scan arriving cycle"
+            placeholder="Scan arriving cycle"
+            buttonLabel="Add"
+            loading={busy}
+            autoFocus
+            onScan={handleReceiveScan}
+          />
 
           {order.destBins.length > 0 && (
             <select

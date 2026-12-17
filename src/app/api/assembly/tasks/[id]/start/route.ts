@@ -11,21 +11,13 @@ import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
 import { requireWarehouseAssemblyBin } from "@/lib/units/assembly-bin";
 import { placeUnitsInBin } from "@/lib/units/bins";
+import { doesScanMatchUnit } from "@/lib/units/barcode-resolution";
 
 const log = createLogger("assembly:start");
 
 const startBodySchema = z.object({
   scannedCode: z.string().trim().optional(),
 });
-
-function matchesUnitBarcode(raw: string | undefined, unitCode: string, frameNumber?: string | null): boolean {
-  if (!raw) return false;
-  const cleaned = raw.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
-  if (!cleaned) return false;
-  if (cleaned === unitCode.toUpperCase()) return true;
-  if (frameNumber && cleaned === frameNumber.trim().toUpperCase()) return true;
-  return false;
-}
 
 export async function POST(
   req: NextRequest,
@@ -39,7 +31,14 @@ export async function POST(
 
     const task = await prisma.assemblyTask.findUnique({
       where: { id },
-      include: { unit: true, warehouse: { select: { id: true, storeId: true } } },
+      include: {
+        unit: {
+          include: {
+            product: { select: { sku: true, name: true } },
+          },
+        },
+        warehouse: { select: { id: true, storeId: true } },
+      },
     });
 
     if (!task) return errorResponse("Assembly task not found", 404);
@@ -59,11 +58,14 @@ export async function POST(
       return errorResponse("Task is already completed", 400);
     }
 
-    if (!matchesUnitBarcode(body.scannedCode, task.unit.unitCode, task.unit.frameNumber)) {
-      return errorResponse(
-        `Scan the exact barcode for ${task.unit.unitCode} to start this job.`,
-        400
-      );
+    const matchCheck = doesScanMatchUnit(body.scannedCode, {
+      unitCode: task.unit.unitCode,
+      frameNumber: task.unit.frameNumber,
+      publicQrToken: task.unit.publicQrToken,
+      productSku: task.unit.product.sku,
+    });
+    if (!matchCheck.matched) {
+      return errorResponse(matchCheck.reason, 400);
     }
 
     // One active job per mechanic (IN_PROGRESS or ON_HOLD)
@@ -104,13 +106,14 @@ export async function POST(
         },
       });
 
-      await tx.inventoryUnit.update({
-        where: { id: task.unitId },
-        data: { status: "IN_ASSEMBLY" },
-      });
-
-      // Confirm physical movement into the Assembly Bin on barcode scan at start (not at assignment).
+      // Confirm physical movement into the Assembly Bin & IN_ASSEMBLY status on first build start.
+      // For FINAL_QC and DISPLAY_PREP, keep the assembled unit's sellable status intact.
       if (task.activityType === "ASSEMBLY") {
+        await tx.inventoryUnit.update({
+          where: { id: task.unitId },
+          data: { status: "IN_ASSEMBLY" },
+        });
+
         const asmBin = await requireWarehouseAssemblyBin(tx, task.warehouseId);
         if (task.unit.binId !== asmBin.id) {
           await placeUnitsInBin(tx, [task.unitId], asmBin.id);

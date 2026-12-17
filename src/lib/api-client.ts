@@ -125,6 +125,34 @@ const DEFAULT_CLIENT_TTL_MS = 25_000;
 const STALE_REVALIDATE_AFTER_MS = 8_000;
 const MAX_CLIENT_CACHE_ENTRIES = 120;
 
+/**
+ * Live operational endpoints where barcode scans, unit statuses, task queues, stock transfers,
+ * and outward manifests mutate across staff devices in real time — never serve stale 25s GET
+ * cache entries unless a caller explicitly opts in with `cacheTtlMs > 0`.
+ */
+const LIVE_OPERATIONAL_API_PREFIXES = [
+  "/api/assembly",
+  "/api/transfer-orders",
+  "/api/deliveries",
+  "/api/units",
+  "/api/inbound",
+  "/api/stock",
+  "/api/bins",
+  "/api/stock-counts",
+];
+
+function defaultClientTtlForUrl(url: string): number {
+  const path = url.split("?")[0];
+  if (
+    LIVE_OPERATIONAL_API_PREFIXES.some(
+      (prefix) => path === prefix || path.startsWith(`${prefix}/`)
+    )
+  ) {
+    return 0;
+  }
+  return DEFAULT_CLIENT_TTL_MS;
+}
+
 const clientGetCache = new Map<string, ClientCacheEntry>();
 const clientInflight = new Map<string, Promise<ApiEnvelope<unknown>>>();
 
@@ -190,7 +218,7 @@ export async function apiFetchEnvelope<T = unknown>(
   init: ApiInit = {}
 ): Promise<ApiEnvelope<T>> {
   const method = (init.method || "GET").toUpperCase();
-  const ttlMs = init.cacheTtlMs ?? DEFAULT_CLIENT_TTL_MS;
+  const ttlMs = init.cacheTtlMs ?? defaultClientTtlForUrl(url);
   const canUseClientCache =
     typeof window !== "undefined" &&
     method === "GET" &&

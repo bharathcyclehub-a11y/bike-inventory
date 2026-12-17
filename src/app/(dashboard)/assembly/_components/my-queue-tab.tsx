@@ -53,23 +53,49 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
     unitCode: string;
     productName: string;
   } | null>(null);
+  const [finalQcOffer, setFinalQcOffer] = useState<{
+    unitCode: string;
+    productName: string;
+    alreadyQcPassed: boolean;
+  } | null>(null);
+  const [completeInitialCode, setCompleteInitialCode] = useState<string | undefined>(undefined);
   const [showHold, setShowHold] = useState(false);
   const [showComplete, setShowComplete] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  async function handleSelfStart(code: string, level?: AssemblyLevelValue): Promise<boolean> {
+  async function handleSelfStart(
+    code: string,
+    level?: AssemblyLevelValue,
+    activityType?: "ASSEMBLY" | "FINAL_QC"
+  ): Promise<boolean | "warning"> {
     setBusy(true);
     const { data, error } = await apiTry<{
       started?: boolean;
+      alreadyActive?: boolean;
+      matchActiveBuild?: boolean;
+      canStartFinalQc?: boolean;
+      alreadyQcPassed?: boolean;
+      taskId?: string;
+      activityType?: "ASSEMBLY" | "DISPLAY_PREP" | "FINAL_QC";
       needsLevel?: boolean;
       scannedCode?: string;
       suggestedLevel?: AssemblyLevelValue;
       unitCode?: string;
       productName?: string;
-      unit?: { id: string; unitCode: string; productName: string; sku: string };
+      unit?: {
+        id: string;
+        unitCode: string;
+        productName: string;
+        sku: string;
+        lastFinalQcAt?: string | null;
+      };
     }>("/api/assembly/tasks/self-start", {
       method: "POST",
-      json: { scannedCode: code, ...(level ? { level } : {}) },
+      json: {
+        scannedCode: code,
+        ...(level ? { level } : {}),
+        ...(activityType ? { activityType } : {}),
+      },
     });
     setBusy(false);
 
@@ -78,7 +104,54 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
       return false;
     }
 
+    if (data.matchActiveBuild) {
+      setLevelPrompt(null);
+      setFinalQcOffer(null);
+      setScanPromptCode(null);
+      const resolvedTaskId = data.taskId ?? activeTask?.id;
+      const resolvedActivity = data.activityType ?? activeTask?.activityType ?? "ASSEMBLY";
+      const resolvedUnitCode = data.unitCode ?? activeTask?.unit.unitCode ?? code;
+
+      if (resolvedActivity === "ASSEMBLY" && resolvedTaskId) {
+        setBusy(true);
+        const completeRes = await apiTry(`/api/assembly/tasks/${resolvedTaskId}/complete`, {
+          method: "POST",
+          json: { scannedCode: code },
+        });
+        setBusy(false);
+        if (completeRes.error) {
+          log.error("direct complete failed", { taskId: resolvedTaskId, status: completeRes.status });
+          setScanError(completeRes.error);
+          return false;
+        }
+        onSuccess(
+          `Great job! ${resolvedUnitCode} marked assembled & credited to your workshop earnings.`
+        );
+        onChanged();
+        return true;
+      }
+
+      setCompleteInitialCode(resolvedUnitCode);
+      setShowComplete(true);
+      if (!activeTask || activeTask.id !== resolvedTaskId) {
+        onChanged();
+      }
+      return true;
+    }
+
+    if (data.canStartFinalQc && data.unit) {
+      setLevelPrompt(null);
+      setScanPromptCode(null);
+      setFinalQcOffer({
+        unitCode: data.unit.unitCode,
+        productName: data.unit.productName,
+        alreadyQcPassed: Boolean(data.alreadyQcPassed),
+      });
+      return "warning";
+    }
+
     if (data.needsLevel && data.unit) {
+      setFinalQcOffer(null);
       setLevelPrompt({
         scannedCode: data.scannedCode || code,
         suggestedLevel: data.suggestedLevel || "A85",
@@ -89,70 +162,28 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
     }
 
     setLevelPrompt(null);
+    setFinalQcOffer(null);
     setScanPromptCode(null);
-    onSuccess(`Started building ${data.unitCode ?? code}${data.productName ? ` · ${data.productName}` : ""}`);
+    const labelUnit = data.unitCode ?? code;
+    const labelProd = data.productName ? ` · ${data.productName}` : "";
+    if (data.activityType === "FINAL_QC") {
+      onSuccess(`Started 6-Point Final QC for ${labelUnit}${labelProd}`);
+    } else if (data.activityType === "DISPLAY_PREP") {
+      onSuccess(`Started Display Prep (Pedal Fixing) for ${labelUnit}${labelProd}`);
+    } else {
+      onSuccess(`Started building ${labelUnit}${labelProd}`);
+    }
     onChanged();
     return true;
   }
 
-  async function handleBarcodeValue(raw: string): Promise<boolean> {
-    const code = raw.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
+  async function handleBarcodeValue(raw: string): Promise<boolean | "warning"> {
+    const code = raw.trim();
     if (!code) return false;
     setScanError("");
     setLevelPrompt(null);
-
-    if (
-      activeTask &&
-      (activeTask.unit.unitCode.toUpperCase() === code ||
-        (activeTask.unit.frameNumber ?? "").toUpperCase() === code)
-    ) {
-      setScanPromptCode(null);
-      if ((activeTask.activityType ?? "ASSEMBLY") === "ASSEMBLY") {
-        setBusy(true);
-        const { error, status } = await apiTry(`/api/assembly/tasks/${activeTask.id}/complete`, {
-          method: "POST",
-          json: { scannedCode: code },
-        });
-        setBusy(false);
-        if (error) {
-          log.error("direct complete failed", { taskId: activeTask.id, status });
-          setScanError(error);
-          return false;
-        }
-        onSuccess(`Great job! ${activeTask.unit.unitCode} marked assembled & credited to your workshop earnings.`);
-        onChanged();
-        return true;
-      }
-      setShowComplete(true);
-      return true;
-    }
-
-    const matchingPending = pendingTasks.find(
-      (t) => t.unit.unitCode.toUpperCase() === code || (t.unit.frameNumber ?? "").toUpperCase() === code
-    );
-    if (matchingPending) {
-      setScanPromptCode(null);
-      return await handleStart(matchingPending.id, code);
-    }
-
-    // Independently claim & start any unassigned or urgent box in the mechanic's warehouse
+    setFinalQcOffer(null);
     return await handleSelfStart(code);
-  }
-
-  async function handleStart(taskId: string, scannedCode: string): Promise<boolean> {
-    setBusy(true);
-    const { error, status } = await apiTry(`/api/assembly/tasks/${taskId}/start`, {
-      method: "POST",
-      json: { scannedCode },
-    });
-    setBusy(false);
-    if (error) {
-      log.error("start failed", { taskId, status });
-      setScanError(error);
-      return false;
-    }
-    onChanged();
-    return true;
   }
 
   function promptScanToStart(unitCode: string) {
@@ -208,7 +239,49 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
         )}
       </div>
       {scanError && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{scanError}</div>
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs font-medium text-rose-800"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" aria-hidden="true" />
+          <span>{scanError}</span>
+        </div>
+      )}
+      {finalQcOffer && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 space-y-2.5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-xs font-bold text-slate-900">
+                Cycle <span className="font-mono text-[#185ad8]">{finalQcOffer.unitCode}</span> is already assembled
+              </p>
+              <p className="text-[11px] text-slate-700 mt-0.5">
+                {finalQcOffer.productName} ·{" "}
+                {finalQcOffer.alreadyQcPassed
+                  ? "6-Point Final QC has already passed — tap below if you need to re-run Final QC."
+                  : "6-Point Final QC is required before customer handover."}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFinalQcOffer(null)}
+              className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+          <Button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleSelfStart(finalQcOffer.unitCode, undefined, "FINAL_QC")}
+            className="min-h-[44px] w-full gap-1.5 bg-[#185ad8] text-xs font-bold text-white hover:bg-[#1047b3]"
+          >
+            <CheckCircle className="h-4 w-4" aria-hidden="true" />
+            <span>Start 6-Point Final QC</span>
+          </Button>
+        </div>
       )}
       {levelPrompt && (
         <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5">
@@ -336,6 +409,7 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
               <Button
                 onClick={() => {
                   unlockScanAudio();
+                  setCompleteInitialCode(undefined);
                   setShowComplete(true);
                 }}
                 disabled={busy}
@@ -465,10 +539,21 @@ export function MyQueueTab({ tasks, loading, onChanged, onSuccess }: MyQueueTabP
       {showComplete && activeTask && (
         <CompleteModal
           task={activeTask}
-          onClose={() => setShowComplete(false)}
+          initialScannedCode={completeInitialCode}
+          onClose={() => {
+            setShowComplete(false);
+            setCompleteInitialCode(undefined);
+          }}
           onCompleted={(unitCode) => {
             setShowComplete(false);
-            onSuccess(`Great job! ${unitCode} marked assembled & credited to your workshop earnings.`);
+            setCompleteInitialCode(undefined);
+            if (activeTask.activityType === "FINAL_QC") {
+              onSuccess(`Final QC completed for ${unitCode} — ready for customer handover.`);
+            } else if (activeTask.activityType === "DISPLAY_PREP") {
+              onSuccess(`Display Prep (Pedal Fixing) completed for ${unitCode}.`);
+            } else {
+              onSuccess(`Great job! ${unitCode} marked assembled & credited to your workshop earnings.`);
+            }
             onChanged();
           }}
         />

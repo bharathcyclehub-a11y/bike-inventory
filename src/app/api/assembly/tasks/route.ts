@@ -13,7 +13,7 @@ import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
 import { notifyAssemblyAssigned } from "@/lib/notify/stock-audit";
 import { requireWarehouseAssemblyBin } from "@/lib/units/assembly-bin";
-import { getEligibleActivities } from "@/lib/units/activity-eligibility";
+import { checkUnitActivityEligibility } from "@/lib/units/activity-eligibility";
 import type { AssemblyActivityType, AssemblyAssignmentMode, AssemblyLevel, Prisma } from "@prisma/client";
 
 const log = createLogger("assembly:tasks");
@@ -249,7 +249,10 @@ export async function GET(req: NextRequest) {
           inboundShipment?.brand?.vendors[0]?.vendorId ??
           unit.product.brand.vendors[0]?.vendorId ??
           null;
-        const { startedAt, holdStartedAt, totalHoldSeconds, completedAt, ...safeTask } = t;
+        const { startedAt, holdStartedAt, totalHoldSeconds, ...safeTask } = t;
+        void startedAt;
+        void holdStartedAt;
+        void totalHoldSeconds;
         const taskRow = isAdmin
           ? { ...t, unit: { ...unit, reservedFor: reservedFor(reservedForDelivery), vendorId } }
           : { ...safeTask, unit: { ...unit, reservedFor: reservedFor(reservedForDelivery), vendorId } };
@@ -312,8 +315,10 @@ function awaitingBase(): Prisma.InventoryUnitWhereInput {
   return {
     assembledAt: null,
     nonAssemblable: false,
+    unitCondition: "SELL",
     status: { in: ["RECEIVED", "PUT_AWAY"] },
     assemblyTasks: { none: { status: { in: [...OPEN_TASK_STATUSES] } } },
+    transferItems: { none: { transferOrder: { status: "IN_TRANSIT" } } },
   };
 }
 
@@ -490,6 +495,7 @@ const assignBodySchema = assemblyTaskCreateSchema
     assignedToId: z.string().min(1).nullable().optional(),
     activityType: z.enum(["ASSEMBLY", "DISPLAY_PREP", "FINAL_QC"]).optional(),
     assignmentMode: z.enum(["INDIVIDUAL", "TEAM"]).optional(),
+    deliveryId: z.string().min(1).nullable().optional(),
   })
   .refine((b) => !!b.unitId || (b.unitIds && b.unitIds.length > 0), { message: "Choose a bicycle", path: ["unitIds"] })
   .refine((b) => b.assignmentMode === "TEAM" || Boolean(b.assignedToId), {
@@ -530,6 +536,7 @@ export async function POST(req: NextRequest) {
       notes,
       activityType: rawActivityType,
       assignmentMode: rawAssignmentMode,
+      deliveryId: sentDeliveryId,
     } = parsed.data;
     const activityType: AssemblyActivityType = rawActivityType ?? "ASSEMBLY";
     const assignmentMode: AssemblyAssignmentMode = rawAssignmentMode ?? "INDIVIDUAL";
@@ -578,6 +585,11 @@ export async function POST(req: NextRequest) {
           include: {
             product: { select: { id: true, name: true, sku: true, assemblyLevel: true } },
             warehouse: { select: { id: true, storeId: true, name: true } },
+            transferItems: {
+              where: { transferOrder: { status: "IN_TRANSIT" } },
+              select: { transferOrder: { select: { orderNo: true } } },
+              take: 1,
+            },
           },
         });
         productNames = units.map((u) => u.product.name);
@@ -600,18 +612,23 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        if (activityType === "ASSEMBLY") {
-          const assembled = units.find((u) => u.assembledAt);
-          if (assembled) throw new Refusal(`Unit ${assembled.unitCode} is already assembled`);
-          const noAssembly = units.find((u) => u.nonAssemblable);
-          if (noAssembly) throw new Refusal(`Unit ${noAssembly.unitCode} is in a non-assemblable bin — it needs no build`);
-        } else {
-          for (const u of units) {
-            const elig = getEligibleActivities(u);
-            if (!elig.eligible.includes(activityType)) {
-              const lockedReason = elig.locked.find((l) => l.activity === activityType)?.reason ?? "Not eligible";
-              throw new Refusal(`Unit ${u.unitCode}: ${lockedReason}`);
-            }
+        for (const u of units) {
+          const elig = checkUnitActivityEligibility(
+            {
+              unitCode: u.unitCode,
+              productName: u.product.name,
+              status: u.status,
+              unitCondition: u.unitCondition,
+              nonAssemblable: u.nonAssemblable,
+              assembledAt: u.assembledAt,
+              lastFinalQcAt: u.lastFinalQcAt,
+              saleInvoiceNo: u.saleInvoiceNo,
+              inTransitOrderNo: u.transferItems[0]?.transferOrder.orderNo ?? null,
+            },
+            activityType
+          );
+          if (!elig.ok) {
+            throw new Refusal(elig.reason, elig.httpStatus);
           }
         }
 
@@ -677,7 +694,10 @@ export async function POST(req: NextRequest) {
           data: units.map((u) => ({
             unitId: u.id,
             warehouseId: u.warehouseId,
-            deliveryId: activityType === "FINAL_QC" ? (u.reservedForDeliveryId ?? null) : null,
+            deliveryId:
+              activityType === "FINAL_QC"
+                ? (sentDeliveryId ?? u.reservedForDeliveryId ?? null)
+                : null,
             level: levelByProduct.get(u.product.id)!.level,
             activityType,
             assignmentMode,

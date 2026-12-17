@@ -12,6 +12,7 @@ import { createLogger } from "@/lib/logger";
 import { requireWarehouseAssemblyBin } from "@/lib/units/assembly-bin";
 import { placeUnitsInBin } from "@/lib/units/bins";
 import { validateFinalQcChecklist } from "@/lib/units/qc-checklist";
+import { doesScanMatchUnit } from "@/lib/units/barcode-resolution";
 
 const log = createLogger("assembly:complete");
 
@@ -94,16 +95,14 @@ export async function POST(
       return errorResponse(`Cycle ${task.unit.unitCode} is already assembled`, 409);
     }
 
-    const cleanedScan = scannedCode?.trim().replace(/^UNIT:/i, "").trim().toUpperCase() ?? "";
-    const unitMatches =
-      cleanedScan.length > 0 &&
-      (cleanedScan === task.unit.unitCode.toUpperCase() ||
-        (task.unit.frameNumber ? cleanedScan === task.unit.frameNumber.trim().toUpperCase() : false));
-    if (!unitMatches) {
-      return errorResponse(
-        `Scan the exact barcode for ${task.unit.unitCode} to confirm completion.`,
-        400
-      );
+    const scanMatch = doesScanMatchUnit(scannedCode, {
+      unitCode: task.unit.unitCode,
+      frameNumber: task.unit.frameNumber,
+      publicQrToken: task.unit.publicQrToken,
+      productSku: task.unit.product.sku,
+    });
+    if (!scanMatch.matched) {
+      return errorResponse(scanMatch.reason, 400);
     }
 
     const finalPhotoUrl = photoUrl?.trim() || task.photoUrl?.trim() || null;
@@ -183,7 +182,7 @@ export async function POST(
             lastFinalQcById: mechanicId,
             lastFinalQcTaskId: id,
             lastFinalQcDeliveryId: task.deliveryId ?? task.unit.reservedForDeliveryId ?? null,
-            status: task.unit.status === "IN_ASSEMBLY" ? "ASSEMBLED" : task.unit.status,
+            status: task.unit.status === "RESERVED" ? "RESERVED" : "ASSEMBLED",
           },
         });
       } else if (task.activityType === "DISPLAY_PREP") {

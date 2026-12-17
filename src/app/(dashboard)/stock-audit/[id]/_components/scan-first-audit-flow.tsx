@@ -100,7 +100,7 @@ export function ScanFirstAuditFlow({
   const [bulkMultiplier, setBulkMultiplier] = useState<number>(1);
   const [confirmZeroToggle, setConfirmZeroToggle] = useState(false);
   const [savingBin, setSavingBin] = useState(false);
-  const [showItemCamera, setShowItemCamera] = useState(false);
+  const [showItemCamera, setShowItemCamera] = useState(true);
 
   // Typing-first SKU / Name search + quantity state
   const [skuQuery, setSkuQuery] = useState("");
@@ -523,7 +523,7 @@ export function ScanFirstAuditFlow({
         <LiveBarcodeCamera
           placeholder="Type or scan rack code (e.g. A_BIN)…"
           busy={scanBinBusy}
-          autoStartCamera={false}
+          autoStartCamera
           onScan={(code) => void handleScanBinBarcode(code)}
         />
 

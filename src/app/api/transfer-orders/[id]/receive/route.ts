@@ -11,6 +11,7 @@ import { assertTransition, TransitionError } from "@/lib/transfers/transitions";
 import { moveIntoWarehouse, writeTransferLedgerRow } from "@/lib/transfers/stock";
 import { logActivity } from "@/lib/activity-log";
 import { moveUnits, retireUnits } from "@/lib/units";
+import { requireWarehouseAssemblyBin } from "@/lib/units/assembly-bin";
 import { recordApprovalEvent } from "@/lib/approvals/events";
 import { holdDeliveryStock, isDummy, TERMINAL_STATUSES } from "@/lib/deliveries/floor-stock";
 import { createLogger } from "@/lib/logger";
@@ -324,7 +325,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             data: { receivedAt: new Date() },
           });
           // Boxed unassembled store transfers (FLOOR) MUST route into the configured Assembly Bin.
-          const destWh = await tx.warehouse.findUnique({
+          const destWhRow = await tx.warehouse.findUnique({
             where: { id: destId },
             select: { kind: true, name: true, assemblyBinId: true },
           });
@@ -334,45 +335,58 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           });
           const unitMeta = new Map(rawUnits.map((u) => [u.id, u]));
 
+          const anyBoxedAssemblable = rawUnits.some((u) => !u.assembledAt && !u.nonAssemblable);
+          let resolvedAsmBinId: string | null = destWhRow?.assemblyBinId ?? null;
+          if (anyBoxedAssemblable && destWhRow?.kind === "FLOOR") {
+            const asmBin = await requireWarehouseAssemblyBin(tx, destId);
+            resolvedAsmBinId = asmBin.id;
+          }
+
           const byBin = new Map<string | null, string[]>();
-          const routedToAssemblyIds: string[] = [];
+          const binLogRows: Array<{ unitId: string; toBinId: string; reason: string }> = [];
           for (const tu of tuList) {
             const meta = unitMeta.get(tu.unitId);
             const isBoxedAssemblable = Boolean(meta && !meta.assembledAt && !meta.nonAssemblable);
             const explicitBin = tu.receivedBinId || targetBinId;
-            if (isBoxedAssemblable && destWh?.kind === "FLOOR") {
-              if (!destWh.assemblyBinId) {
-                throw new Error(
-                  `Assembly Bin is not configured for ${destWh.name}. Configure it before receiving boxed bicycles.`
-                );
-              }
-              routedToAssemblyIds.push(tu.unitId);
-              const arr = byBin.get(destWh.assemblyBinId) ?? [];
+            if (isBoxedAssemblable && destWhRow?.kind === "FLOOR" && resolvedAsmBinId) {
+              const arr = byBin.get(resolvedAsmBinId) ?? [];
               arr.push(tu.unitId);
-              byBin.set(destWh.assemblyBinId, arr);
+              byBin.set(resolvedAsmBinId, arr);
+              binLogRows.push({
+                unitId: tu.unitId,
+                toBinId: resolvedAsmBinId,
+                reason: `Boxed Transfer In (${order.orderNo}) routed to Assembly Bin`,
+              });
               continue;
             }
-            const bId = explicitBin ?? (isBoxedAssemblable ? destWh?.assemblyBinId ?? null : null);
-            if (!explicitBin && bId && bId === destWh?.assemblyBinId) {
-              routedToAssemblyIds.push(tu.unitId);
-            }
+            const bId = explicitBin ?? (isBoxedAssemblable ? resolvedAsmBinId : null);
             const arr = byBin.get(bId) ?? [];
             arr.push(tu.unitId);
             byBin.set(bId, arr);
+            if (bId) {
+              binLogRows.push({
+                unitId: tu.unitId,
+                toBinId: bId,
+                reason:
+                  !explicitBin && bId === resolvedAsmBinId
+                    ? `Boxed Transfer In (${order.orderNo}) routed to Assembly Bin`
+                    : `Transfer In (${order.orderNo}) placed in destination bin`,
+              });
+            }
           }
           for (const [bId, uIds] of byBin) {
             await moveUnits(tx, uIds, destId, bId);
           }
-          if (routedToAssemblyIds.length > 0 && destWh?.assemblyBinId) {
+          if (binLogRows.length > 0) {
             await tx.binMovementLog.createMany({
-              data: routedToAssemblyIds.map((uid) => ({
+              data: binLogRows.map((row) => ({
                 warehouseId: destId,
-                unitId: uid,
+                unitId: row.unitId,
                 productId: item.productId,
                 quantity: 1,
-                fromBinId: unitMeta.get(uid)?.binId ?? null,
-                toBinId: destWh.assemblyBinId!,
-                reason: `Boxed Transfer In (${order.orderNo}) routed to Assembly Bin`,
+                fromBinId: unitMeta.get(row.unitId)?.binId ?? null,
+                toBinId: row.toBinId,
+                reason: row.reason,
                 movedById: user.id,
               })),
             });

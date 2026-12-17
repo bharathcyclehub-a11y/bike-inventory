@@ -8,6 +8,7 @@ import { getAccess, userCan } from "@/lib/rbac";
 import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
 import { getEligibleActivities } from "@/lib/units/activity-eligibility";
 import { extractPublicQrToken } from "@/lib/barcode/qr-token";
+import { resolveInventoryUnitByScan } from "@/lib/units/barcode-resolution";
 import { computeNonOverlappingLocationHistory } from "@/lib/barcode/location-history";
 import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { createLogger } from "@/lib/logger";
@@ -90,66 +91,73 @@ export async function GET(req: NextRequest) {
     const scope = getUserSiteScope(user);
     const stores = scopedStoreIds(scope);
 
-    // 1. Exact InventoryUnit lookup (sold units remain searchable)
-    const unit = await prisma.inventoryUnit.findFirst({
-      where: qrToken
-        ? { publicQrToken: qrToken }
-        : {
-            OR: [
-              { unitCode: { equals: rawCode, mode: "insensitive" } },
-              { frameNumber: { equals: rawCode, mode: "insensitive" } },
-            ],
+    // 1. Exact + Legacy/QR/Frame InventoryUnit lookup (sold units remain searchable)
+    const preferWarehouseId = scope.warehouseIds.length === 1 ? scope.warehouseIds[0] : null;
+    const resolvedUnit = await resolveInventoryUnitByScan(
+      prisma,
+      rawCode,
+      {
+        include: {
+          warehouse: { select: { id: true, storeId: true, name: true, code: true, kind: true } },
+          bin: { select: { id: true, code: true, name: true, floor: true, isDisplayBin: true } },
+          product: {
+            select: {
+              id: true,
+              sku: true,
+              name: true,
+              color: true,
+              sizeLabel: true,
+              modelNumber: true,
+              partNumber: true,
+              imageUrls: true,
+              mrp: true,
+              sellingPrice: true,
+              costPrice: canCostPrice,
+              brand: { select: { name: true } },
+              category: { select: { name: true } },
+            },
           },
-      include: {
-        warehouse: { select: { id: true, storeId: true, name: true, code: true, kind: true } },
-        bin: { select: { id: true, code: true, name: true, floor: true, isDisplayBin: true } },
-        product: {
-          select: {
-            id: true,
-            sku: true,
-            name: true,
-            color: true,
-            sizeLabel: true,
-            modelNumber: true,
-            partNumber: true,
-            imageUrls: true,
-            mrp: true,
-            sellingPrice: true,
-            costPrice: canCostPrice,
-            brand: { select: { name: true } },
-            category: { select: { name: true } },
-          },
-        },
-        inboundShipment: {
-          select: {
-            id: true,
-            shipmentNo: true,
-            billNo: true,
-            billDate: true,
-            createdAt: true,
-            deliveredAt: true,
-            putawayAt: true,
-            vendorBill: {
-              select: {
-                id: true,
-                billNo: true,
-                purchaseOrder: {
-                  select: {
-                    id: true,
-                    poNumber: true,
-                    orderDate: true,
-                    status: true,
-                    grandTotal: canBills,
-                    vendor: { select: { name: true } },
+          inboundShipment: {
+            select: {
+              id: true,
+              shipmentNo: true,
+              billNo: true,
+              billDate: true,
+              createdAt: true,
+              deliveredAt: true,
+              putawayAt: true,
+              vendorBill: {
+                select: {
+                  id: true,
+                  billNo: true,
+                  purchaseOrder: {
+                    select: {
+                      id: true,
+                      poNumber: true,
+                      orderDate: true,
+                      status: true,
+                      grandTotal: canBills,
+                      vendor: { select: { name: true } },
+                    },
                   },
                 },
               },
             },
           },
+          assembledBy: { select: { name: true } },
         },
-        assembledBy: { select: { name: true } },
       },
-    });
+      { preferWarehouseId }
+    );
+
+    if (!resolvedUnit.ok && resolvedUnit.code === "PROMO_QR") {
+      return errorResponse(resolvedUnit.reason, 400);
+    }
+    if (!resolvedUnit.ok && resolvedUnit.code === "AMBIGUOUS_LEGACY_BARCODE") {
+      return errorResponse(resolvedUnit.reason, 409);
+    }
+
+    const unit = resolvedUnit.ok ? resolvedUnit.unit : null;
 
     if (unit) {
       if (!canAccessWarehouse(scope, unit.warehouse)) {
@@ -564,11 +572,15 @@ export async function GET(req: NextRequest) {
           level: true,
         },
       });
-      const eligibleActivities = getEligibleActivities(unit);
-
-      const inTransit = transfers.some(
+      const activeTransit = transfers.find(
         (t) => t.transferOrder.status === "IN_TRANSIT" || (Boolean(t.dispatchedAt) && !t.receivedAt)
       );
+      const inTransit = Boolean(activeTransit);
+      const eligibleActivities = getEligibleActivities({
+        ...unit,
+        productName: unit.product.name,
+        inTransitOrderNo: activeTransit?.transferOrder.orderNo ?? null,
+      });
 
       return successResponse({
         found: true,

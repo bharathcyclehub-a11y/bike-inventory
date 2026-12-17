@@ -10,6 +10,11 @@ import { usersWithPermission } from "@/lib/rbac";
 import { notify } from "@/lib/notify";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
+import {
+  doesScanMatchUnit,
+  parseScannedUnitInput,
+  resolveInventoryUnitByScan,
+} from "@/lib/units/barcode-resolution";
 
 const log = createLogger("transfer-orders:scan-in");
 
@@ -63,6 +68,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               select: {
                 id: true,
                 unitCode: true,
+                frameNumber: true,
+                publicQrToken: true,
                 product: { select: { id: true, name: true, sku: true } },
               },
             },
@@ -85,18 +92,81 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     }
 
     if (input.action === "scan_unit") {
-      let cleanBarcode = input.barcode.trim();
-      if (cleanBarcode.toUpperCase().startsWith("UNIT:")) {
-        cleanBarcode = cleanBarcode.slice(5).trim();
+      const parsedScan = parseScannedUnitInput(
+        input.barcode,
+        order.units.map((tu) => tu.unit.product.sku)
+      );
+      if (parsedScan.kind === "EMPTY") {
+        return errorResponse("Scan or enter an arriving cycle barcode.", 400);
       }
-      const match = order.units.find(
-        (tu) => tu.unit.unitCode.toUpperCase() === cleanBarcode.toUpperCase()
+      if (parsedScan.kind === "PROMO_QR") {
+        return errorResponse(parsedScan.reason, 400);
+      }
+
+      const matches = order.units.filter((tu) =>
+        doesScanMatchUnit(input.barcode, {
+          unitCode: tu.unit.unitCode,
+          frameNumber: tu.unit.frameNumber,
+          publicQrToken: tu.unit.publicQrToken,
+          productSku: tu.unit.product.sku,
+        }).matched
       );
 
-      if (!match) {
-        log.warn("take-in scan mismatch", { orderId: id, orderNo: order.orderNo, barcode: cleanBarcode });
+      if (matches.length > 1) {
         return errorResponse(
-          `Cycle "${cleanBarcode}" was NOT sent on ${order.orderNo}! Check the Cycle IDs listed below.`,
+          `Short barcode "${parsedScan.normalizedCode}" matches multiple arriving cycles (${matches.map((m) => m.unit.unitCode).join(", ")}). Type or scan the full SN code.`,
+          409
+        );
+      }
+
+      const match = matches[0] ?? null;
+
+      if (!match) {
+        const otherUnit = await resolveInventoryUnitByScan(prisma, input.barcode, {
+          select: {
+            unitCode: true,
+            status: true,
+            product: { select: { name: true, sku: true } },
+            warehouse: { select: { id: true, name: true } },
+            transferItems: {
+              where: { transferOrder: { status: "IN_TRANSIT" } },
+              select: {
+                transferOrder: {
+                  select: {
+                    orderNo: true,
+                    fromWarehouse: { select: { name: true } },
+                    toWarehouse: { select: { name: true } },
+                  },
+                },
+              },
+              take: 1,
+            },
+          },
+        });
+
+        log.warn("take-in scan mismatch", {
+          orderId: id,
+          orderNo: order.orderNo,
+          barcode: parsedScan.normalizedCode,
+        });
+
+        if (otherUnit.ok) {
+          const u = otherUnit.unit;
+          const otherTrf = u.transferItems[0]?.transferOrder;
+          if (otherTrf) {
+            return errorResponse(
+              `Cycle ${u.unitCode} (${u.product.name}) was sent on Transfer ${otherTrf.orderNo} (${otherTrf.fromWarehouse?.name ?? "Source"} → ${otherTrf.toWarehouse?.name ?? "Dest"}), not ${order.orderNo}.`,
+              409
+            );
+          }
+          return errorResponse(
+            `Cycle ${u.unitCode} (${u.product.name}) was NOT sent on ${order.orderNo} — it is currently ${u.status.toLowerCase()} at ${u.warehouse.name}. Check the Cycle IDs listed below.`,
+            409
+          );
+        }
+
+        return errorResponse(
+          `Barcode "${parsedScan.normalizedCode}" was NOT sent on ${order.orderNo} and was not found in Inventory. Check the Cycle IDs listed below.`,
           409
         );
       }

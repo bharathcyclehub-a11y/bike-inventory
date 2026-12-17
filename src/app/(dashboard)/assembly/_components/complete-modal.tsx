@@ -14,12 +14,13 @@ const log = createLogger("assembly:complete-modal");
 
 interface CompleteModalProps {
   task: AssemblyTask;
+  initialScannedCode?: string;
   onClose: () => void;
   onCompleted: (unitCode: string) => void;
 }
 
 /** Finish Assembly / Display Prep (Pedal Fixing) / Final QC (6-point checklist). */
-export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps) {
+export function CompleteModal({ task, initialScannedCode, onClose, onCompleted }: CompleteModalProps) {
   const activity = task.activityType ?? "ASSEMBLY";
   const isFinalQc = activity === "FINAL_QC";
   const isDisplayPrep = activity === "DISPLAY_PREP";
@@ -39,7 +40,7 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
   });
   const [qcFailMode, setQcFailMode] = useState(false);
   const [evidencePending, setEvidencePending] = useState(false);
-  const [scannedCode, setScannedCode] = useState("");
+  const [scannedCode, setScannedCode] = useState(initialScannedCode ?? "");
   const [photoDataUrl, setPhotoDataUrl] = useState<string>("");
   const [frameNumber, setFrameNumber] = useState<string>("");
   const [destinationBinId, setDestinationBinId] = useState<string>("");
@@ -47,6 +48,12 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
   const [completing, setCompleting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (initialScannedCode) {
+      setScannedCode(initialScannedCode);
+    }
+  }, [initialScannedCode]);
 
   // Load the warehouse's bins only for workflows that choose a destination bin.
   useEffect(() => {
@@ -81,13 +88,9 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
 
   async function submitCompletion(rawCode: string): Promise<boolean> {
     if (completing) return false;
-    const cleaned = rawCode.trim().replace(/^UNIT:/i, "").trim().toUpperCase();
-    const matchesUnit =
-      cleaned.length > 0 &&
-      (cleaned === task.unit.unitCode.toUpperCase() ||
-        (task.unit.frameNumber ? cleaned === task.unit.frameNumber.trim().toUpperCase() : false));
-    if (!matchesUnit) {
-      setErrorMsg(`Scan the exact barcode for ${task.unit.unitCode} to confirm completion.`);
+    const cleaned = rawCode.trim();
+    if (!cleaned) {
+      setErrorMsg(`Scan or enter the barcode for ${task.unit.unitCode} to confirm completion.`);
       return false;
     }
     if (isFinalQc && qcFailMode && !photoDataUrl.trim() && !evidencePending) {
@@ -121,11 +124,6 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
     }
     onCompleted(task.unit.unitCode);
     return true;
-  }
-
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    await submitCompletion(scannedCode);
   }
 
   return (
@@ -184,21 +182,49 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
             </div>
           </div>
         ) : (
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3.5 text-xs">
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700">
-              Scan Unit Barcode to Complete (Required: <span className="font-mono">{task.unit.unitCode}</span>)
+        <div className="mt-4 space-y-3.5 text-xs">
+          <div className="space-y-2">
+            <label className="block font-semibold text-slate-700">
+              1. Scan Unit Barcode to Complete (Required: <span className="font-mono">{task.unit.unitCode}</span>)
             </label>
-            <Input
+            <InlineBarcodeInput
               autoFocus
-              value={scannedCode}
-              onChange={(e) => {
-                setScannedCode(e.target.value);
+              autoOpenCamera
+              continuous
+              emptySubmitOpensCamera
+              buttonLabel="Verify"
+              loading={completing}
+              placeholder={`Scan ${task.unit.unitCode}...`}
+              onInputChange={(val) => {
+                setScannedCode(val);
                 setErrorMsg("");
               }}
-              placeholder={`Scan ${task.unit.unitCode}...`}
-              className="h-11 font-mono text-xs uppercase"
+              onScan={(code) => {
+                setScannedCode(code.trim());
+                setErrorMsg("");
+                return true;
+              }}
             />
+            {scannedCode.trim() && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <CheckCircle className="h-3.5 w-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
+                  <span>
+                    Barcode captured: <strong className="font-mono">{scannedCode.trim()}</strong>
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScannedCode("");
+                    setErrorMsg("");
+                  }}
+                  className="text-[11px] font-semibold text-emerald-800 underline cursor-pointer shrink-0"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
           </div>
           {isFinalQc && (
             <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
@@ -347,7 +373,8 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
             </Button>
             <Button
               size="sm"
-              type="submit"
+              type="button"
+              onClick={() => void submitCompletion(scannedCode)}
               disabled={
                 completing ||
                 !scannedCode.trim() ||
@@ -366,7 +393,7 @@ export function CompleteModal({ task, onClose, onCompleted }: CompleteModalProps
                     : "Complete Build"}
             </Button>
           </div>
-        </form>
+        </div>
         )}
       </div>
     </div>

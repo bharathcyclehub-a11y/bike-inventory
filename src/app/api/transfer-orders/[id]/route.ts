@@ -9,6 +9,9 @@ import { z } from "zod";
 import { computeActions } from "@/lib/transfers/actions";
 import { EWAY_BILL_THRESHOLD } from "@/lib/transfers/policy";
 import { transferItemSchema, validateTransferItems, isRefusal } from "@/lib/transfers/items";
+import { transferableUnitsWhere } from "@/lib/transfers/sendable-units";
+import { buildCategoryTrackingClassifier } from "@/lib/inward/serials";
+import { LIVE_UNIT_STATUSES } from "@/lib/units/constants";
 import { warehouseById } from "@/lib/warehouses";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
@@ -67,7 +70,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
         },
         items: {
           include: {
-            product: { select: { id: true, name: true, sku: true, hsnCode: true } },
+            product: { select: { id: true, name: true, sku: true, hsnCode: true, categoryId: true } },
             fromBin: { select: { id: true, code: true, name: true } },
             toBin: { select: { id: true, code: true, name: true } },
             fromWarehouse: { select: { id: true, code: true, name: true } },
@@ -143,34 +146,60 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
     // Source warehouse live units for Transfer Outward barcode scanning (PENDING / APPROVED)
     const productIds = [...new Set(order.items.map((i) => i.productId))];
-    const availableSourceUnits =
+    const sourceUnitsFilter =
       (order.status === "PENDING" || order.status === "APPROVED") &&
       order.fromWarehouseId &&
       productIds.length > 0
-        ? await prisma.inventoryUnit.findMany({
-            where: {
-              warehouseId: order.fromWarehouseId,
-              productId: { in: productIds },
-              status: { in: ["RECEIVED", "PUT_AWAY", "ASSIGNED", "IN_ASSEMBLY", "ASSEMBLED", "RESERVED", "RETURNED"] },
-              OR: [
-                { reservedForDeliveryId: null },
-                ...(order.deliveryId ? [{ reservedForDeliveryId: order.deliveryId }] : []),
-              ],
-            },
-            select: {
-              id: true,
-              unitCode: true,
-              productId: true,
-              status: true,
-              assembledAt: true,
-              nonAssemblable: true,
-              reservedForDeliveryId: true,
-              bin: { select: { id: true, code: true } },
-              product: { select: { name: true, sku: true } },
-            },
-            orderBy: [{ reservedForDeliveryId: "asc" }, { assembledAt: "desc" }, { unitCode: "asc" }],
+        ? transferableUnitsWhere({
+            warehouseId: order.fromWarehouseId,
+            productIds,
+            allowReservedForDeliveryId: order.deliveryId,
           })
-        : [];
+        : null;
+
+    const [availableSourceUnits, availableSourceUnitsTotal, allCategories, serializedUnitGroups] =
+      await Promise.all([
+        sourceUnitsFilter
+          ? prisma.inventoryUnit.findMany({
+              where: sourceUnitsFilter,
+              select: {
+                id: true,
+                unitCode: true,
+                productId: true,
+                status: true,
+                assembledAt: true,
+                nonAssemblable: true,
+                reservedForDeliveryId: true,
+                bin: { select: { id: true, code: true } },
+                product: { select: { name: true, sku: true } },
+              },
+              orderBy: [
+                { reservedForDeliveryId: "asc" },
+                { assembledAt: { sort: "desc", nulls: "last" } },
+                { unitCode: "asc" },
+              ],
+              take: 60,
+            })
+          : Promise.resolve([]),
+        sourceUnitsFilter
+          ? prisma.inventoryUnit.count({ where: sourceUnitsFilter })
+          : Promise.resolve(0),
+        productIds.length > 0
+          ? prisma.category.findMany({ select: { id: true, name: true, parentId: true } })
+          : Promise.resolve([]),
+        productIds.length > 0
+          ? prisma.inventoryUnit.groupBy({
+              by: ["productId"],
+              where: {
+                productId: { in: productIds },
+                status: { in: [...LIVE_UNIT_STATUSES, "EXPECTED", "TRANSFERRED"] },
+              },
+            })
+          : Promise.resolve([]),
+      ]);
+
+    const catClassifier = buildCategoryTrackingClassifier(allCategories);
+    const hasTrackedUnitsSet = new Set(serializedUnitGroups.map((g) => g.productId));
 
     const destBins =
       order.status === "IN_TRANSIT" && order.toWarehouseId
@@ -186,10 +215,18 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       // Stripped for everyone without cost_price.view — including the per-line cost, which is
       // the same secret at a finer grain.
       consignmentValue: canSeeCost ? consignmentValue : undefined,
-      items: order.items.map((item) => ({
-        ...item,
-        unitCost: canSeeCost && item.unitCost != null ? Number(item.unitCost) : undefined,
-      })),
+      items: order.items.map((item) => {
+        const cls = catClassifier.classifyLine({
+          sku: item.product.sku,
+          hsn: item.product.hsnCode,
+          categoryId: item.product.categoryId,
+        });
+        return {
+          ...item,
+          isSerialized: cls.trackingType === "SERIALIZED" || hasTrackedUnitsSet.has(item.productId),
+          unitCost: canSeeCost && item.unitCost != null ? Number(item.unitCost) : undefined,
+        };
+      }),
       // The operational fact, available to everyone. Null before dispatch, when no value has
       // been computed yet and the question cannot honestly be answered.
       eWayBillRequired:
@@ -202,6 +239,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       canApprove,
       canEdit,
       availableSourceUnits,
+      availableSourceUnitsTotal,
       destBins,
     };
 

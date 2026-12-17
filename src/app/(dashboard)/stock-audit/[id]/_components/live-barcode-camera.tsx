@@ -40,13 +40,15 @@ export function LiveBarcodeCamera({
   placeholder,
   paused = false,
   busy = false,
-  autoStartCamera = false,
+  autoStartCamera = true,
   stockCountId,
   onScan,
 }: LiveBarcodeCameraProps) {
   const lastScanRef = useRef<{ code: string; at: number }>({ code: "", at: 0 });
   const pausedRef = useRef(paused || busy);
   const onScanRef = useRef(onScan);
+  const userInitiatedRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     pausedRef.current = paused || busy;
@@ -99,9 +101,21 @@ export function LiveBarcodeCamera({
     e.preventDefault();
     unlockScanAudio();
     const clean = manualValue.trim();
-    if (!clean || busy) return;
+    if (!clean) {
+      if (!cameraActive && !busy) {
+        userInitiatedRef.current = true;
+        setCameraError("");
+        setCameraActive(true);
+      }
+      inputRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (busy) return;
     setManualValue("");
     onScan(clean);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus({ preventScroll: true });
+    });
   }
 
   return (
@@ -114,7 +128,9 @@ export function LiveBarcodeCamera({
             onClose={() => setCameraActive(false)}
             onError={(msg) => {
               setCameraActive(false);
-              setCameraError(msg);
+              if (userInitiatedRef.current) {
+                setCameraError(msg);
+              }
             }}
           />
 
@@ -141,6 +157,7 @@ export function LiveBarcodeCamera({
             type="button"
             onClick={() => {
               unlockScanAudio();
+              userInitiatedRef.current = true;
               setCameraError("");
               setCameraActive(true);
             }}
@@ -165,6 +182,7 @@ export function LiveBarcodeCamera({
             className="p-2.5 flex items-center gap-2"
           >
             <Input
+              ref={inputRef}
               value={manualValue}
               onChange={(e) => setManualValue(e.target.value)}
               placeholder={placeholder}
@@ -172,12 +190,13 @@ export function LiveBarcodeCamera({
               autoComplete="off"
               autoCorrect="off"
               spellCheck={false}
-              disabled={busy}
+              autoFocus
+              readOnly={busy}
               className="min-h-[44px] bg-slate-950 border-slate-700 text-white placeholder:text-slate-400 font-mono text-sm"
             />
             <button
               type="submit"
-              disabled={busy || !manualValue.trim()}
+              disabled={busy}
               className="shrink-0 min-h-[44px] px-4 rounded-lg bg-[#185ad8] hover:bg-[#1047b3] disabled:opacity-50 text-xs font-bold text-white cursor-pointer"
             >
               {busy ? "…" : "Scan"}

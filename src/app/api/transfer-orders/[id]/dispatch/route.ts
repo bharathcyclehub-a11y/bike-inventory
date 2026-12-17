@@ -6,7 +6,9 @@ import { successResponse, errorResponse } from "@/lib/api-utils";
 import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { z } from "zod";
 import { warehouseById } from "@/lib/warehouses";
-import { canAccessWarehouse, getUserSiteScope } from "@/lib/site-scope";
+import { canAccessWarehouse, getUserSiteScope, scopedStoreIds } from "@/lib/site-scope";
+import { lookupTransferableUnitForWarehouse } from "@/lib/transfers/sendable-units";
+import { buildCategoryTrackingClassifier } from "@/lib/inward/serials";
 import { assertTransition, TransitionError } from "@/lib/transfers/transitions";
 import { EWAY_BILL_THRESHOLD } from "@/lib/transfers/policy";
 import { moveOutOfWarehouse, writeTransferLedgerRow } from "@/lib/transfers/stock";
@@ -82,7 +84,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             toWarehouseId: true,
             fromBinId: true,
             toBinId: true,
-            product: { select: { name: true, sku: true, costPrice: true } },
+            product: { select: { name: true, sku: true, costPrice: true, hsnCode: true, categoryId: true } },
           },
         },
       },
@@ -104,6 +106,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     const sourceWh = await warehouseById(sourceId);
     if (!sourceWh) return errorResponse("This transfer's source is no longer an active warehouse.", 400);
     const scope = getUserSiteScope(user);
+    const assignedStores = scopedStoreIds(scope);
     if (!canAccessWarehouse(scope, { id: sourceWh.id, storeId: sourceWh.storeId })) {
       return errorResponse("You can only dispatch stock from your assigned store or warehouse.", 403);
     }
@@ -113,62 +116,90 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     const scanMode = Boolean(input.unitCodes && input.unitCodes.length > 0);
 
     const result = await prisma.$transaction(async (tx) => {
-      // ── 1. Resolve and check the scanned cycles ────────────────────────────────────────
+      // ── 1. Resolve and check the scanned cycles via shared backend barcode resolver ─────
       let scannedUnitIds: string[] = [];
       const scannedByProduct = new Map<string, number>();
+      const wantedByProduct = new Map<string, number>();
+      const expectedSkus: string[] = [];
+      for (const item of order.items) {
+        wantedByProduct.set(item.productId, (wantedByProduct.get(item.productId) ?? 0) + item.quantity);
+        if (item.product.sku) expectedSkus.push(item.product.sku);
+      }
 
       if (scanMode) {
-        const uniqueCodes = [...new Set(input.unitCodes!.map((c) => c.trim()))];
-        const foundUnits = await tx.inventoryUnit.findMany({
-          where: {
-            OR: uniqueCodes.map((code) => ({ unitCode: { equals: code, mode: "insensitive" as const } })),
-          },
-          select: {
-            id: true,
-            unitCode: true,
-            productId: true,
-            warehouseId: true,
-            status: true,
-            product: { select: { name: true, sku: true } },
-          },
-        });
+        const seenUnitIds = new Set<string>();
+        const staleReservationIds: string[] = [];
+        const expectedProductIds = [...wantedByProduct.keys()];
 
-        if (foundUnits.length !== uniqueCodes.length) {
-          const foundSet = new Set(foundUnits.map((u) => u.unitCode.toUpperCase()));
-          const missingCode = uniqueCodes.find((c) => !foundSet.has(c.toUpperCase()));
-          throw new Error(`Scanned barcode "${missingCode}" was not found in Cycle Inventory.`);
-        }
-
-        const wantedByProduct = new Map<string, number>();
-        for (const item of order.items) {
-          wantedByProduct.set(item.productId, (wantedByProduct.get(item.productId) ?? 0) + item.quantity);
-        }
-
-        for (const u of foundUnits) {
-          if (u.warehouseId !== sourceId) {
-            throw new Error(`Cycle ${u.unitCode} (${u.product.name}) is not in ${sourceWh.name}.`);
+        for (const rawCode of input.unitCodes!) {
+          const check = await lookupTransferableUnitForWarehouse(tx, {
+            warehouseId: sourceId,
+            warehouseName: sourceWh.name,
+            rawCode,
+            allowedStoreIds: assignedStores,
+            allowReservedForDeliveryId: order.deliveryId,
+            expectedProductIds,
+            expectedSkus,
+            orderNo: order.orderNo,
+          });
+          if (!check.ok) {
+            throw new Error(check.reason);
           }
-          if (u.status === "EXPECTED") {
-            throw new Error(`Cycle ${u.unitCode} is awaiting Inward arrival — receive it on Inward first.`);
+          if (seenUnitIds.has(check.unit.id)) {
+            throw new Error(`Cycle ${check.unit.unitCode} was scanned twice in the same dispatch.`);
           }
-          if (!(LIVE_UNIT_STATUSES as readonly string[]).includes(u.status)) {
-            throw new Error(`Cycle ${u.unitCode} is ${u.status.toLowerCase()} and cannot be transferred.`);
+          seenUnitIds.add(check.unit.id);
+          scannedUnitIds.push(check.unit.id);
+          if (check.clearStaleReservation) {
+            staleReservationIds.push(check.unit.id);
           }
-          if (!wantedByProduct.has(u.productId)) {
-            throw new Error(`Cycle ${u.unitCode} (${u.product.sku}) is not on request ${order.orderNo}.`);
-          }
-          scannedByProduct.set(u.productId, (scannedByProduct.get(u.productId) ?? 0) + 1);
+          scannedByProduct.set(
+            check.unit.productId,
+            (scannedByProduct.get(check.unit.productId) ?? 0) + 1
+          );
         }
 
         for (const [productId, scannedQty] of scannedByProduct) {
           const needed = wantedByProduct.get(productId) ?? 0;
           if (scannedQty > needed) {
             const line = order.items.find((i) => i.productId === productId);
-            throw new Error(`Scanned ${scannedQty} cycle(s) for ${line?.product.name ?? "product"}, but only ${needed} requested.`);
+            throw new Error(
+              `Scanned ${scannedQty} cycle(s) for ${line?.product.name ?? "product"}, but only ${needed} requested.`
+            );
           }
         }
 
-        scannedUnitIds = foundUnits.map((u) => u.id);
+        if (staleReservationIds.length > 0) {
+          await tx.inventoryUnit.updateMany({
+            where: { id: { in: staleReservationIds } },
+            data: { reservedForDeliveryId: null, reservedAt: null },
+          });
+        }
+      } else if (!input.unitIds || input.unitIds.length === 0) {
+        // Prevent accidental zero-scan bypass when serialized bicycles exist on this transfer
+        const allCategories = await tx.category.findMany({
+          select: { id: true, name: true, parentId: true },
+        });
+        const classifier = buildCategoryTrackingClassifier(allCategories);
+        for (const item of order.items) {
+          const cls = classifier.classifyLine({
+            sku: item.product.sku,
+            hsn: item.product.hsnCode,
+            categoryId: item.product.categoryId,
+          });
+          const liveUnitCount = await tx.inventoryUnit.count({
+            where: {
+              productId: item.productId,
+              warehouseId: sourceId,
+              status: { in: LIVE_UNIT_STATUSES },
+            },
+          });
+          if (cls.trackingType === "SERIALIZED" || liveUnitCount > 0) {
+            throw new Error(
+              `Scan the bicycle barcode sticker(s) for ${item.product.name} (${item.product.sku}) before sending.`
+            );
+          }
+        }
       }
 
       // ── 2. Decide how many of each line actually leave ─────────────────────────────────

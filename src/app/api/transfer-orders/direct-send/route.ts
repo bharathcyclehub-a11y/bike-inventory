@@ -13,9 +13,7 @@ import { nextSequence } from "@/lib/sequence";
 import { trfSeedSql, trfSequenceKey, currentTransferYm, TRF_SEQUENCE_PAD } from "@/lib/transfers/sequence";
 import { moveOutOfWarehouse, writeTransferLedgerRow } from "@/lib/transfers/stock";
 import {
-  SENDABLE_UNIT_STATUSES,
   lookupTransferableUnitForWarehouse,
-  normalizeTransferBarcode,
 } from "@/lib/transfers/sendable-units";
 import { markUnitsInTransit } from "@/lib/units";
 import { logActivity } from "@/lib/activity-log";
@@ -83,18 +81,8 @@ export async function POST(req: NextRequest) {
       return errorResponse("You can only send stock transfers within your assigned stores.", 403);
     }
 
-    const cleanCodes: string[] = [];
-    const seenUpper = new Set<string>();
-    for (const raw of data.unitCodes) {
-      const stripped = normalizeTransferBarcode(raw);
-      if (!stripped) continue;
-      const upper = stripped.toUpperCase();
-      if (!seenUpper.has(upper)) {
-        seenUpper.add(upper);
-        cleanCodes.push(stripped);
-      }
-    }
-    if (cleanCodes.length === 0) {
+    const rawInputs = data.unitCodes.map((r) => r.trim()).filter(Boolean);
+    if (rawInputs.length === 0) {
       return errorResponse("Scan at least one cycle barcode to send.", 400);
     }
 
@@ -103,45 +91,43 @@ export async function POST(req: NextRequest) {
 
     const result = await prisma.$transaction(
       async (tx) => {
-        const foundUnits = await tx.inventoryUnit.findMany({
-          where: {
+        const resolvedIds: string[] = [];
+        const seenUnitIds = new Set<string>();
+        const staleReservationUnitIds: string[] = [];
+
+        for (const rawCode of rawInputs) {
+          const diag = await lookupTransferableUnitForWarehouse(tx, {
             warehouseId: sourceWh.id,
-            OR: cleanCodes.map((c) => ({ unitCode: { equals: c, mode: "insensitive" as const } })),
-          },
+            warehouseName: sourceWh.name,
+            rawCode,
+            allowedStoreIds: assignedStores,
+          });
+          if (!diag.ok) {
+            throw new Error(diag.reason);
+          }
+          if (seenUnitIds.has(diag.unit.id)) {
+            throw new Error(`Cycle ${diag.unit.unitCode} was scanned twice in the same transfer.`);
+          }
+          seenUnitIds.add(diag.unit.id);
+          resolvedIds.push(diag.unit.id);
+          if (diag.clearStaleReservation) {
+            staleReservationUnitIds.push(diag.unit.id);
+          }
+        }
+
+        if (staleReservationUnitIds.length > 0) {
+          await tx.inventoryUnit.updateMany({
+            where: { id: { in: staleReservationUnitIds } },
+            data: { reservedForDeliveryId: null, reservedAt: null },
+          });
+        }
+
+        const foundUnits = await tx.inventoryUnit.findMany({
+          where: { id: { in: resolvedIds } },
           include: {
             product: { select: { id: true, name: true, costPrice: true } },
           },
         });
-
-        if (foundUnits.length !== cleanCodes.length) {
-          const foundSet = new Set(foundUnits.map((u) => u.unitCode.toUpperCase()));
-          const missingCode = cleanCodes.find((c) => !foundSet.has(c.toUpperCase())) ?? cleanCodes[0];
-          const diag = await lookupTransferableUnitForWarehouse(tx, {
-            warehouseId: sourceWh.id,
-            warehouseName: sourceWh.name,
-            rawCode: missingCode,
-            allowedStoreIds: assignedStores,
-          });
-          throw new Error(
-            diag.ok
-              ? `Scanned barcode "${missingCode}" was not found in ${sourceWh.name}.`
-              : diag.reason
-          );
-        }
-
-        const sendableSet = new Set<string>(SENDABLE_UNIT_STATUSES);
-        for (const u of foundUnits) {
-          if (!sendableSet.has(u.status)) {
-            throw new Error(
-              `Cycle ${u.unitCode} (${u.product.name}) is ${u.status.toLowerCase()} and cannot be transferred.`
-            );
-          }
-          if (u.reservedForDeliveryId !== null) {
-            throw new Error(
-              `Cycle ${u.unitCode} (${u.product.name}) is reserved for a customer delivery and cannot be transferred.`
-            );
-          }
-        }
 
         const groupedMap = new Map<
           string,

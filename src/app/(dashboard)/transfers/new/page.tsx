@@ -433,10 +433,7 @@ function NewStockTransferInner() {
 
   async function handleDirectScan(raw: string): Promise<boolean> {
     setError("");
-    let clean = raw.trim();
-    if (clean.toUpperCase().startsWith("UNIT:")) {
-      clean = clean.slice(5).trim();
-    }
+    const clean = raw.trim();
     if (!clean) return false;
     if (!effectiveSendFromId) {
       setError("Choose which location you are sending stock from.");

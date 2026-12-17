@@ -8,6 +8,7 @@ import { requireFeature, AuthError } from "@/lib/auth-helpers";
 import { userCan } from "@/lib/rbac";
 import { classifyInvoiceLine } from "@/lib/deliveries/item-class";
 import { normalizeBarcodeInput, serialLookupCandidates, serialsMatchForSku } from "@/lib/deliveries/serial-match";
+import { resolveInventoryUnitByScan } from "@/lib/units/barcode-resolution";
 import { LIVE_UNIT_STATUSES } from "@/lib/units";
 import { logActivity } from "@/lib/activity-log";
 import { createLogger } from "@/lib/logger";
@@ -96,13 +97,15 @@ async function computeManifest(deliveryId: string, userId: string) {
   const productBySku = new Map(products.map((p) => [p.sku.toLowerCase(), p]));
 
   const productIds = products.map((p) => p.id);
-  const [floorUnits, floorStockLevels, godownCounts] = await Promise.all([
+  const [floorUnits, floorStockLevels, godownCounts, serializedGroups] = await Promise.all([
     effectiveWarehouseId && productIds.length > 0
       ? prisma.inventoryUnit.findMany({
           where: {
             warehouseId: effectiveWarehouseId,
             productId: { in: productIds },
             status: { in: LIVE_UNIT_STATUSES },
+            unitCondition: "SELL",
+            transferItems: { none: { transferOrder: { status: "IN_TRANSIT" } } },
             OR: [{ reservedForDeliveryId: null }, { reservedForDeliveryId: delivery.id }],
           },
           select: {
@@ -112,10 +115,12 @@ async function computeManifest(deliveryId: string, userId: string) {
             status: true,
             assembledAt: true,
             nonAssemblable: true,
+            lastFinalQcAt: true,
             reservedForDeliveryId: true,
             bin: { select: { id: true, code: true } },
           },
           orderBy: [{ reservedForDeliveryId: "asc" }, { assembledAt: "desc" }, { unitCode: "asc" }],
+          take: 100,
         })
       : Promise.resolve([]),
     effectiveWarehouseId && productIds.length > 0
@@ -140,8 +145,18 @@ async function computeManifest(deliveryId: string, userId: string) {
           },
         })
       : Promise.resolve([]),
+    productIds.length > 0
+      ? prisma.inventoryUnit.groupBy({
+          by: ["productId"],
+          where: {
+            productId: { in: productIds },
+            status: { in: [...LIVE_UNIT_STATUSES, "EXPECTED", "TRANSFERRED"] },
+          },
+        })
+      : Promise.resolve([]),
   ]);
   const floorStockByProd = new Map(floorStockLevels.map((s) => [s.productId, s]));
+  const serializedProductIds = new Set(serializedGroups.map((g) => g.productId));
 
   const lines = rawLines.map((raw, idx) => {
     const sku = (raw.sku ?? "").trim();
@@ -160,16 +175,22 @@ async function computeManifest(deliveryId: string, userId: string) {
       ]),
     ];
 
+    const isSerializedCycle =
+      cls.itemClass === "BICYCLE" || (prod ? serializedProductIds.has(prod.id) : false);
+
     const lineScans = prod
-      ? delivery.unitScans.filter((s) => s.productId === prod.id)
+      ? delivery.unitScans.filter(
+          (s) =>
+            s.productId === prod.id &&
+            (!isSerializedCycle || !s.scannedSerial.startsWith("QTY:"))
+        )
       : [];
     const verifiedQty = lineScans.reduce((sum, s) => sum + s.quantity, 0);
 
-    // Requires serial barcode scan when classified as CYCLE (or has live floor units / billed serials)
+    // Every BICYCLE or serialized product ALWAYS requires a physical unit barcode scan (never a QTY: button bypass)
     const requiresBarcodeScan =
       cls.requiresFloorStockHold &&
-      Boolean(prod) &&
-      (unitsForProd.length > 0 || billedSerials.length > 0);
+      (isSerializedCycle || unitsForProd.length > 0 || billedSerials.length > 0);
     const missingFromLocalInventory =
       cls.requiresFloorStockHold &&
       Boolean(prod) &&
@@ -351,6 +372,17 @@ export async function POST(
       });
       if (!prod) return errorResponse(`SKU "${input.sku}" not found in Stock.`, 404);
 
+      const lineClass = classifyInvoiceLine({ name: matchingLines[0]?.name ?? prod.name, sku: prod.sku });
+      const trackedUnitCount = await prisma.inventoryUnit.count({
+        where: { productId: prod.id, status: { in: [...LIVE_UNIT_STATUSES, "EXPECTED", "TRANSFERRED"] } },
+      });
+      if (lineClass.itemClass === "BICYCLE" || trackedUnitCount > 0) {
+        return errorResponse(
+          `${prod.name} (${prod.sku}) is a serialized bicycle — scan the physical cycle barcode sticker instead of confirming by quantity.`,
+          409
+        );
+      }
+
       const scanKey = `QTY:${prod.sku}`;
       await prisma.deliveryUnitScan.upsert({
         where: { deliveryId_scannedSerial: { deliveryId: id, scannedSerial: scanKey } },
@@ -405,41 +437,64 @@ export async function POST(
     }
 
     const rawLines = Array.isArray(delivery.lineItems) ? (delivery.lineItems as RawInvoiceLine[]) : [];
-    const scanCandidates = new Set<string>([cleanCode]);
-    for (const line of rawLines) {
-      if (line.sku) {
-        for (const cand of serialLookupCandidates(cleanCode, line.sku)) {
-          scanCandidates.add(cand);
-        }
+    const resolvedScan = await resolveInventoryUnitByScan(
+      prisma,
+      input.barcode,
+      {
+        select: {
+          id: true,
+          unitCode: true,
+          productId: true,
+          warehouseId: true,
+          binId: true,
+          status: true,
+          unitCondition: true,
+          saleInvoiceNo: true,
+          assembledAt: true,
+          nonAssemblable: true,
+          lastFinalQcAt: true,
+          lastFinalQcDeliveryId: true,
+          reservedForDeliveryId: true,
+          reservedForDelivery: { select: { id: true, invoiceNo: true, customerName: true, status: true } },
+          warehouse: { select: { name: true, kind: true } },
+          bin: { select: { code: true } },
+          product: { select: { id: true, name: true, sku: true } },
+          assemblyTasks: {
+            where: { status: { in: ["IN_PROGRESS", "ON_HOLD"] } },
+            select: {
+              id: true,
+              activityType: true,
+              status: true,
+              assignedTo: { select: { name: true } },
+            },
+            take: 1,
+          },
+          transferItems: {
+            where: { transferOrder: { status: "IN_TRANSIT" } },
+            select: {
+              transferOrder: {
+                select: {
+                  orderNo: true,
+                  fromWarehouse: { select: { name: true } },
+                  toWarehouse: { select: { name: true } },
+                },
+              },
+            },
+            take: 1,
+          },
+        },
+      },
+      {
+        knownSkus: rawLines.map((l) => l.sku),
+        preferWarehouseId: activeWarehouseId,
       }
+    );
+
+    if (!resolvedScan.ok && resolvedScan.code !== "NOT_FOUND") {
+      return errorResponse(resolvedScan.reason, resolvedScan.httpStatus);
     }
 
-    const unit = await prisma.inventoryUnit.findFirst({
-      where: {
-        OR: Array.from(scanCandidates).map((code) => ({
-          unitCode: { equals: code, mode: "insensitive" as const },
-        })),
-      },
-      select: {
-        id: true,
-        unitCode: true,
-        productId: true,
-        warehouseId: true,
-        binId: true,
-        status: true,
-        unitCondition: true,
-        saleInvoiceNo: true,
-        assembledAt: true,
-        nonAssemblable: true,
-        lastFinalQcAt: true,
-        lastFinalQcDeliveryId: true,
-        reservedForDeliveryId: true,
-        reservedForDelivery: { select: { id: true, invoiceNo: true, customerName: true, status: true } },
-        warehouse: { select: { name: true, kind: true } },
-        bin: { select: { code: true } },
-        product: { select: { id: true, name: true, sku: true } },
-      },
-    });
+    const unit = resolvedScan.ok ? resolvedScan.unit : null;
 
     if (!unit) {
       const matchedBilledLine = rawLines.find((l) =>
@@ -453,8 +508,28 @@ export async function POST(
         );
       }
       return errorResponse(
-        `Cycle barcode "${cleanCode}" not found in Inventory. Check the frame barcode sticker, or add/receive the cycle in Stock first.`,
+        `Cycle barcode "${cleanCode}" was not found in Inventory. Check the bottom SN barcode sticker, or receive/induct the cycle in Inward or Temp Stock first.`,
         404
+      );
+    }
+
+    const activeTransit = unit.transferItems[0]?.transferOrder ?? null;
+    if (activeTransit || unit.status === "TRANSFERRED") {
+      const routeInfo = activeTransit
+        ? ` on Stock Transfer ${activeTransit.orderNo} (${activeTransit.fromWarehouse?.name ?? "Source"} → ${activeTransit.toWarehouse?.name ?? "Destination"})`
+        : " on a Stock Transfer";
+      return errorResponse(
+        `Cycle ${unit.unitCode} (${unit.product.name}) is currently in transit${routeInfo}. Scan and complete Receive Stock on that transfer first.`,
+        409
+      );
+    }
+
+    const activeBenchTask = unit.assemblyTasks[0] ?? null;
+    if (activeBenchTask || unit.status === "IN_ASSEMBLY") {
+      const mech = activeBenchTask?.assignedTo?.name ? ` with ${activeBenchTask.assignedTo.name}` : "";
+      return errorResponse(
+        `Cycle ${unit.unitCode} (${unit.product.name}) currently has an active workshop job (${activeBenchTask?.activityType ?? "ASSEMBLY"}${mech}). Complete it in Assembly first.`,
+        409
       );
     }
 
@@ -661,23 +736,43 @@ export async function POST(
 
     if (!effectiveBoxPiece && !unit.nonAssemblable) {
       if (!unit.lastFinalQcAt) {
+        const [canApproveAsm, canEditCustodian] = await Promise.all([
+          userCan(user.id, "assembly", "approve"),
+          userCan(user.id, "custodian", "edit"),
+        ]);
         return NextResponse.json(
           {
             success: false,
-            error: `Final QC (6-point check) has not passed for ${unit.unitCode}. Complete Final QC in Assembly before packing or dispatch.`,
+            error: `Final QC (6-point safety check) has not passed for ${unit.unitCode}. Complete Final QC in Assembly before packing, dispatch, or walk-out.`,
             data: {
               code: "FINAL_QC_REQUIRED",
+              unitId: unit.id,
               unitCode: unit.unitCode,
               productName: unit.product.name,
+              canAssignQc: canApproveAsm || canEditCustodian,
             },
           },
           { status: 409 }
         );
       }
       if (unit.lastFinalQcDeliveryId && unit.lastFinalQcDeliveryId !== id) {
-        return errorResponse(
-          `Final QC on ${unit.unitCode} was passed for a different order — complete Final QC for ${delivery.invoiceNo} first.`,
-          409
+        const [canApproveAsm, canEditCustodian] = await Promise.all([
+          userCan(user.id, "assembly", "approve"),
+          userCan(user.id, "custodian", "edit"),
+        ]);
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Final QC on ${unit.unitCode} was passed for a different order — complete Final QC for ${delivery.invoiceNo} first.`,
+            data: {
+              code: "FINAL_QC_REQUIRED",
+              unitId: unit.id,
+              unitCode: unit.unitCode,
+              productName: unit.product.name,
+              canAssignQc: canApproveAsm || canEditCustodian,
+            },
+          },
+          { status: 409 }
         );
       }
     }

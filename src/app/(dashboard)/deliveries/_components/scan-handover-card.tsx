@@ -82,6 +82,15 @@ interface UnassembledPrompt {
   productName: string;
 }
 
+interface FinalQcPrompt {
+  unitId: string | null;
+  unitCode: string;
+  productName: string;
+  canAssignQc: boolean;
+  message: string;
+  queued: boolean;
+}
+
 interface ScanHandoverCardProps {
   deliveryId: string;
   readOnly?: boolean;
@@ -105,6 +114,7 @@ export function ScanHandoverCard({
   const [mismatch, setMismatch] = useState<MismatchPrompt | null>(null);
   const [swapReason, setSwapReason] = useState("");
   const [unassembledPrompt, setUnassembledPrompt] = useState<UnassembledPrompt | null>(null);
+  const [finalQcPrompt, setFinalQcPrompt] = useState<FinalQcPrompt | null>(null);
   const [raisedTransfers, setRaisedTransfers] = useState<Record<string, { id: string; orderNo: string }>>({});
 
   useEffect(() => {
@@ -152,8 +162,10 @@ export function ScanHandoverCard({
       const errDetail = res.errorData as {
         code?: string;
         mismatch?: Omit<MismatchPrompt, "scannedBarcode">;
+        unitId?: string;
         unitCode?: string;
         productName?: string;
+        canAssignQc?: boolean;
       } | null;
 
       if (errDetail?.code === "SERIAL_MISMATCH" && errDetail.mismatch) {
@@ -173,6 +185,20 @@ export function ScanHandoverCard({
         return false;
       }
 
+      if (errDetail?.code === "FINAL_QC_REQUIRED") {
+        setFinalQcPrompt({
+          unitId: errDetail.unitId ?? null,
+          unitCode: errDetail.unitCode ?? barcode,
+          productName: errDetail.productName ?? "Cycle",
+          canAssignQc: Boolean(errDetail.canAssignQc),
+          message:
+            res.error ??
+            `Final QC (6-point safety check) has not passed for ${errDetail.unitCode ?? barcode}.`,
+          queued: false,
+        });
+        return false;
+      }
+
       setError(res.error ?? "Could not verify cycle barcode");
       return false;
     }
@@ -180,6 +206,7 @@ export function ScanHandoverCard({
     setMismatch(null);
     setSwapReason("");
     setUnassembledPrompt(null);
+    setFinalQcPrompt(null);
     setManifest(res.data);
     onVerifiedChange?.(res.data.allVerified);
     onBoxPieceChange?.(res.data.hasBoxPiece);
@@ -220,6 +247,32 @@ export function ScanHandoverCard({
     }
   }
 
+  async function queueFinalQcInTeamPool() {
+    if (!finalQcPrompt?.unitId || busy) return;
+    setBusy(true);
+    setError(null);
+    const res = await apiTry("/api/assembly/tasks", {
+      method: "POST",
+      json: {
+        unitId: finalQcPrompt.unitId,
+        activityType: "FINAL_QC",
+        assignmentMode: "TEAM",
+        level: "A85",
+        deliveryId,
+      },
+    });
+    setBusy(false);
+    if (res.error) {
+      if (res.error.toLowerCase().includes("already has an active task")) {
+        setFinalQcPrompt((prev) => (prev ? { ...prev, queued: true } : prev));
+        return;
+      }
+      setError(res.error);
+      return;
+    }
+    setFinalQcPrompt((prev) => (prev ? { ...prev, queued: true } : prev));
+  }
+
   async function requestBringFromGodown(productId: string, warehouseId: string, qty: number) {
     setBusy(true);
     setError(null);
@@ -253,14 +306,13 @@ export function ScanHandoverCard({
 
   const isCompletedOrder = manifest.status === "DELIVERED" || manifest.status === "WALK_OUT";
   const effectiveReadOnly = readOnly || isCompletedOrder;
-  const hasAnyBikeLine = manifest.lines.some((l) => l.itemClass === "BICYCLE");
   const hasUnmatchedProduct = manifest.lines.some((l) => l.requiresFloorStockHold && !l.productId);
   const missingLocalStockLines = manifest.lines.filter((l) => l.missingFromLocalInventory);
   const hasAnyScanOrCheck =
     Boolean(manifest.serialVerifiedAt) || manifest.lines.some((l) => l.scans.length > 0);
-  const showScannerBar = !effectiveReadOnly && (!manifest.allVerified || hasAnyBikeLine);
+  const showScannerBar = !effectiveReadOnly;
   const scannerState: "success" | "error" | null =
-    error || mismatch || unassembledPrompt
+    error || mismatch || unassembledPrompt || finalQcPrompt
       ? "error"
       : manifest.allVerified && hasAnyScanOrCheck
         ? "success"
@@ -450,6 +502,66 @@ export function ScanHandoverCard({
               <Box className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Box-Piece Sale</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* 4b. Final QC Required Actionable Gate */}
+      {finalQcPrompt && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[#FECDD3] bg-[#FFF1F2] p-4 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <ShieldAlert className="h-4 w-4 text-[#BE123C] shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="min-w-0 space-y-1">
+                <span className="inline-flex items-center gap-1 rounded border border-[#FECDD3] bg-white px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#BE123C]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#BE123C]" aria-hidden="true" />
+                  6-Point Final QC Required
+                </span>
+                <p className="text-xs font-semibold text-[#9F1239]">
+                  {finalQcPrompt.unitCode} · {finalQcPrompt.productName}
+                </p>
+                <p className="text-xs text-[#881337]">{finalQcPrompt.message}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss Final QC alert"
+              onClick={() => setFinalQcPrompt(null)}
+              className="p-1 text-[#9F1239] hover:text-slate-900 cursor-pointer shrink-0"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          {finalQcPrompt.queued && (
+            <div className="rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-3 py-2 text-xs font-semibold text-[#047857]">
+              Queued in Assembly Team Pool — ask the mechanic to scan{" "}
+              <span className="font-mono">{finalQcPrompt.unitCode}</span> in Assembly → My Work.
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            {finalQcPrompt.canAssignQc && finalQcPrompt.unitId && !finalQcPrompt.queued && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void queueFinalQcInTeamPool()}
+                className="min-h-[44px] flex-1 rounded-lg bg-slate-900 hover:bg-slate-800 px-3 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Queue Final QC (Team Pool)</span>
+              </button>
+            )}
+            <Link
+              href="/assembly?tab=mine"
+              className="min-h-[44px] flex-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 text-xs font-semibold text-slate-900 inline-flex items-center justify-center gap-1.5"
+            >
+              <span>Open Assembly → My Work</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
           </div>
         </div>
       )}
