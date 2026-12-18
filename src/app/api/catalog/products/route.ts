@@ -135,6 +135,7 @@ export async function GET(req: NextRequest) {
           costPrice: canCostPrice,
           publicQrEnabled: true,
           publicQrToken: true,
+          trackingMode: true,
           brand: { select: { id: true, name: true } },
           category: { select: { id: true, name: true } },
           catalogProfile: {

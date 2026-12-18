@@ -23,7 +23,7 @@ export interface ResolvedPrintCandidate {
   inputCode: string;
   status: "UNIT" | "SKU" | "BATCH" | "NON_STOCK" | "UNAUTHORIZED" | "AMBIGUOUS" | "UNKNOWN";
   message?: string;
-  trackingType?: "SERIALIZED" | "QUANTITY_ONLY" | "NON_STOCK";
+  trackingType?: "SERIALIZED" | "BATCH" | "QUANTITY_ONLY" | "NON_STOCK";
   unit?: {
     id: string;
     unitCode: string;
@@ -235,6 +235,7 @@ export async function POST(req: NextRequest) {
           sellingPrice: true,
           imageUrls: true,
           categoryId: true,
+          trackingMode: true,
           brand: { select: { name: true } },
           category: { select: { name: true } },
         },
@@ -255,7 +256,14 @@ export async function POST(req: NextRequest) {
         }
 
         const isQtyOnly = classifier.isQuantityOnlyCategory(product.categoryId);
-        const trackingType = isQtyOnly ? "QUANTITY_ONLY" : "SERIALIZED";
+        const trackingType =
+          product.trackingMode === "BATCH"
+            ? "BATCH"
+            : product.trackingMode === "SERIAL"
+              ? "SERIALIZED"
+              : isQtyOnly
+                ? "QUANTITY_ONLY"
+                : "SERIALIZED";
 
         const siteUnitWhere =
           parsed.data.warehouseId
@@ -327,7 +335,55 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      // 3. Try genuine Batch match (SerialItem.batchNo — distinct from invoice/shipment numbers)
+      // 3. Try BatchLot (`B-*`) or genuine SerialItem.batchNo
+      const batchLot = await prisma.batchLot.findFirst({
+        where: { batchCode: { equals: code, mode: "insensitive" } },
+        include: {
+          product: {
+            select: {
+              id: true,
+              sku: true,
+              name: true,
+              status: true,
+              color: true,
+              mrp: true,
+              sellingPrice: true,
+              imageUrls: true,
+              categoryId: true,
+              brand: { select: { name: true } },
+              category: { select: { name: true } },
+            },
+          },
+        },
+      });
+
+      if (batchLot) {
+        const p = batchLot.product;
+        results.push({
+          inputCode: rawInput,
+          status: "BATCH",
+          trackingType: "BATCH",
+          batch: {
+            batchNo: batchLot.batchCode,
+            count: batchLot.remainingQty,
+            serialCodes: [],
+          },
+          product: {
+            id: p.id,
+            sku: p.sku,
+            name: p.name,
+            status: p.status,
+            brandName: p.brand?.name ?? null,
+            categoryName: p.category?.name ?? null,
+            color: p.color,
+            mrp: p.mrp,
+            sellingPrice: p.sellingPrice,
+            imageUrl: p.imageUrls[0] ?? null,
+          },
+        });
+        continue;
+      }
+
       const batchSerials = await prisma.serialItem.findMany({
         where: { batchNo: { equals: code, mode: "insensitive" } },
         include: {

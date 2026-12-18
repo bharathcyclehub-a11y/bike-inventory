@@ -615,7 +615,52 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // 2. Genuine Batch lookup (SerialItem.batchNo — distinct from invoice/shipment numbers)
+    // 2. BatchLot (`B-*`) lookup with full BatchMovement timeline
+    const batchLot = await prisma.batchLot.findFirst({
+      where: { batchCode: { equals: rawCode, mode: "insensitive" } },
+      include: {
+        product: {
+          select: {
+            id: true,
+            sku: true,
+            name: true,
+            color: true,
+            imageUrls: true,
+            mrp: true,
+            sellingPrice: true,
+            brand: { select: { name: true } },
+            category: { select: { name: true } },
+          },
+        },
+        movements: {
+          orderBy: { createdAt: "desc" },
+          take: 50,
+        },
+      },
+    });
+
+    if (batchLot) {
+      return successResponse({
+        found: true,
+        matchType: "BATCH" as const,
+        batchNo: batchLot.batchCode,
+        totalUnits: batchLot.remainingQty,
+        initialQty: batchLot.initialQty,
+        product: batchLot.product,
+        locations: [],
+        events: batchLot.movements.map((m) => ({
+          id: `bm-${m.id}`,
+          at: m.createdAt.toISOString(),
+          kind: m.movementType,
+          title: `${m.movementType.replace(/_/g, " ")} (${m.qtyDelta > 0 ? `+${m.qtyDelta}` : m.qtyDelta})`,
+          subtitle: m.notes ?? m.referenceType ?? null,
+          reference: m.referenceId ?? batchLot.batchCode,
+          actor: m.actorId ?? null,
+        })),
+      });
+    }
+
+    // 2b. Genuine Batch lookup (SerialItem.batchNo — distinct from invoice/shipment numbers)
     const batchItems = await prisma.serialItem.findMany({
       where: { batchNo: { equals: rawCode, mode: "insensitive" } },
       include: {

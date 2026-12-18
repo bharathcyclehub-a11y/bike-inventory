@@ -655,6 +655,11 @@ model Product {
   publicQrToken   String? @unique @map("public_qr_token")
   publicQrEnabled Boolean @default(false) @map("public_qr_enabled")
 
+  // Spares & Accessories permanent tracking mode: INHERIT | BATCH | SERIAL | QUANTITY_ONLY
+  trackingMode        String    @default("INHERIT") @map("tracking_mode")
+  trackingUpdatedAt   DateTime? @map("tracking_updated_at")
+  trackingUpdatedById String?   @map("tracking_updated_by_id")
+
   // The ONE assembly condition level for this product (plan 1509-assembly-queue…, D3). Null =
   // not decided yet: the first Assign on /assembly asks and saves the answer here, and every
   // later bicycle of this product is assigned at this level without asking. Edited from
@@ -702,6 +707,8 @@ model Product {
   tempStockEntries  TempStockEntry[]
   catalogProfile    ProductCatalogProfile?
   enrichmentReviews ProductEnrichmentReview[]
+  batchLots         BatchLot[]
+  batchMovements    BatchMovement[]
 
   @@index([status])
   @@index([categoryId])
@@ -1195,6 +1202,11 @@ model InventoryTransaction {
   rgpReturnDate DateTime?
   rgpReturned   Boolean   @default(false)
 
+  // Batch / Serial lifecycle attribution & deduplication
+  trackingMode String? @map("tracking_mode")
+  batchLotId   String? @map("batch_lot_id")
+  dedupKey     String? @unique @map("dedup_key")
+
   createdAt DateTime @default(now())
 
   serialItems  SerialTransactionItem[]
@@ -1276,6 +1288,11 @@ model StockCountItem {
   unassembledQty Int?
   // Exact InventoryUnit IDs verified by barcode scan in this bin (prevents duplicate U-* scans).
   scannedUnitIds String[]   @default([]) @map("scanned_unit_ids")
+  countedById    String?    @map("counted_by_id")
+  countedByName  String?    @map("counted_by_name")
+  batchLotId     String?    @map("batch_lot_id")
+  batchCode      String?    @map("batch_code")
+  trackingMode   String?    @map("tracking_mode")
 
   // This table had NO index at all. It is the one that grows per product per audit -- a
   // 300-line count is 300 rows -- and both of its foreign keys are read on every screen that
@@ -4826,4 +4843,117 @@ model CatalogScraperJob {
 
   @@index([status, createdAt])
   @@map("catalog_scraper_jobs")
+}
+
+// ─── Spares & Accessories Batch Tracking & Temp Stock Reconciliation ───────────
+
+model BatchLot {
+  id                String   @id @default(cuid())
+  batchCode         String   @unique @map("batch_code")
+  productId         String   @map("product_id")
+  product           Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouseId       String   @map("warehouse_id")
+  vendorBatchNo     String?  @map("vendor_batch_no")
+  inboundShipmentId String?  @map("inbound_shipment_id")
+  initialQty        Int      @map("initial_qty")
+  remainingQty      Int      @map("remaining_qty")
+  unitCost          Float?   @map("unit_cost")
+  sourceType        String   @default("INWARD") @map("source_type") // INWARD | OPENING_COUNT | TEMP_RECONCILE | ADJUSTMENT
+  notes             String?
+  createdById       String?  @map("created_by_id")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  binStocks BatchLotBinStock[]
+  movements BatchMovement[]
+
+  @@index([productId, warehouseId])
+  @@index([warehouseId, remainingQty])
+  @@map("batch_lots")
+}
+
+model BatchLotBinStock {
+  id         String   @id @default(cuid())
+  batchLotId String   @map("batch_lot_id")
+  batchLot   BatchLot @relation(fields: [batchLotId], references: [id], onDelete: Cascade)
+  binId      String   @map("bin_id")
+  quantity   Int      @default(0)
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@unique([batchLotId, binId])
+  @@index([binId])
+  @@map("batch_lot_bin_stocks")
+}
+
+model BatchMovement {
+  id            String   @id @default(cuid())
+  batchLotId    String   @map("batch_lot_id")
+  batchLot      BatchLot @relation(fields: [batchLotId], references: [id], onDelete: Cascade)
+  productId     String   @map("product_id")
+  product       Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouseId   String   @map("warehouse_id")
+  binId         String?  @map("bin_id")
+  movementType  String   @map("movement_type") // INWARD | OPENING_COUNT | TRANSFER_OUT | TRANSFER_IN | SALE_BILLING | OUTWARD_DELIVERY | ZOHO_POS_SALE | SERVICE_CONSUMPTION | WARRANTY_REPLACEMENT | FREE_ACCESSORY | INTERNAL_CONSUMPTION | RETURN_RESTOCK | DAMAGED | ADJUSTMENT | TEMP_RECONCILE
+  qtyDelta      Int      @map("qty_delta")
+  referenceType String?  @map("reference_type")
+  referenceId   String?  @map("reference_id")
+  dedupKey      String?  @unique @map("dedup_key")
+  notes         String?
+  actorId       String?  @map("actor_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([batchLotId, createdAt])
+  @@index([productId, createdAt])
+  @@index([movementType, createdAt])
+  @@map("batch_movements")
+}
+
+model TempStockReconciliation {
+  id               String    @id @default(cuid())
+  title            String
+  warehouseCode    String    @default("BCHRETAILFLOOR") @map("warehouse_code")
+  status           String    @default("DRAFT") // DRAFT | APPROVED | REJECTED
+  stockCountId     String?   @map("stock_count_id")
+  totalSkus        Int       @default(0) @map("total_skus")
+  totalTempQty     Int       @default(0) @map("total_temp_qty")
+  totalTempValue   Float     @default(0) @map("total_temp_value")
+  totalCountedQty  Int       @default(0) @map("total_counted_qty")
+  totalVarianceQty Int       @default(0) @map("total_variance_qty")
+  createdById      String?   @map("created_by_id")
+  approvedById     String?   @map("approved_by_id")
+  approvedAt       DateTime? @map("approved_at")
+  notes            String?   @db.Text
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  items TempStockReconciliationItem[]
+
+  @@index([status, createdAt])
+  @@map("temp_stock_reconciliations")
+}
+
+model TempStockReconciliationItem {
+  id                    String                  @id @default(cuid())
+  reconciliationId      String                  @map("reconciliation_id")
+  reconciliation        TempStockReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+  productId             String                  @map("product_id")
+  sku                   String
+  productName           String                  @map("product_name")
+  sourceTransactionId   String?                 @map("source_transaction_id")
+  sourceCreatedAt       DateTime?               @map("source_created_at")
+  tempQty               Int                     @default(10) @map("temp_qty")
+  unitCost              Float                   @default(0) @map("unit_cost")
+  tempValue             Float                   @default(0) @map("temp_value")
+  subsequentInwardQty   Int                     @default(0) @map("subsequent_inward_qty")
+  subsequentOutwardQty  Int                     @default(0) @map("subsequent_outward_qty")
+  expectedBeforeCount   Int                     @default(10) @map("expected_before_count")
+  physicalCountQty      Int?                    @map("physical_count_qty")
+  adjustmentDelta       Int?                    @map("adjustment_delta")
+  trackingMode          String?                 @map("tracking_mode")
+  applied               Boolean                 @default(false)
+  notes                 String?
+
+  @@index([reconciliationId])
+  @@index([productId])
+  @@map("temp_stock_reconciliation_items")
 }

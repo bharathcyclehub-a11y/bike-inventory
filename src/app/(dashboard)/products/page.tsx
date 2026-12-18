@@ -38,6 +38,7 @@ interface CatalogItem {
   sizeLabel: string | null;
   imageUrls: string[];
   publicQrEnabled: boolean;
+  trackingMode?: string;
   brand: { id: string; name: string } | null;
   category: { id: string; name: string } | null;
   catalogProfile: {
@@ -122,11 +123,53 @@ export default function ProductMasterListPage() {
   const [scraperJob, setScraperJob] = useState<ScraperJob | null>(null);
   const [scraperBusy, setScraperBusy] = useState(false);
   const [showBrandStats, setShowBrandStats] = useState(false);
+  const [trackingSummary, setTrackingSummary] = useState<{ BATCH: number; SERIAL: number } | null>(null);
+  const [trackingPreview, setTrackingPreview] = useState<{
+    file: File;
+    matchedCount: number;
+    unmatchedCount: number;
+    skippedCyclesCount: number;
+    preview: Array<{ sku: string; name: string; previousMode: string; nextMode: string }>;
+  } | null>(null);
+  const [trackingBusy, setTrackingBusy] = useState(false);
 
   const loadScraper = useCallback(async () => {
-    const { data } = await apiTry<{ job: ScraperJob | null }>("/api/catalog/scraper");
-    if (data) setScraperJob(data.job);
+    const [scRes, trRes] = await Promise.all([
+      apiTry<{ job: ScraperJob | null }>("/api/catalog/scraper"),
+      apiTry<{ summary: { BATCH: number; SERIAL: number } }>("/api/catalog/tracking"),
+    ]);
+    if (scRes.data) setScraperJob(scRes.data.job);
+    if (trRes.data?.summary) setTrackingSummary(trRes.data.summary);
   }, []);
+
+  async function handleTrackingFile(file: File | undefined, dryRun: boolean) {
+    if (!file) return;
+    setTrackingBusy(true);
+    setNotice("");
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("dryRun", dryRun ? "1" : "0");
+    try {
+      const res = await fetch("/api/catalog/tracking", { method: "POST", body: fd });
+      const json = await res.json();
+      if (!res.ok) {
+        setNotice(json.error || "Upload failed");
+      } else if (dryRun) {
+        setTrackingPreview({ file, ...json.data });
+      } else {
+        setNotice(
+          `Applied tracking mode to ${json.data.matchedCount} SKU(s)` +
+            (json.data.skippedCyclesCount ? ` (${json.data.skippedCyclesCount} cycle SKUs preserved)` : "")
+        );
+        setTrackingPreview(null);
+        await Promise.all([load(), loadScraper()]);
+      }
+    } catch {
+      setNotice("Failed to upload Excel/CSV file");
+    } finally {
+      setTrackingBusy(false);
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -447,6 +490,99 @@ export default function ProductMasterListPage() {
         </Card>
       )}
 
+      {/* Spares & Accessories SKU Tracking Configuration (Excel / Manual) */}
+      <Card className="border-[#dce3ed] shadow-sm">
+        <CardContent className="p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  SKU Tracking Classification
+                </span>
+                {trackingSummary && (
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    <strong className="text-[#185ad8]">{trackingSummary.BATCH}</strong> Batch ·{" "}
+                    <strong className="text-[#059669]">{trackingSummary.SERIAL}</strong> Serial
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Regular consumption → Batch Tracking · Irregular consumption → Individual Serial Tracking.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <a
+                href="/api/catalog/tracking?format=template"
+                className="inline-flex items-center h-8 px-2.5 rounded-md border border-[#dce3ed] bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+              >
+                Template (.xlsx)
+              </a>
+              <label className="inline-flex items-center h-8 px-2.5 rounded-md bg-[#185ad8] hover:bg-[#1047b3] text-xs font-medium text-white cursor-pointer">
+                {trackingBusy ? "Processing…" : "Upload Excel/CSV"}
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  disabled={trackingBusy}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = "";
+                    void handleTrackingFile(f, true);
+                  }}
+                />
+              </label>
+              <Link
+                href="/stock/reconcile"
+                className="inline-flex items-center h-8 px-2.5 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800"
+              >
+                Temp Stock Audit
+              </Link>
+            </div>
+          </div>
+
+          {trackingPreview && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-2.5 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Preview: <strong>{trackingPreview.matchedCount}</strong> matched ·{" "}
+                  <strong>{trackingPreview.unmatchedCount}</strong> unmatched ·{" "}
+                  <strong>{trackingPreview.skippedCyclesCount}</strong> bicycle SKUs preserved
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={() => setTrackingPreview(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={trackingBusy || trackingPreview.matchedCount === 0}
+                    onClick={() => void handleTrackingFile(trackingPreview.file, false)}
+                    className="h-7 text-xs bg-[#185ad8] text-white"
+                  >
+                    Apply ({trackingPreview.matchedCount})
+                  </Button>
+                </div>
+              </div>
+              {trackingPreview.preview.length > 0 && (
+                <div className="max-h-32 overflow-y-auto bg-white rounded border border-blue-100 divide-y divide-slate-100 text-[11px]">
+                  {trackingPreview.preview.slice(0, 20).map((row, idx) => (
+                    <div key={`${row.sku}-${idx}`} className="flex items-center justify-between px-2 py-1">
+                      <span className="font-mono font-semibold">{row.sku}</span>
+                      <span className="truncate mx-2 text-slate-600 flex-1">{row.name}</span>
+                      <span className="font-semibold text-[#185ad8]">{row.nextMode}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Search Bar */}
       <div className="relative">
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -560,6 +696,12 @@ export default function ProductMasterListPage() {
                   <Link href={`/products/${item.id}`} className="min-w-0 flex-1 block">
                     <div className="flex flex-wrap items-center gap-1">
                       <span className="font-mono text-xs font-bold text-[#185ad8]">{item.sku}</span>
+                      {item.trackingMode === "BATCH" && (
+                        <Badge variant="info" className="text-[10px]">BATCH</Badge>
+                      )}
+                      {item.trackingMode === "SERIAL" && (
+                        <Badge variant="success" className="text-[10px]">SERIAL</Badge>
+                      )}
                       {hasPending ? (
                         <Badge variant="warning" className="text-[10px]">
                           <ShieldAlert className="h-2.5 w-2.5 mr-0.5" /> Review
